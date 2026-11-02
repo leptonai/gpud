@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -151,29 +150,6 @@ func (c *component) onNVSentinelEvent(ev nvsentinel.HealthEvent) {
 		event.ExtraInfo[eventKeyRecoveryTimestamp] = ev.GeneratedTimestamp.Format(time.RFC3339Nano)
 	}
 
-	// When GPUd's kmsg detection won the delivery race, its copy is
-	// already in the bucket. Skip this NVSentinel copy so the incident
-	// stays at one event. The data point is already durable, so coverage
-	// is safe to claim.
-	if c.hasStoredXidTwin(xidNum, deviceUUID, ev.GeneratedTimestamp) {
-		log.Logger.Infow("gpud already stored this xid data point, skipping nvsentinel copy",
-			"xid", xidNum, "deviceUUID", deviceUUID, "checkName", ev.CheckName)
-		if c.nvsSource != nil {
-			c.nvsSource.RecordCoverage(ev)
-		}
-		return
-	}
-
-	// Count NVSentinel-delivered Xid errors the same as kmsg-detected ones,
-	// so the metric keeps meaning "Xid occurred on this node".
-	// Recovery reports are counted after the event loop selects the producer.
-	if xidNum != 154 {
-		metricXIDErrs.With(prometheus.Labels{
-			"uuid": convertBusIDToUUID(deviceUUID, c.devices),
-			"xid":  strconv.Itoa(xidNum),
-		}).Inc()
-	}
-
 	// Coverage is reported by the start loop only after the bucket insert
 	// succeeds. Until then the kmsg path stays free to store its own copy.
 	select {
@@ -190,7 +166,7 @@ const checkNameSyslogsSXIDError = "SysLogsSXIDError"
 
 // matchNVSentinelXid reports whether the NVSentinel event carries an Xid
 // data point for this component. It returns the Xid number and the GPU
-// UUID. NVSentinel stores the UUID in the GPU_UUID entity.
+// UUID or PCI address.
 //
 // The matcher is data-driven rather than check-name-driven. An event
 // qualifies when it targets the GPU component class and carries a numeric
@@ -218,10 +194,12 @@ func (c *component) matchNVSentinelXid(ev nvsentinel.HealthEvent) (int, string, 
 		return 0, "", false
 	}
 
-	// NVSentinel monitors report the GPU UUID under the GPU_UUID entity
-	// type. Fall back to GPU for forward compatibility.
-	deviceUUID, ok := ev.EntityValue("GPU_UUID")
-	if !ok {
+	// The syslog monitor includes the PCI address even when UUID lookup fails.
+	deviceUUID, _ := ev.EntityValue("GPU_UUID")
+	if deviceUUID == "" {
+		deviceUUID, _ = ev.EntityValue("PCI")
+	}
+	if deviceUUID == "" {
 		deviceUUID, _ = ev.EntityValue("GPU")
 	}
 	return xidNum, deviceUUID, true
@@ -242,6 +220,9 @@ func (c *component) nvsentinelCoversXid(xidErr *Error) bool {
 	}
 
 	deviceUUID := xidDeviceKey(xidErr.DeviceUUID, c.devices)
+	if deviceUUID == "" {
+		return false
+	}
 
 	return c.nvsSource.Covers(c.nvsDedupWindow, func(ev nvsentinel.HealthEvent) bool {
 		// A healthy event carries no new data point: it must never
@@ -254,26 +235,36 @@ func (c *component) nvsentinelCoversXid(xidErr *Error) bool {
 		if !ok || evXid != xidErr.Xid {
 			return false
 		}
-		// Both detectors read the same kernel report. Suppress the kmsg
-		// copy unless the two sides name different devices — then they
-		// describe distinct incidents on different GPUs.
-		if deviceUUID != "" && evUUID != "" {
-			return deviceUUID == xidDeviceKey(evUUID, c.devices)
-		}
-		return true
+		pciAddress, _ := ev.EntityValue("PCI")
+		return c.nvsXidMatchesDevice(deviceUUID, evUUID, pciAddress)
 	})
+}
+
+// nvsXidMatchesDevice compares a native device key to NVSentinel's UUID
+// and PCI entities. An unresolved native PCI key can match a reported PCI
+// address directly, even when GPUd has no NVML inventory for the GPU.
+func (c *component) nvsXidMatchesDevice(nativeKey, reportedID, reportedPCI string) bool {
+	if nativeKey == "" {
+		return false
+	}
+	if nativeKey == xidDeviceKey(reportedID, c.devices) {
+		return true
+	}
+	return nativeKey == canonicalXidPCIAddress(reportedPCI)
 }
 
 // hasStoredXidTwin reports whether the bucket already holds an event for
 // the same Xid data point within the dedup window around ts. It handles
 // both the JSON payload format and the legacy plain-number format.
-func (c *component) hasStoredXidTwin(xidNum int, deviceUUID string, ts time.Time) bool {
+func (c *component) hasStoredXidTwin(xidNum int, deviceID, pciAddress string, ts time.Time) bool {
 	// A matching XID 154 transition may be a new occurrence after recovery,
 	// including while intervening events are still queued for insertion.
 	if xidNum == 154 {
 		return false
 	}
-	deviceUUID = xidDeviceKey(deviceUUID, c.devices)
+	if deviceID == "" && pciAddress == "" {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
 	events, err := c.eventBucket.Get(ctx, ts.Add(-c.nvsDedupWindow))
 	cancel()
@@ -295,10 +286,11 @@ func (c *component) hasStoredXidTwin(xidNum int, deviceUUID string, ts time.Time
 		var detail xidErrorEventDetail
 		if err := json.Unmarshal([]byte(raw), &detail); err == nil {
 			storedXid, ok := intFromUint64(detail.Xid)
-			if ok && storedXid == xidNum {
-				if deviceUUID == "" || detail.DeviceUUID == "" || xidDeviceKey(detail.DeviceUUID, c.devices) == deviceUUID {
-					return true
-				}
+			// Only correlate across producers. An earlier NVSentinel report
+			// with the same code and device can be a separate occurrence.
+			if detail.DataSource != dataSourceNVSentinel && ok && storedXid == xidNum &&
+				c.nvsXidMatchesDevice(xidDeviceKey(detail.DeviceUUID, c.devices), deviceID, pciAddress) {
+				return true
 			}
 			continue
 		}
@@ -306,7 +298,7 @@ func (c *component) hasStoredXidTwin(xidNum int, deviceUUID string, ts time.Time
 		if legacyXid, err := strconv.Atoi(raw); err == nil && legacyXid == xidNum {
 			// Legacy events carry the device UUID in the device_uuid key.
 			storedUUID := stored.ExtraInfo[EventKeyDeviceUUID]
-			if deviceUUID == "" || storedUUID == "" || xidDeviceKey(storedUUID, c.devices) == deviceUUID {
+			if c.nvsXidMatchesDevice(xidDeviceKey(storedUUID, c.devices), deviceID, pciAddress) {
 				return true
 			}
 		}

@@ -263,6 +263,30 @@ func extractFallenOffBusXidInfo(line string) (int, string) {
 	return 0, ""
 }
 
+var xidPCIAddressPattern = regexp.MustCompile(`^(?:([0-9a-f]{4}|[0-9a-f]{8}):)?([0-9a-f]{2}:[0-9a-f]{2})(?:\.([0-7]))?$`)
+
+// canonicalXidPCIAddress compares NVIDIA kernel Xid addresses with the legacy
+// and current NVML BDF formats. A kernel address without a function names .0.
+func canonicalXidPCIAddress(id string) string {
+	addr := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "pci:")
+	parts := xidPCIAddressPattern.FindStringSubmatch(addr)
+	if parts == nil {
+		return ""
+	}
+	domain := parts[1]
+	if domain == "" {
+		domain = "0000"
+	}
+	if len(domain) == 8 && strings.HasPrefix(domain, "0000") {
+		domain = domain[4:]
+	}
+	function := parts[3]
+	if function == "" {
+		function = "0"
+	}
+	return domain + ":" + parts[2] + "." + function
+}
+
 func normalizePCIBDF(deviceUUID string) string {
 	normalized := strings.TrimSpace(strings.TrimPrefix(deviceUUID, "PCI:"))
 	if strings.Count(normalized, ":") == 1 {

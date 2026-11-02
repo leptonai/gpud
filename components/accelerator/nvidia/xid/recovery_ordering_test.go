@@ -125,8 +125,8 @@ func TestStoredXidTwinNormalizesNativeDeviceIdentity(t *testing.T) {
 				ev.ExtraInfo[EventKeyDeviceUUID] = "PCI:0000:9b:00"
 			}
 			require.NoError(t, c.eventBucket.Insert(context.Background(), ev))
-			assert.True(t, c.hasStoredXidTwin(79, "GPU-native", now))
-			assert.False(t, c.hasStoredXidTwin(79, "GPU-other", now))
+			assert.True(t, c.hasStoredXidTwin(79, "GPU-native", "", now))
+			assert.False(t, c.hasStoredXidTwin(79, "GPU-other", "", now))
 		})
 	}
 }

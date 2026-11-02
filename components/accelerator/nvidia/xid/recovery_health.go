@@ -3,7 +3,6 @@ package xid
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -56,10 +55,10 @@ func xidDeviceKey(id string, devices map[string]device.Device) string {
 	if uuid := convertBusIDToUUID(id, devices); uuid != "" {
 		return uuid
 	}
-	if strings.HasPrefix(id, "GPU-") {
-		return id
+	if addr := canonicalXidPCIAddress(id); addr != "" {
+		return addr
 	}
-	return strings.ToLower(normalizePCIBDF(strings.TrimSuffix(id, ".0")))
+	return id
 }
 
 func (r *recoveryAccumulator) update(detail xidErrorEventDetail, eventType string, timestamp time.Time, devices map[string]device.Device) {

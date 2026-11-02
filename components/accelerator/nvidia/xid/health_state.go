@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -199,15 +198,17 @@ func (xidErr *xidErrorEventDetail) buildMessage(devices map[string]device.Device
 }
 
 func convertBusIDToUUID(busID string, devices map[string]device.Device) string {
-	busID = fmt.Sprintf("%s.", strings.TrimPrefix(busID, "PCI:"))
-	var uuid string
-	for k, v := range devices {
-		if strings.HasPrefix(v.PCIBusID(), busID) {
-			uuid = k
-			break
+	addr := canonicalXidPCIAddress(busID)
+	if addr == "" {
+		return ""
+	}
+	for uuid, dev := range devices {
+		if canonicalXidPCIAddress(dev.PCIBusID()) == addr {
+			return uuid
 		}
 	}
-	return uuid
+	return ""
+
 }
 
 func resolveXIDEvent(event eventstore.Event, devices map[string]device.Device) eventstore.Event {
