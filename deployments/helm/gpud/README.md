@@ -466,6 +466,77 @@ gpud:
 The token is stored in Helm values and release state when `value` is used.
 Restrict access to both.
 
+### Keeping the GPUd binary on the node
+
+By default the pod runs the GPUd binary in the image. The GPUd version on
+every node follows `image.tag`, and each version change rolls the DaemonSet.
+A self-update requested by the control plane cannot last: it replaces the
+binary in the container's writable layer, and the next container start runs
+the image binary again.
+
+Set `gpud.hostBinary.enabled: true` to keep a copy of GPUd at
+`/var/lib/gpud/bin/gpud`, on the `/var/lib/gpud` hostPath that the chart
+already mounts, and run that copy:
+
+- A new node (no copy and no GPUd state in `/var/lib/gpud`) gets the image
+  binary. If `gpud.hostBinary.newNodeVersion` is set, the wrapper then
+  installs that release: `latest` reads
+  `https://pkg.gpud.dev/stable_latest.txt`, as `install.sh` does, and keeps
+  the image binary when the image is newer. A pinned release such as
+  `v0.14.3` is installed as given. If the lookup or the download fails, the
+  node keeps the image binary until the control plane updates it; later
+  starts do not try again.
+- A node that ran GPUd from an image before `gpud.hostBinary` was enabled
+  (it has `/var/lib/gpud/gpud.state`) keeps the image version. Enabling the
+  feature does not move every node to `newNodeVersion`.
+- A node with a copy keeps it. Container restarts, pod replacement, and
+  chart or image upgrades do not change its version, as long as it supports the configured flags.
+- A self-update requested by the control plane replaces the node copy in
+  place. GPUd exits with `gpud.autoUpdateExitCode`, and the kubelet restarts
+  the container on the new version.
+- The wrapper passes `--version-file=`, so GPUd does not poll
+  `/var/lib/gpud/target_version`. Only the control plane changes the version.
+
+```yaml
+gpud:
+  enableAutoUpdate: true
+  # Any value other than -1. A distinct code makes update restarts easy to find.
+  autoUpdateExitCode: 42
+  hostBinary:
+    enabled: true
+    newNodeVersion: latest
+```
+
+At startup the wrapper probes the exact run flags and, when enrollment is
+configured, support for the token environment variable. An incompatible or
+damaged copy is replaced only after the image passes the same checks.
+
+Requirements and limits:
+
+- Releases download from `https://pkg.gpud.dev/`, and GPUd checks their
+  signatures. A node that cannot reach it keeps its current version.
+- Use a GPUd build with the Ubuntu `/etc/os-release` fallback for in-container
+  self-updates. Older builds through v0.14.5 require `lsb_release` in the image
+  to select their Ubuntu tarball.
+- If the node copy does not run but a fresh copy of the image binary does,
+  the wrapper replaces the node copy with the image binary. If nothing runs
+  from `/var/lib/gpud`, for example on a `noexec` mount, the wrapper runs the
+  image binary with self-update off. An update request then fails with "auto
+  update is disabled", instead of succeeding and being lost at the next
+  restart.
+- `image.tag` no longer shows the version that a node runs. Run
+  `/var/lib/gpud/bin/gpud --version` in the pod, read the wrapper's
+  `GPUd binary:` log line, or use the version that GPUd reports to the
+  control plane. `gpud --version` on the `PATH` is the image binary.
+- To roll back one node, request a self-update to the older release. A
+  rollback to a binary that lacks a configured flag lasts until the next
+  start, when the wrapper reinstalls the compatible image binary. If node copies do not start, set
+  `gpud.hostBinary.reinstallFromImage: true`. Every node then reinstalls the
+  image binary at each start, with self-update off. Unset it after the
+  rollout.
+- The startup wrapper does this work, so `gpud.hostBinary.enabled` cannot be
+  combined with `gpud.commandOverride`.
+
 ### BYOK Worker Cluster Example
 
 The public default image also works for BYOK clusters without an image pull

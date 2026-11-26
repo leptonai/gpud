@@ -44,6 +44,18 @@ explicit gpud.containerd value disables detection.
 {{- $activeCommands = "nsenter --target 1 --mount -- systemctl is-active containerd" -}}
 {{- end -}}
 {{- end -}}
+{{- $hostBinary := .Values.gpud.hostBinary | default dict -}}
+{{- $gpudBin := "/usr/local/bin/gpud" -}}
+{{- if $hostBinary.enabled -}}
+{{- if .Values.gpud.commandOverride -}}
+{{- fail "gpud.hostBinary.enabled needs the chart's startup wrapper; unset gpud.commandOverride" -}}
+{{- end -}}
+{{- $newNodeVersion := $hostBinary.newNodeVersion | default "" | toString -}}
+{{- if and $newNodeVersion (ne $newNodeVersion "latest") (not (regexMatch "^v[0-9][0-9A-Za-z.+-]*$" $newNodeVersion)) -}}
+{{- fail "gpud.hostBinary.newNodeVersion must be empty, \"latest\", or a release with its v prefix such as v0.14.3" -}}
+{{- end -}}
+{{- $gpudBin = "\"$GPUD_BIN\"" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -443,6 +455,87 @@ spec:
                 fi
                 MID="$(awk -v key="$MID_LABEL_KEY" 'index($0, key"=") == 1 {print substr($0, length(key)+2); exit}' "$LABEL_FILE")"
               fi
+              {{- if $hostBinary.enabled }}
+
+              GPUD_IMAGE_BIN=/usr/local/bin/gpud
+              GPUD_HOST_BIN=/var/lib/gpud/bin/gpud
+              GPUD_STATE_FILE=/var/lib/gpud/gpud.state
+              GPUD_BIN="$GPUD_HOST_BIN"
+              GPUD_SELF_UPDATE=true
+              gpud_target={{ $hostBinary.newNodeVersion | default "" | quote }}
+
+              gpud_copy_image() {
+                cp "$GPUD_IMAGE_BIN" "$1.tmp" && chmod 0755 "$1.tmp" && mv -f "$1.tmp" "$1" && return 0
+                rm -f "$1.tmp"
+                return 1
+              }
+
+              # Probe with a tiny script before copying a binary or contacting the release server.
+              if ! "$GPUD_HOST_BIN" --version >/dev/null 2>&1; then
+                mkdir -p "${GPUD_HOST_BIN%/*}"
+                gpud_probe=$(mktemp "$GPUD_HOST_BIN.probe.XXXXXX")
+                if ! { printf '#!/bin/sh\nexit 0\n' >"$gpud_probe" && chmod 0700 "$gpud_probe" && "$gpud_probe"; }; then
+                  echo "cannot execute from ${GPUD_HOST_BIN%/*}; running the image binary with self-update off" >&2
+                  GPUD_BIN="$GPUD_IMAGE_BIN"
+                  GPUD_SELF_UPDATE=false
+                fi
+                rm -f "$gpud_probe"
+              fi
+
+              if [ "$GPUD_BIN" = "$GPUD_HOST_BIN" ]; then
+                {{- if eq (toString $hostBinary.reinstallFromImage) "true" }}
+                echo "gpud.hostBinary.reinstallFromImage is set"
+                gpud_copy_image "$GPUD_HOST_BIN"
+                GPUD_SELF_UPDATE=false
+                {{- else }}
+                if [ ! -e "$GPUD_HOST_BIN" ]; then
+                  # Publish only a complete seed. An interrupted install retries at the next start.
+                  seed="$GPUD_HOST_BIN.seed"
+                  rm -f "$seed.new"
+                  gpud_copy_image "$seed"
+                  image_version=$("$GPUD_IMAGE_BIN" --version | awk '{print $NF}')
+                  if [ -e "$GPUD_STATE_FILE" ]; then
+                    echo "keeping the image binary $image_version on a previously registered node"
+                    gpud_target=""
+                  elif [ "$gpud_target" = latest ]; then
+                    # Preserve newlines until awk has checked the response contains one line.
+                    if response=$(curl -fsSL --max-time 30 https://pkg.gpud.dev/stable_latest.txt && printf .) &&
+                      stable=$(printf '%s' "${response%.}" | awk '
+                        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, ""); version = $0 }
+                        END { if (NR != 1 || version !~ /^v?[0-9]+[.][0-9]+[.][0-9]+$/) exit 1; print version }
+                      '); then
+                      gpud_target="v${stable#v}"
+                      # Compare only the release numbers: a stable version can replace its prerelease.
+                      image_core=${image_version#v}
+                      if awk -v image="${image_core%%[-+]*}" -v stable="${stable#v}" 'BEGIN {
+                        split(image, a, /[.]/); split(stable, b, /[.]/)
+                        for (i = 1; i <= 3; i++) {
+                          if (a[i]+0 != b[i]+0) exit !(a[i]+0 > b[i]+0)
+                        }
+                        exit 1
+                      }'; then
+                        echo "keeping newer image binary $image_version"
+                        gpud_target=""
+                      fi
+                    else
+                      echo "could not read the latest stable GPUd release; keeping the image binary" >&2
+                      gpud_target=""
+                    fi
+                  fi
+                  if [ -n "$gpud_target" ] && [ "${gpud_target#v}" != "${image_version#v}" ]; then
+                    set -- "$seed" update --next-version="$gpud_target"
+                    if command -v timeout >/dev/null 2>&1; then set -- timeout 120 "$@"; fi
+                    if ! "$@"; then
+                      echo "could not install GPUd $gpud_target; keeping the image binary" >&2
+                      rm -f "$seed.new"
+                      gpud_copy_image "$seed"
+                    fi
+                  fi
+                  mv -f "$seed" "$GPUD_HOST_BIN"
+                fi
+                {{- end }}
+              fi
+              {{- end }}
 
               # --- Build gpud command arguments ---
               # Using "set --" to safely build argument list without eval or quoting issues.
@@ -485,14 +578,26 @@ spec:
               #     registered as the SAME machine across restarts/replacement.
               # Pass the credential through the environment so neither the startup
               # log nor the process argument list contains its value.
+              gpud_reads_token() {
+                # Read the whole help output and check the producer's exit status on every shell.
+                if ! token_help=$(GPUD_TOKEN= "$1" up --help); then
+                  echo "$1 up --help failed" >&2
+                  return 1
+                fi
+                case "$token_help" in *GPUD_TOKEN*) return 0 ;; esac
+                echo "$1 up --help does not advertise GPUD_TOKEN" >&2
+                return 1
+              }
               token_status="unset"
               if [ -n "$TOKEN" ]; then
+                {{- if not $hostBinary.enabled }}
                 # An overridden older image could silently skip enrollment.
                 # Check the advertised capability before handing it a credential.
-                if ! GPUD_TOKEN= /usr/local/bin/gpud up --help 2>/dev/null | grep -q GPUD_TOKEN; then
+                if ! gpud_reads_token {{ $gpudBin }}; then
                   echo "this gpud image does not read GPUD_TOKEN; use the image from the same release" >&2
                   exit 1
                 fi
+                {{- end }}
                 export GPUD_TOKEN="$TOKEN"
                 token_status="set"
               else
@@ -537,8 +642,23 @@ spec:
               set -- "$@" --experimental-health-validation
               {{- end }}
 
+              {{- if $hostBinary.enabled }}
+              if [ "$GPUD_SELF_UPDATE" = "true" ]; then
+                set -- "$@" --enable-auto-update={{ .Values.gpud.enableAutoUpdate }}
+                set -- "$@" --auto-update-exit-code={{ .Values.gpud.autoUpdateExitCode }}
+              else
+                set -- "$@" --enable-auto-update=false
+                set -- "$@" --auto-update-exit-code=-1
+              fi
+              # Only the control plane changes the node copy. Otherwise GPUd also
+              # polls /var/lib/gpud/target_version on the hostPath and moves to any
+              # version written there, which would undo control-plane updates.
+              set -- "$@" --version-file=
+              {{- else }}
+
               set -- "$@" --enable-auto-update={{ .Values.gpud.enableAutoUpdate }}
               set -- "$@" --auto-update-exit-code={{ .Values.gpud.autoUpdateExitCode }}
+              {{- end }}
 
               {{- if .Values.gpud.nvsentinel.enabled }}
               # NVSentinel sink: serve the PlatformConnector gRPC API on this unix
@@ -590,8 +710,33 @@ spec:
 
               # Using exec ensures gpud receives signals directly (important for graceful shutdown).
               # Never reconstruct a log from argv: future flags can carry secrets too.
+              {{- if $hostBinary.enabled }}
+              # CLI parsing validates the exact flags, including hidden flags, before
+              # --help exits. No daemon or enrollment action runs during either probe.
+              gpud_compatible() {
+                binary=$1
+                shift
+                if ! GPUD_TOKEN= "$binary" "$@" --help >/dev/null; then
+                  echo "$binary run --help failed with the configured flags" >&2
+                  return 1
+                fi
+                [ "$token_status" != set ] || gpud_reads_token "$binary"
+              }
+              if ! gpud_compatible "$GPUD_BIN" "$@"; then
+                if [ "$GPUD_BIN" = "$GPUD_HOST_BIN" ] && gpud_compatible "$GPUD_IMAGE_BIN" "$@"; then
+                  echo "node binary cannot run the configured GPUd command; installing the image binary" >&2
+                  gpud_copy_image "$GPUD_HOST_BIN"
+                else
+                  echo "the GPUd image cannot run the configured command; use a compatible image" >&2
+                  exit 1
+                fi
+              fi
+              echo "GPUd binary: $GPUD_BIN $("$GPUD_BIN" --version | awk '{print $NF}')"
+              printf 'Starting: %s run (token=<%s>)\n' "$GPUD_BIN" "$token_status"
+              {{- else }}
               printf 'Starting: /usr/local/bin/gpud run (token=<%s>)\n' "$token_status"
-              exec /usr/local/bin/gpud "$@"
+              {{- end }}
+              exec {{ $gpudBin }} "$@"
 {{- end }}
 
           env:
