@@ -298,16 +298,10 @@ gpud:
     # /var/run/nvsentinel directory on the host.
     socketPath: /var/run/nvsentinel/gpud.sock
 
-  # Mount /dev/mem for deep hardware inspection and memory diagnostics (e.g., PCIe config space).
-  # Defaults to false for maximum compatibility across platforms (addresses issue #1144).
-  # Set to true if you need deep memory inspection and your environment supports /dev/mem.
-  # On GKE and some other platforms, /dev/mem is not available as a CharDevice,
-  # causing pod creation failures if this is enabled.
-  #
-  # Set to "false" to resolve https://github.com/leptonai/gpud/issues/1144.
-  # On platforms like GKE, /dev/mem is not available as a CharDevice, causing pod failures.
-  #
-  # Set to "true" only if your environment supports /dev/mem and you need deep diagnostics.
+  # GPUd already mounts the host's /dev. When /dev/mem exists, diagnostics can see it there.
+  # dmidecode reads firmware tables from sysfs first and uses /dev/mem as a fallback.
+  # Enable this only to require a separate read-only mount on every selected node.
+  # Kubelet cannot start the pod on a node that lacks the character device.
   mountHostDevMem: false
 
   # Mount /sys for hardware and device information access.

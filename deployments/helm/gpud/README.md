@@ -463,8 +463,6 @@ gpud:
     name: gpud-token
     key: TOKEN
     value: "<YOUR_GPUD_ENROLLMENT_TOKEN>"
-  # The node also exposes /dev/mem on this platform.
-  mountHostDevMem: true
   # reboot / disk (findmnt,lsblk,df) / containerd command overrides and the
   # containerd socket+config mounts are chart defaults (nsenter wrappers).
 
