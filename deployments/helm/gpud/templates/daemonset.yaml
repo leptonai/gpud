@@ -195,15 +195,10 @@ spec:
             type: FileOrCreate
 
         {{- if .Values.gpud.mountHostDevMem }}
-        # Required for direct memory access to inspect hardware state (e.g. PCIe config space).
-        # Addressed https://github.com/leptonai/gpud/issues/1144:
-        # On some environments (e.g. GKE), /dev/mem may not be exposed or not be a CharDevice.
-        # This conditional allows disabling the mount to prevent pod startup failures.
+        # Opting in makes this character device a kubelet startup requirement.
         - name: host-dev-mem
           hostPath:
             path: /dev/mem
-            # We explicitly specify CharDevice to ensure we are mounting the correct device.
-            # If this fails, set gpud.mountHostDevMem to false.
             type: CharDevice
         {{- end }}
 
@@ -771,9 +766,6 @@ spec:
               readOnly: true
 
             {{- if .Values.gpud.mountHostDevMem }}
-            # Physical memory access for hardware diagnostics (read-only)
-            # Conditional mount - can be disabled for GKE/restricted environments
-            # via gpud.mountHostDevMem=false (addresses issue #1144)
             - name: host-dev-mem
               mountPath: /dev/mem
               readOnly: true
