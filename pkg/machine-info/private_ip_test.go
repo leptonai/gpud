@@ -61,7 +61,7 @@ func TestSelectPrivateIP(t *testing.T) {
 		{
 			name:         "RFC1918 NIC IPv4 wins over non-RFC1918 default route",
 			publicIP:     "203.0.113.1",
-			nics:         []apiv1.MachineNetworkInterface{nic("eth1", "fe80::1"), nic("eth0", "10.0.0.5")},
+			nics:         []apiv1.MachineNetworkInterface{nic("lepton0", "10.0.0.4"), nic("eth1", "fe80::1"), nic("eth0", "10.0.0.5")},
 			defaultRoute: defaultRouteHostIPv4("bond0", "7.251.157.169"),
 			want:         "10.0.0.5",
 		},
@@ -77,6 +77,13 @@ func TestSelectPrivateIP(t *testing.T) {
 			},
 			defaultRoute: defaultRouteHostIPv4("ens6f0np0", "10.78.9.13"),
 			want:         "10.78.9.13",
+		},
+		{
+			name:         "lepton0 remains a fallback when no host IP is available",
+			publicIP:     "203.0.113.1",
+			nics:         []apiv1.MachineNetworkInterface{nic("lepton0", "10.0.0.4")},
+			defaultRoute: noDefaultRouteHostIPv4,
+			want:         "10.0.0.4",
 		},
 		{
 			name:         "RFC1918 default-route host IP is used when NIC list has no IPv4",
@@ -165,9 +172,8 @@ func TestSelectPrivateIP_UsesDefaultRouteLookupWithMockey(t *testing.T) {
 	})
 }
 
-// TestCreateLoginRequest_BareMetalUsesDefaultRouteHostIP covers the Mistral
-// Compute BYOK shape end to end: no IMDS private IP, no RFC1918 address on a
-// non-overlay NIC, and the host network on non-RFC1918 7.251.x via bond0.
+// TestCreateLoginRequest_BareMetalUsesDefaultRouteHostIP covers enrollment
+// without a provider IP when lepton0 still holds a cluster address.
 func TestCreateLoginRequest_BareMetalUsesDefaultRouteHostIP(t *testing.T) {
 	req, err := createLoginRequest(
 		"token", "machine-id", "", "8", &mockNvmlInstance{},
@@ -178,18 +184,18 @@ func TestCreateLoginRequest_BareMetalUsesDefaultRouteHostIP(t *testing.T) {
 				CPUInfo:    &apiv1.MachineCPUInfo{LogicalCores: 8},
 				MemoryInfo: &apiv1.MachineMemoryInfo{TotalBytes: 1024},
 				NICInfo: &apiv1.MachineNICInfo{PrivateIPInterfaces: []apiv1.MachineNetworkInterface{
-					nic("enP22s22f0np0", "fe80::a288:c2ff:fe3c:1"),
+					nic("lepton0", "10.0.0.4"),
 				}},
 			}, nil
 		},
 		func(ip string) *providers.Info {
-			return &providers.Info{Provider: "mistral-compute-mistralcomputeholdingsas", PublicIP: ip}
+			return &providers.Info{Provider: "unknown", PublicIP: ip}
 		},
 		func() (string, error) { return "100Gi", nil },
 		func(nvidianvml.Instance) (string, error) { return "8", nil },
-		defaultRouteHostIPv4("bond0", "7.251.157.169"),
+		defaultRouteHostIPv4("bond0", "192.0.2.10"),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, "7.251.157.169", req.Network.PrivateIP)
+	assert.Equal(t, "192.0.2.10", req.Network.PrivateIP)
 	assert.Equal(t, "203.0.113.1", req.Network.PublicIP)
 }

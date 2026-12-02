@@ -12,18 +12,13 @@ import (
 //
 // Precedence:
 //  1. providerPrivateIP from provider metadata (IMDS), reported as-is.
-//  2. the RFC1918 IPv4 on the default-route interface, the address kubelet
-//     picks as the node InternalIP. This wins over other NICs because hosts
-//     can carry RFC1918 addresses on non-LAN links that nicInfo keeps on
-//     purpose (e.g., the lepton0 dummy link holding the node cluster IP, which
-//     sorts before a 10.78.x LAN address).
-//  3. the first RFC1918 IPv4 in nicInfo (overlay/CNI interfaces are already
-//     excluded by GetMachineNICInfo). This covers hosts whose only RFC1918
-//     address is on a non-default-route NIC (e.g., eni*/lepton*).
-//  4. the non-RFC1918 IPv4 on the default-route interface. This covers
-//     bare-metal hosts without IMDS whose host network uses non-RFC1918
-//     internal ranges (e.g., 7.0.0.0/8), which step 3 cannot see.
-//  5. empty.
+//  2. the RFC1918 IPv4 on the default-route interface.
+//  3. the first RFC1918 IPv4 in nicInfo other than lepton0.
+//  4. the remaining usable IPv4 on the default-route interface. Some hosts use
+//     non-RFC1918 addresses on their LAN, which the NIC fallback cannot see.
+//  5. the RFC1918 IPv4 on lepton0. This dummy interface may hold a stale
+//     cluster IP during re-enrollment, so use it only when no host IP is found.
+//  6. empty.
 //
 // publicIP is never returned from steps 2 or 4.
 func SelectPrivateIP(providerPrivateIP string, publicIP string, nicInfo *apiv1.MachineNICInfo) string {
@@ -49,26 +44,35 @@ func selectPrivateIP(
 		return hostIP.Addr.String()
 	}
 
+	var leptonIP string
 	if nicInfo != nil {
 		for _, iface := range nicInfo.PrivateIPInterfaces {
 			if iface.IP == "" {
 				continue
 			}
 			if iface.Addr.IsPrivate() && iface.Addr.Is4() {
+				if iface.Interface == "lepton0" {
+					if leptonIP == "" {
+						leptonIP = iface.IP
+					}
+					continue
+				}
 				log.Logger.Infow("provider private IP not available, using local network interface", "ip", iface.IP, "interface", iface.Interface)
 				return iface.IP
 			}
 		}
 	}
 
-	if !hostIPOK {
-		return ""
+	if hostIPOK {
+		log.Logger.Infow("provider private IP and RFC1918 host interface IP not available, using default-route host IP",
+			"ip", hostIP.Addr.String(),
+			"interface", hostIP.Iface.Name)
+		return hostIP.Addr.String()
 	}
-	log.Logger.Infow("provider private IP and RFC1918 interface IP not available, using default-route host IP",
-		"ip", hostIP.Addr.String(),
-		"interface", hostIP.Iface.Name,
-		"reason", "interface holds the default route (kubelet node InternalIP choice)")
-	return hostIP.Addr.String()
+	if leptonIP != "" {
+		log.Logger.Warnw("no host private IP found, falling back to lepton0", "ip", leptonIP)
+	}
+	return leptonIP
 }
 
 // usableDefaultRouteHostIPv4 returns the default-route host IPv4 when it is a
