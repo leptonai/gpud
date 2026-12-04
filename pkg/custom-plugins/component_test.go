@@ -638,7 +638,7 @@ func TestComponent_Start_PeriodicInterval(t *testing.T) {
 		ctx: ctx,
 		spec: &Spec{
 			PluginName: "test-plugin-periodic-interval",
-			Interval: metav1.Duration{Duration: time.Second},
+			Interval:   metav1.Duration{Duration: time.Second},
 		},
 	}
 

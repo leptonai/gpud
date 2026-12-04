@@ -57,7 +57,7 @@ func TestScanPersistsDetectedEvents(t *testing.T) {
 	query := fmt.Sprintf("SELECT timestamp, event_type, event_reason FROM %s WHERE event_type != '' ORDER BY timestamp", s.historyTable)
 	rows, err := dbRO.QueryContext(ctx, query)
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { assert.NoError(t, rows.Close()) }()
 
 	type eventMark struct {
 		timestamp int64

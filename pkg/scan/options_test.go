@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
 	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 
 	"github.com/leptonai/gpud/components"

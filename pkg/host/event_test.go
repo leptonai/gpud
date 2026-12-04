@@ -170,7 +170,7 @@ func TestRecordEventOlderThanLatest(t *testing.T) {
 	store, err := eventstore.New(dbRW, dbRO, eventstore.DefaultRetention)
 	require.NoError(t, err)
 	rebootStore := newTestRebootStore(store)
-	defer rebootStore.Close()
+	defer func() { assert.NoError(t, rebootStore.Close()) }()
 
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)

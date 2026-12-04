@@ -200,7 +200,7 @@ func TestStart_TickerRechecks(t *testing.T) {
 	}
 	comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: instance})
 	require.NoError(t, err)
-	defer comp.Close()
+	defer func() { assert.NoError(t, comp.Close()) }()
 	require.NoError(t, comp.Start())
 
 	select {

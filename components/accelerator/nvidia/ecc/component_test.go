@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -486,36 +487,30 @@ func TestStart(t *testing.T) {
 }
 
 func TestECCStartPeriodicCheck(t *testing.T) {
-	calls := make(chan struct{}, 2)
-	getDevicesFunc := func() map[string]device.Device {
-		select {
-		case calls <- struct{}{}:
-		default:
+	synctest.Test(t, func(t *testing.T) {
+		var checks atomic.Int32
+		getDevices := func() map[string]device.Device {
+			checks.Add(1)
+			return nil
 		}
-		return map[string]device.Device{}
-	}
+		component := MockECCComponent(t.Context(), getDevices, nil, nil)
+		t.Cleanup(func() { assert.NoError(t, component.Close()) })
+		require.NoError(t, component.Start())
 
-	component := MockECCComponent(t.Context(), getDevicesFunc, nil, nil)
-	t.Cleanup(func() { assert.NoError(t, component.Close()) })
-	require.NoError(t, component.Start())
-
-	select {
-	case <-calls:
-	case <-time.After(5 * time.Second):
-		t.Fatal("initial check did not enumerate devices")
-	}
-
-	require.Eventually(t, func() bool {
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load(), "Start should check immediately")
 		states := component.LastHealthStates()
-		return len(states) == 1 && states[0].Health == apiv1.HealthStateTypeHealthy &&
-			states[0].Reason == "all 0 GPU(s) were checked, no ECC issue found"
-	}, 5*time.Second, 10*time.Millisecond, "initial check should publish a healthy result")
+		require.Len(t, states, 1)
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, states[0].Health)
 
-	select {
-	case <-calls:
-	case <-time.After(70 * time.Second):
-		t.Fatal("periodic check did not enumerate devices")
-	}
+		time.Sleep(time.Minute - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load(), "no repeat check before one minute")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(2), checks.Load(), "repeat check at one minute")
+	})
 }
 
 func TestClose(t *testing.T) {

@@ -152,7 +152,7 @@ func TestTailscalePeriodicRecheck(t *testing.T) {
 		}).Build()
 
 		c := mockComponent(context.Background(), false, true, nil)
-		defer c.Close()
+		defer func() { assert.NoError(t, c.Close()) }()
 		calls := make(chan int, 2)
 		callCount := 0 // Only the background check invokes this callback.
 		c.checkTailscaledInstalled = func() bool {

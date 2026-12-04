@@ -1392,7 +1392,7 @@ func TestHealthStateInvalidAndUnknownXIDDetails(t *testing.T) {
 			wantUnchangedEvent:  true,
 		},
 		{
-			name:            "uncatalogued xid with empty event type",
+			name:            "uncataloged XID with empty event type",
 			xid:             99999,
 			wantUnknownType: true,
 		},

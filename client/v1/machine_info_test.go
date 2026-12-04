@@ -122,7 +122,7 @@ func TestGetMachineInfoInvalidURL(t *testing.T) {
 }
 
 func TestGetMachineInfoNilContext(t *testing.T) {
-	info, err := GetMachineInfo(nil, "http://localhost")
+	info, err := GetMachineInfo(nil, "http://localhost") //nolint:staticcheck // Intentionally exercise the nil context error path.
 	assert.Nil(t, info)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create request")

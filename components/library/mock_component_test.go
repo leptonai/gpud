@@ -80,7 +80,7 @@ func TestLibraryBackgroundPCIRecheck(t *testing.T) {
 
 		created, err := New(&components.GPUdInstance{})
 		require.NoError(t, err)
-		defer created.Close()
+		defer func() { assert.NoError(t, created.Close()) }()
 		comp, ok := created.(*component)
 		require.True(t, ok)
 
@@ -147,7 +147,7 @@ func TestLibraryDriverRootDiscovery(t *testing.T) {
 		mockey.Mock(driverroot.Existing).To(func() []string { return roots }).Build()
 		created, err := New(&components.GPUdInstance{NVMLInstance: &fakeNVMLInstanceLibrary{}})
 		require.NoError(t, err)
-		defer created.Close()
+		defer func() { assert.NoError(t, created.Close()) }()
 		comp, ok := created.(*component)
 		require.True(t, ok)
 		comp.libraries = map[string][]string{libraryName: {}}

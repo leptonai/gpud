@@ -32,7 +32,7 @@ func TestWatcher_EmptyReadThenMalformedMessage(t *testing.T) {
 	mockey.PatchConvey("watcher continues after an empty read and logs a malformed message", t, func() {
 		tmp, err := os.CreateTemp(t.TempDir(), "kmsg")
 		require.NoError(t, err)
-		defer tmp.Close()
+		defer func() { require.NoError(t, tmp.Close()) }()
 
 		logPath := filepath.Join(t.TempDir(), "watcher.log")
 		config := log.DefaultLoggerConfig()
@@ -93,10 +93,9 @@ func TestWatcher_EmptyReadThenMalformedMessage(t *testing.T) {
 			if err != nil {
 				return false
 			}
-			defer f.Close()
 			buf := make([]byte, 8192)
 			n, err := syscall.Read(int(f.Fd()), buf)
-			if err != nil {
+			if closeErr := f.Close(); err != nil || closeErr != nil {
 				return false
 			}
 			entry := string(buf[:n])

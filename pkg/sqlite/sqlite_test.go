@@ -174,8 +174,10 @@ func (c *sizeQueryConnector) Driver() driver.Driver                        { ret
 func (c *sizeQueryConnector) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("prepare not supported")
 }
-func (c *sizeQueryConnector) Close() error              { return nil }
-func (c *sizeQueryConnector) Begin() (driver.Tx, error) { return nil, errors.New("begin not supported") }
+func (c *sizeQueryConnector) Close() error { return nil }
+func (c *sizeQueryConnector) Begin() (driver.Tx, error) {
+	return nil, errors.New("begin not supported")
+}
 func (c *sizeQueryConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.queries = append(c.queries, query)
 	if len(c.steps) == 0 {

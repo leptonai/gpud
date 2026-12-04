@@ -107,7 +107,9 @@ func TestGetECCErrors_DeviceMemorySecondQuery(t *testing.T) {
 					GetMemoryErrorCounterFunc: func(errorType nvml.MemoryErrorType, counterType nvml.EccCounterType, location nvml.MemoryLocation) (uint64, nvml.Return) {
 						if counterType == query.counterType && errorType == query.errorType && location == nvml.MEMORY_LOCATION_DEVICE_MEMORY {
 							matches++
-							// DRAM and device memory have the same NVML location value.
+							// NVML aliases DRAM and device memory to the same location.
+							// Let the first (DRAM) query succeed to exercise handling of
+							// an error from the second query in the current sequence.
 							if matches == 2 {
 								return 0, response.ret
 							}

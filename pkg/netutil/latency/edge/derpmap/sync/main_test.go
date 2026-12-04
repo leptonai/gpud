@@ -12,8 +12,9 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
-	"github.com/leptonai/gpud/pkg/netutil/latency/edge/derpmap"
 	"tailscale.com/tailcfg"
+
+	"github.com/leptonai/gpud/pkg/netutil/latency/edge/derpmap"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

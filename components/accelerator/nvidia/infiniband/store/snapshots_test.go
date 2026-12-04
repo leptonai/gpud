@@ -74,7 +74,7 @@ func TestReadDevPortSnapshotsDriverErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			db := sql.OpenDB(&snapshotErrorConnector{queryErr: tt.queryErr, rowsErr: tt.rowsErr})
-			defer db.Close()
+			defer func() { assert.NoError(t, db.Close()) }()
 			store := &ibPortsStore{rootCtx: context.Background(), historyTable: "test_snapshots", dbRO: db}
 
 			snapshots, err := store.readDevPortSnapshots("mlx5_0", 1, time.Time{})

@@ -541,7 +541,7 @@ func TestCheck_NVMLInitializationError(t *testing.T) {
 		NVMLInstance: nvidianvml.NewErrored(errors.New("device handle unavailable")),
 	})
 	require.NoError(t, err)
-	defer c.Close()
+	defer func() { assert.NoError(t, c.Close()) }()
 
 	result, ok := c.Check().(*checkResult)
 	require.True(t, ok)
@@ -793,7 +793,7 @@ func TestEvents_BucketGetError(t *testing.T) {
 	storeErr := errors.New("event retrieval failed")
 	bucket := &getErrorBucket{err: storeErr}
 	comp := mockComponentWithBucket(context.Background(), nil, nil, bucket)
-	defer comp.Close()
+	defer func() { assert.NoError(t, comp.Close()) }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -831,7 +831,7 @@ func TestCheck_EventStoreErrors(t *testing.T) {
 				bucket,
 			))
 			comp.getTimeNowFunc = func() time.Time { return now }
-			defer comp.Close()
+			defer func() { assert.NoError(t, comp.Close()) }()
 
 			result := comp.Check()
 			cr, ok := result.(*checkResult)

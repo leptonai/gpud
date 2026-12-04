@@ -75,7 +75,7 @@ func TestHealthEventEnumContract(t *testing.T) {
 		{"UNSPECIFIED", ProcessingStrategy_UNSPECIFIED, 0, true},
 		{"EXECUTE_REMEDIATION", ProcessingStrategy_EXECUTE_REMEDIATION, 1, true},
 		{"STORE_ONLY", ProcessingStrategy_STORE_ONLY, 2, true},
-		{"STORE_AND_ANALYSE", ProcessingStrategy_STORE_AND_ANALYSE, 3, true},
+		{"STORE_AND_ANALYSE", ProcessingStrategy_STORE_AND_ANALYSE, 3, true}, //nolint:misspell // Preserve the protobuf enum name.
 		{"123", ProcessingStrategy(123), 123, false},
 	}
 	for _, tc := range strategies {

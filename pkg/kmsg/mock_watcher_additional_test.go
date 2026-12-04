@@ -36,7 +36,7 @@ func (r rawConnReadError) Control(f func(uintptr)) error {
 	f(0)
 	return nil
 }
-func (r rawConnReadError) Read(func(uintptr) bool) error { return r.err }
+func (r rawConnReadError) Read(func(uintptr) bool) error  { return r.err }
 func (r rawConnReadError) Write(func(uintptr) bool) error { return nil }
 
 func TestNewWatcher_Success_WithMockey(t *testing.T) {

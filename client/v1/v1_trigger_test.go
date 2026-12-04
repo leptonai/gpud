@@ -115,9 +115,10 @@ func TestTriggerComponentCheck(t *testing.T) {
 			case httputil.RequestHeaderJSON:
 				opts = append(opts, WithRequestContentTypeJSON())
 			}
-			if tt.acceptEncoding == httputil.RequestHeaderEncodingGzip {
+			switch tt.acceptEncoding {
+			case httputil.RequestHeaderEncodingGzip:
 				opts = append(opts, WithAcceptEncodingGzip())
-			} else if tt.acceptEncoding == "identity" {
+			case "identity":
 				opts = append(opts, func(op *Op) {
 					op.requestAcceptEncoding = "identity"
 				})

@@ -22,7 +22,7 @@ func TestFlattenParentDeviceName(t *testing.T) {
 		{
 			name: "nested device uses enclosing parent",
 			blks: BlockDevices{{
-				Name: "/dev/sda",
+				Name:     "/dev/sda",
 				Children: []BlockDevice{{Name: "/dev/sda1", ParentDeviceName: "/dev/other"}},
 			}},
 			want: FlattenedBlockDevices{

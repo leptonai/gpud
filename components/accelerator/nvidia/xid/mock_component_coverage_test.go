@@ -650,7 +650,7 @@ func TestNew_ReadAllKmsgSetOnLinuxRoot_WithMockey(t *testing.T) {
 		require.NotNil(t, comp)
 
 		c := mustComponent(t, comp)
-		defer c.Close()
+		defer func() { assert.NoError(t, c.Close()) }()
 		require.NotNil(t, c.readAllKmsg)
 		messages, readErr := c.readAllKmsg(ctx)
 		assert.Same(t, ctx, gotCtx)

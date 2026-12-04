@@ -552,7 +552,7 @@ func TestStart_TickerRechecks(t *testing.T) {
 		},
 	}
 	component := MockMemoryComponent(context.Background(), instance, nil)
-	defer component.Close()
+	defer func() { assert.NoError(t, component.Close()) }()
 	require.NoError(t, component.Start())
 
 	timeout := time.NewTimer(5 * time.Second)

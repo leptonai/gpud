@@ -179,7 +179,7 @@ func TestReadCustomPluginSpecs_Comprehensive(t *testing.T) {
 }
 
 func TestGetPluginSpecs_NilContext(t *testing.T) {
-	specs, err := GetPluginSpecs(nil, "http://localhost:8080")
+	specs, err := GetPluginSpecs(nil, "http://localhost:8080") //nolint:staticcheck // Intentionally exercise the nil context error path.
 	require.Error(t, err)
 	assert.Nil(t, specs)
 	assert.Contains(t, err.Error(), "failed to create request")

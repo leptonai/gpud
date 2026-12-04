@@ -35,7 +35,7 @@ func TestSendRequest_ConstructionErrors(t *testing.T) {
 	})
 
 	t.Run("nil context", func(t *testing.T) {
-		resp, err := sendRequest(nil, endpoint, apiv1.LoginRequest{}, "", "")
+		resp, err := sendRequest(nil, endpoint, apiv1.LoginRequest{}, "", "") //nolint:staticcheck // Intentionally exercise the nil context error path.
 		require.Nil(t, resp)
 		require.Error(t, err)
 		require.ErrorContains(t, err, "error creating request")

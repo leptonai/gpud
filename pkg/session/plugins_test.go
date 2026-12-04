@@ -212,7 +212,7 @@ type testPluginRegisteree struct {
 	spec   pkgcustomplugins.Spec
 }
 
-func (c *testPluginRegisteree) IsCustomPlugin() bool { return c.custom }
+func (c *testPluginRegisteree) IsCustomPlugin() bool        { return c.custom }
 func (c *testPluginRegisteree) Spec() pkgcustomplugins.Spec { return c.spec }
 
 func TestProcessGetPluginSpecs_CustomPlugins(t *testing.T) {

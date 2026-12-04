@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
-	"github.com/leptonai/gpud/pkg/gpud-manager"
+	gpudmanager "github.com/leptonai/gpud/pkg/gpud-manager"
 	"github.com/leptonai/gpud/pkg/gpud-manager/controllers"
 	"github.com/leptonai/gpud/pkg/gpud-manager/packages"
 )

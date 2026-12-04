@@ -110,11 +110,12 @@ func TestNewComponent_PstoreImportErrors(t *testing.T) {
 					Type:      string(apiv1.EventTypeWarning),
 					Message:   "panic",
 				}
-				if tt.name == "find" {
+				switch tt.name {
+				case "find":
 					assert.Equal(t, []eventstore.Event{wantEvent}, bucket.events)
-				} else if tt.name == "insert" {
+				case "insert":
 					assert.Equal(t, []eventstore.Event{wantEvent, wantEvent}, bucket.events)
-				} else {
+				default:
 					assert.Empty(t, bucket.events)
 				}
 			})

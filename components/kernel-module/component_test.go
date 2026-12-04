@@ -91,7 +91,7 @@ func TestCheckResultMissingModuleAccessors(t *testing.T) {
 	require.NoError(t, err)
 	c, ok := comp.(*component)
 	require.True(t, ok)
-	defer c.Close()
+	defer func() { assert.NoError(t, c.Close()) }()
 
 	c.getAllModulesFunc = func() ([]string, error) {
 		return []string{"module1"}, nil

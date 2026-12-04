@@ -26,8 +26,10 @@ func (d *metricsErrorDriver) Open(string) (driver.Conn, error) { return d, nil }
 func (d *metricsErrorDriver) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("prepare not supported")
 }
-func (d *metricsErrorDriver) Close() error              { return nil }
-func (d *metricsErrorDriver) Begin() (driver.Tx, error) { return nil, errors.New("begin not supported") }
+func (d *metricsErrorDriver) Close() error { return nil }
+func (d *metricsErrorDriver) Begin() (driver.Tx, error) {
+	return nil, errors.New("begin not supported")
+}
 func (d *metricsErrorDriver) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
 	if d.queryErr != nil {
 		return nil, d.queryErr

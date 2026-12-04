@@ -656,7 +656,7 @@ func TestStart_TickerRechecks(t *testing.T) {
 		}
 		return Temperature{UUID: gotUUID}, nil
 	})
-	defer comp.Close()
+	defer func() { assert.NoError(t, comp.Close()) }()
 
 	require.NoError(t, comp.Start())
 	select {
