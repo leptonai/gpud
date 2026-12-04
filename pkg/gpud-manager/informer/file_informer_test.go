@@ -1,6 +1,7 @@
 package informer
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,6 +110,37 @@ func TestAddDirectory(t *testing.T) {
 
 	// Verify that the file was not added
 	assert.False(t, watchedDirs[testFile], "File should not have been added to watcher")
+}
+
+func TestAddDirectoryErrors(t *testing.T) {
+	t.Run("missing root", func(t *testing.T) {
+		watcher, err := fsnotify.NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = watcher.Close() }()
+
+		err = addDirectory(watcher, filepath.Join(t.TempDir(), "missing"))
+		if !os.IsNotExist(err) {
+			t.Fatalf("addDirectory error = %v, want a nonexistent path error", err)
+		}
+	})
+
+	t.Run("closed watcher", func(t *testing.T) {
+		root := t.TempDir()
+		watcher, err := fsnotify.NewWatcher()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := watcher.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		err = addDirectory(watcher, root)
+		if !errors.Is(err, fsnotify.ErrClosed) {
+			t.Fatalf("addDirectory error = %v, want %v", err, fsnotify.ErrClosed)
+		}
+	})
 }
 
 func TestResolveDependencies(t *testing.T) {
@@ -287,6 +319,48 @@ echo "Test package"`
 		assert.Equal(t, 30*time.Second, info.TotalTime)
 	case <-time.After(1 * time.Second):
 		t.Fatal("Expected package info not received")
+	}
+}
+
+func TestFileInformerMissingPackageScript(t *testing.T) {
+	packagesDir := t.TempDir()
+	missingDir := filepath.Join(packagesDir, "a-missing")
+	validDir := filepath.Join(packagesDir, "b-valid")
+	for _, dir := range []string{missingDir, validDir} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	validScript := filepath.Join(validDir, "init.sh")
+	scriptContent := `#!/bin/bash
+#GPUD_PACKAGE_VERSION=1.2.3
+#GPUD_PACKAGE_DEPENDENCY=dep1:1.0.0,dep2:2.0.0
+#GPUD_PACKAGE_INSTALL_TIME=30s
+echo "Test package"`
+	if err := os.WriteFile(validScript, []byte(scriptContent), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	fi := &fileInformer{packagesDir: packagesDir, rootDir: packagesDir}
+	ch := make(chan packages.PackageInfo, 2)
+	fi.processInitialPackages(ch)
+	if len(ch) != 1 {
+		t.Fatalf("got %d initial packages, want 1", len(ch))
+	}
+	info := <-ch
+	assert.Equal(t, "b-valid", info.Name)
+	assert.Equal(t, validScript, info.ScriptPath)
+	assert.Equal(t, "1.2.3", info.TargetVersion)
+	assert.Equal(t, [][]string{{"dep1", "1.0.0"}, {"dep2", "2.0.0"}}, info.Dependency)
+	assert.Equal(t, 30*time.Second, info.TotalTime)
+
+	missingScript := filepath.Join(missingDir, "init.sh")
+	fi.handleFileEvent(nil, fsnotify.Event{Name: missingScript, Op: fsnotify.Write}, ch)
+	select {
+	case info := <-ch:
+		t.Fatalf("unexpected package for missing script: %+v", info)
+	default:
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -138,6 +139,49 @@ func TestStart(t *testing.T) {
 	c.lastMu.RUnlock()
 
 	assert.NotNil(t, lastCheckResult, "lastCheckResult should be updated after Start")
+}
+
+func TestTailscalePeriodicRecheck(t *testing.T) {
+	mockey.PatchConvey("ticker triggers a new health check", t, func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		ticks := make(chan time.Time, 1)
+		ticker.C = ticks
+		mockey.Mock(time.NewTicker).To(func(_ time.Duration) *time.Ticker {
+			return ticker
+		}).Build()
+
+		c := mockComponent(context.Background(), false, true, nil)
+		defer func() { assert.NoError(t, c.Close()) }()
+		calls := make(chan int, 2)
+		callCount := 0 // Only the background check invokes this callback.
+		c.checkTailscaledInstalled = func() bool {
+			callCount++
+			calls <- callCount
+			return callCount > 1
+		}
+
+		waitCall := func(want int) {
+			select {
+			case got := <-calls:
+				require.Equal(t, want, got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for tailscale check")
+			}
+		}
+
+		require.NoError(t, c.Start())
+		waitCall(1)
+		ticks <- time.Now()
+		waitCall(2)
+		require.Eventually(t, func() bool {
+			c.lastMu.RLock()
+			defer c.lastMu.RUnlock()
+			result := c.lastCheckResult
+			return result != nil && result.HealthStateType() == apiv1.HealthStateTypeHealthy &&
+				result.Summary() == "tailscaled service is active/running"
+		}, 5*time.Second, 10*time.Millisecond, "the second check should publish the running health state")
+	})
 }
 
 func TestClose(t *testing.T) {

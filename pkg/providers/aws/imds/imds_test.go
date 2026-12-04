@@ -109,6 +109,51 @@ func TestFetchIMDSV2Token(t *testing.T) {
 	}
 }
 
+func TestFetchMetadataTransportErrors(t *testing.T) {
+	const unsupportedURL = "unsupported://example"
+	tests := []struct {
+		name          string
+		tokenFails    bool
+		expectedError string
+	}{
+		{name: "token transport error", tokenFails: true, expectedError: "failed to fetch IMDS token"},
+		{name: "metadata transport error", expectedError: "failed to fetch metadata"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tokenRequests := make(chan struct{}, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPut {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				tokenRequests <- struct{}{}
+				_, _ = w.Write([]byte("test-token"))
+			}))
+			defer server.Close()
+
+			tokenURL := server.URL
+			if tc.tokenFails {
+				tokenURL = unsupportedURL
+			}
+			metadata, status, err := fetchMetadataByPathWithStatusCode(context.Background(), tokenURL, unsupportedURL)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.expectedError)
+			require.Contains(t, err.Error(), "unsupported protocol scheme")
+			require.Empty(t, metadata)
+			require.Zero(t, status)
+			if !tc.tokenFails {
+				select {
+				case <-tokenRequests:
+				default:
+					t.Fatal("expected a successful token request before metadata request")
+				}
+			}
+		})
+	}
+}
+
 func TestFetchMetadataByPath(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -393,6 +438,30 @@ func TestFetchRegion(t *testing.T) {
 			expectedRegion: "us-west-2",
 		},
 		{
+			name: "fallback rejects malformed availability zone",
+			mockHandler: func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodPut:
+					w.WriteHeader(http.StatusOK)
+					_, err := w.Write([]byte("test-token"))
+					require.NoError(t, err)
+				case http.MethodGet:
+					require.Equal(t, "test-token", r.Header.Get(headerToken))
+					if r.URL.Path == "/placement/region" {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					require.Equal(t, "/placement/availability-zone", r.URL.Path)
+					w.WriteHeader(http.StatusOK)
+					_, err := w.Write([]byte("us-east-1!a"))
+					require.NoError(t, err)
+				default:
+					t.Fatalf("Unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+			},
+			expectedError: "failed to derive region from availability zone \"us-east-1!a\"",
+		},
+		{
 			name: "region and availability zone fail",
 			mockHandler: func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method {
@@ -423,6 +492,7 @@ func TestFetchRegion(t *testing.T) {
 			if tc.expectedError != "" {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), tc.expectedError)
+				require.Empty(t, region)
 				return
 			}
 

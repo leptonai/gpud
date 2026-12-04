@@ -86,6 +86,23 @@ func TestCheckOnce(t *testing.T) {
 	}
 }
 
+func TestCheckResultMissingModuleAccessors(t *testing.T) {
+	comp, err := New(&components.GPUdInstance{KernelModulesToCheck: []string{"module1", "module2"}})
+	require.NoError(t, err)
+	c, ok := comp.(*component)
+	require.True(t, ok)
+	defer func() { assert.NoError(t, c.Close()) }()
+
+	c.getAllModulesFunc = func() ([]string, error) {
+		return []string{"module1"}, nil
+	}
+
+	result := c.Check()
+	require.NotNil(t, result)
+	assert.Equal(t, `missing modules: ["module2"]`, result.Summary())
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.HealthStateType())
+}
+
 func TestStates(t *testing.T) {
 	tests := []struct {
 		name           string

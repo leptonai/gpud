@@ -2,6 +2,7 @@ package firmware
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -292,6 +293,16 @@ func TestCollectNICs_MissingOrEmptyRoot(t *testing.T) {
 	assert.Empty(t, collectNICs(os.DirFS(filepath.Join(t.TempDir(), "missing"))))
 	assert.Empty(t, collectNICs(os.DirFS(t.TempDir())))
 	assert.Empty(t, collectNICs(fstest.MapFS{}))
+}
+
+type permissionErrorFS struct{}
+
+func (permissionErrorFS) Open(name string) (fs.File, error) {
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+}
+
+func TestCollectNICs_RootPermissionError(t *testing.T) {
+	assert.Nil(t, collectNICs(permissionErrorFS{}))
 }
 
 func TestCollectNICs_FollowsSysfsSymlinks(t *testing.T) {

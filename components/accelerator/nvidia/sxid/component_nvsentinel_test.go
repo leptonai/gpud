@@ -68,6 +68,45 @@ func newTestComponentWithNVSentinel(t *testing.T, src nvsentinel.Source) *compon
 	return c
 }
 
+type closedSubscriptionSource struct {
+	*nvsentineltest.FakeSource
+	ch <-chan nvsentinel.HealthEvent
+}
+
+func (s *closedSubscriptionSource) Subscribe() (<-chan nvsentinel.HealthEvent, func()) {
+	return s.ch, func() {}
+}
+
+func TestNVSentinelSXidClosedSubscription(t *testing.T) {
+	ev := newNVSentinelSXidEvent("12028")
+	ch := make(chan nvsentinel.HealthEvent, 1)
+	ch <- ev
+	close(ch)
+	src := &closedSubscriptionSource{FakeSource: nvsentineltest.NewFakeSource(), ch: ch}
+	c := newTestComponentWithNVSentinel(t, src)
+
+	var pending pendingEvent
+	select {
+	case pending = <-c.extraEventCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the buffered event")
+	}
+	require.NotNil(t, pending.event)
+	require.NotNil(t, pending.nvsEvent)
+	assert.Equal(t, ev, *pending.nvsEvent)
+	assert.Equal(t, ev.ID, pending.event.ExtraInfo[EventKeyNVSentinelEventID])
+	var detail sxidErrorEventDetail
+	require.NoError(t, json.Unmarshal([]byte(pending.event.ExtraInfo[EventKeyErrorSXidData]), &detail))
+	assert.Equal(t, uint64(12028), detail.SXid)
+	assert.Equal(t, dataSourceNVSentinel, detail.DataSource)
+
+	select {
+	case extra := <-c.extraEventCh:
+		t.Fatalf("unexpected additional event after subscription closed: %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 func TestMatchNVSentinelSXid(t *testing.T) {
 	c := &component{}
 
@@ -130,6 +169,63 @@ func TestNVSentinelSXidEventInserted(t *testing.T) {
 	// The NVSentinel recommended action wins over the catalog action.
 	require.NotNil(t, detail.SuggestedActionsByGPUd)
 	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, detail.SuggestedActionsByGPUd.RepairActions)
+}
+
+func TestNVSentinelSXidTwinLookupFailureQueuesEvent(t *testing.T) {
+	src := nvsentineltest.NewFakeSource()
+	getCalled := make(chan struct{}, 1)
+	c := &component{
+		ctx:            context.Background(),
+		eventBucket:    &mockEventBucket{getError: errors.New("lookup failed"), getCalled: getCalled},
+		extraEventCh:   make(chan pendingEvent, 1),
+		nvsSource:      src,
+		nvsDedupWindow: 2 * time.Minute,
+	}
+	ev := newNVSentinelSXidEvent("12028")
+	ev.Entities[1].Value = " PCI:0000:05:00.0 "
+
+	c.onNVSentinelEvent(ev)
+
+	require.Len(t, getCalled, 1)
+	require.Len(t, c.extraEventCh, 1)
+	pending := <-c.extraEventCh
+	require.NotNil(t, pending.event)
+	require.NotNil(t, pending.nvsEvent)
+	assert.Equal(t, ev, *pending.nvsEvent)
+	assert.Equal(t, EventNameErrorSXid, pending.event.Name)
+	assert.Equal(t, string(apiv1.EventTypeFatal), pending.event.Type)
+	assert.Equal(t, ev.ID, pending.event.ExtraInfo[EventKeyNVSentinelEventID])
+	assert.Equal(t, "0000:05:00.0", pending.event.ExtraInfo[EventKeyNVSentinelSwitchPCI])
+
+	var detail sxidErrorEventDetail
+	require.NoError(t, json.Unmarshal([]byte(pending.event.ExtraInfo[EventKeyErrorSXidData]), &detail))
+	assert.Equal(t, uint64(12028), detail.SXid)
+	assert.Equal(t, dataSourceNVSentinel, detail.DataSource)
+	assert.False(t, src.Covers(time.Hour, func(nvsentinel.HealthEvent) bool { return true }))
+}
+
+func TestNVSentinelSXidCancelledBeforeQueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	src := nvsentineltest.NewFakeSource()
+	getCalled := make(chan struct{}, 1)
+	c := &component{
+		ctx:            ctx,
+		eventBucket:    &mockEventBucket{getCalled: getCalled},
+		extraEventCh:   make(chan pendingEvent),
+		nvsSource:      src,
+		nvsDedupWindow: 2 * time.Minute,
+	}
+
+	c.onNVSentinelEvent(newNVSentinelSXidEvent("12028"))
+
+	require.Len(t, getCalled, 1)
+	select {
+	case <-c.extraEventCh:
+		t.Fatal("unexpected queued event after cancellation")
+	default:
+	}
+	assert.False(t, src.Covers(time.Hour, func(nvsentinel.HealthEvent) bool { return true }))
 }
 
 func TestNVSentinelSXidKmsgSuppressedWhenCovered(t *testing.T) {

@@ -48,6 +48,51 @@ func TestManager_Start_ResolveDataDirError(t *testing.T) {
 	})
 }
 
+func TestManager_Start_ControllerRunError(t *testing.T) {
+	mockey.PatchConvey("controller run error", t, func() {
+		tmpDir := t.TempDir()
+		mockey.Mock(pkgconfig.ResolveDataDir).To(func(dataDir string) (string, error) {
+			return tmpDir, nil
+		}).Build()
+
+		ch := make(chan packages.PackageInfo)
+		mockey.Mock(informer.NewFileInformer).To(func(dataDir string) chan packages.PackageInfo {
+			return ch
+		}).Build()
+
+		controller := controllers.NewPackageController(ch)
+		previousGlobal := GlobalController
+		t.Cleanup(func() { GlobalController = previousGlobal })
+		globalSentinel := controllers.NewPackageController(ch)
+		GlobalController = globalSentinel
+		mockey.Mock(controllers.NewPackageController).To(func(watcher chan packages.PackageInfo) *controllers.PackageController {
+			return controller
+		}).Build()
+
+		runErr := errors.New("controller run failed")
+		var gotController *controllers.PackageController
+		var gotCtx context.Context
+		mockey.Mock((*controllers.PackageController).Run).To(func(c *controllers.PackageController, ctx context.Context) error {
+			gotController = c
+			gotCtx = ctx
+			return runErr
+		}).Build()
+
+		manager, err := New("/tmp/test")
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		err = manager.Start(ctx)
+		require.ErrorIs(t, err, runErr)
+		assert.Same(t, controller, gotController)
+		assert.Same(t, ctx, gotCtx)
+		assert.Equal(t, tmpDir, manager.dataDir)
+		assert.Nil(t, manager.packageController)
+		assert.Same(t, globalSentinel, GlobalController)
+	})
+}
+
 func TestManager_Start_Success(t *testing.T) {
 	mockey.PatchConvey("start success", t, func() {
 		tmpDir := t.TempDir()

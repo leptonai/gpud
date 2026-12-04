@@ -732,3 +732,34 @@ func TestCreateKernelPanicMatchFunc_MaxLinesWithoutCPUPID(t *testing.T) {
 		t.Fatalf("message = %q, want fallback panic message", message)
 	}
 }
+
+func TestKernelPanicMatcherIntegerOverflow(t *testing.T) {
+	const overflow = "9999999999999999999999999999999999999999"
+	tests := []struct {
+		name string
+		line string
+	}{
+		{name: "CPU overflow", line: "CPU: " + overflow + " PID: 112 Comm: khungtaskd"},
+		{name: "PID overflow", line: "CPU: 4 PID: " + overflow + " Comm: khungtaskd"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matcher := createKernelPanicMatchFunc()
+			for _, line := range []string{"Kernel panic - not syncing: hung_task", tt.line} {
+				eventName, message := matcher(line)
+				if eventName != "" || message != "" {
+					t.Fatalf("matcher(%q) = (%q, %q), want empty event and message", line, eventName, message)
+				}
+			}
+
+			eventName, message := matcher("CPU: 4 PID: 112 Comm: khungtaskd")
+			if eventName != "kernel_panic" {
+				t.Errorf("eventName = %q, want %q", eventName, "kernel_panic")
+			}
+			if message != "Kernel panic detected - CPU: 4, PID: 112, Process: khungtaskd" {
+				t.Errorf("message = %q, want valid CPU/PID summary", message)
+			}
+		})
+	}
+}

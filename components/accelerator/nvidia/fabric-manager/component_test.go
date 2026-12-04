@@ -1,6 +1,7 @@
 package fabricmanager
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -477,6 +478,17 @@ func TestDataString(t *testing.T) {
 	output := cr.String()
 	assert.True(t, strings.Contains(output, "GPU-0"), output)
 	assert.True(t, strings.Contains(output, "4026"), output)
+
+	// Multiple fabric state tables are rendered in order with a separator.
+	entries := []device.FabricStateEntry{
+		{GPUUUID: "GPU-0", State: "Completed", Status: "Success"},
+		{GPUUUID: "GPU-1", State: "Completed", Status: "Success"},
+	}
+	cr = &checkResult{FabricStateSupported: true, FabricStates: entries}
+	var first, second bytes.Buffer
+	entries[0].RenderTable(&first)
+	entries[1].RenderTable(&second)
+	assert.Equal(t, first.String()+"\n"+second.String(), cr.String())
 }
 
 func TestDataSummary(t *testing.T) {

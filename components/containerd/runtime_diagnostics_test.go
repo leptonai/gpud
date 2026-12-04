@@ -112,6 +112,7 @@ func TestRuntimeDiagnosticsPreserveHealthChecks(t *testing.T) {
 		diskErr, liveErr          error
 		age                       time.Duration
 		noToolkit                 bool
+		notReadyPod               bool
 		expected                  apiv1.HealthStateType
 		diagnostic                string
 		wantCalls                 int
@@ -121,6 +122,7 @@ func TestRuntimeDiagnosticsPreserveHealthChecks(t *testing.T) {
 		{name: "v2 config with live CDI disabled stays unhealthy", disk: v2ImplicitCDI, live: cdiDisabled, age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: "native CDI enabled=false", wantCalls: 2},
 		{name: "CDI cannot bypass invalid disk config", disk: invalidDisk, live: cdiOnly, age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: "native CDI enabled=true", wantCalls: 1},
 		{name: "missing required handler names pod", disk: invalidDisk, live: cdiOnly, handler: "nvidia", age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: `pod gpu-operator/device-plugin requires runtime handler "nvidia"`, wantCalls: 1},
+		{name: "non-ready sandbox does not mask missing ready handler", disk: invalidDisk, live: cdiOnly, handler: "nvidia", notReadyPod: true, age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: `pod gpu-operator/device-plugin requires runtime handler "nvidia"`, wantCalls: 1},
 		{name: "loaded handlers cannot hide broken restart config", disk: invalidDisk, live: loadedNvidia, handler: "nvidia", age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: `configured handlers ["nvidia" "runc"]`, wantCalls: 1},
 		{name: "query failure cannot downgrade unhealthy", disk: invalidDisk, liveErr: errors.New("unavailable"), age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: "live containerd runtime diagnostics unavailable", wantCalls: 1},
 		{name: "malformed status cannot downgrade unhealthy", disk: invalidDisk, live: "{", age: time.Hour, expected: apiv1.HealthStateTypeUnhealthy, diagnostic: "live containerd runtime diagnostics unavailable", wantCalls: 1},
@@ -139,7 +141,11 @@ func TestRuntimeDiagnosticsPreserveHealthChecks(t *testing.T) {
 				containerToolkitCreationThreshold: 10 * time.Minute,
 				getContainerdConfigFunc:           func() ([]byte, error) { return []byte(tt.disk), tt.diskErr },
 				listAllSandboxesFunc: func(context.Context, string) ([]PodSandbox, error) {
-					pods := []PodSandbox{{Namespace: "gpu-operator", Name: "device-plugin", State: "SANDBOX_READY", RuntimeHandler: tt.handler}}
+					var pods []PodSandbox
+					if tt.notReadyPod {
+						pods = append(pods, PodSandbox{Namespace: "example", Name: "stopped", State: "SANDBOX_NOTREADY", RuntimeHandler: "ghost"})
+					}
+					pods = append(pods, PodSandbox{Namespace: "gpu-operator", Name: "device-plugin", State: "SANDBOX_READY", RuntimeHandler: tt.handler})
 					if !tt.noToolkit {
 						pods = append(pods, PodSandbox{Name: "nvidia-container-toolkit-daemonset-test", State: "SANDBOX_READY", CreatedAt: now.Add(-tt.age).UnixNano()})
 					}
@@ -159,6 +165,10 @@ func TestRuntimeDiagnosticsPreserveHealthChecks(t *testing.T) {
 			assert.Equal(t, baseline.err, result.err)
 			assert.Equal(t, baseline.suggestedAction, result.suggestedAction)
 			assert.Equal(t, tt.wantCalls, calls)
+			if tt.notReadyPod {
+				assert.NotContains(t, result.reason, "example/stopped")
+				assert.NotContains(t, result.reason, "ghost")
+			}
 			if tt.diagnostic != "" {
 				assert.Contains(t, result.reason, baseline.reason+"; ")
 				assert.Contains(t, result.reason, tt.diagnostic)

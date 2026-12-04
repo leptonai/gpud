@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,9 +327,11 @@ func TestRunV2ConnectionRejectsInvalidManagerMessages(t *testing.T) {
 		reader     chan Body
 		statusCode int
 		reason     string
+		wantErr    string
 	}{
 		{name: "invalid hello acknowledgement", first: &sessionv2.ManagerPacket{}, reason: "invalid v2 hello acknowledgement"},
 		{name: "missing request id", followup: &sessionv2.ManagerPacket{Payload: &sessionv2.ManagerPacket_Gossip{Gossip: &sessionv2.GossipRequest{}}}, reason: "invalid v2 request"},
+		{name: "invalid events timestamps", followup: &sessionv2.ManagerPacket{RequestId: "r1", Payload: &sessionv2.ManagerPacket_GetEvents{GetEvents: &sessionv2.GetEventsRequest{}}}, reason: "invalid v2 request", wantErr: "invalid get-events start time"},
 		{name: "full request queue", followup: &sessionv2.ManagerPacket{RequestId: "r1", Payload: &sessionv2.ManagerPacket_Gossip{Gossip: &sessionv2.GossipRequest{}}}, reader: make(chan Body), statusCode: http.StatusTooManyRequests, reason: "agent request queue is full"},
 		{name: "drain notice", followup: &sessionv2.ManagerPacket{Payload: &sessionv2.ManagerPacket_DrainNotice{DrainNotice: &sessionv2.DrainNotice{ReconnectAfterMillis: 250}}}, statusCode: http.StatusServiceUnavailable, reason: "manager draining"},
 		{name: "unexpected message", followup: &sessionv2.ManagerPacket{Payload: &sessionv2.ManagerPacket_HelloAck{HelloAck: &sessionv2.HelloAck{ProtocolRevision: sessionv2.ProtocolRevision}}}, reason: "unexpected v2 manager message"},
@@ -366,6 +369,16 @@ func TestRunV2ConnectionRejectsInvalidManagerMessages(t *testing.T) {
 			sig := s.runV2Connection(ctx)
 			if sig.statusCode != tt.statusCode || sig.reason != tt.reason {
 				t.Fatalf("runV2Connection() = %+v", sig)
+			}
+			if tt.wantErr != "" {
+				if sig.err == nil || !strings.Contains(sig.err.Error(), tt.wantErr) {
+					t.Fatalf("runV2Connection() error = %v, want substring %q", sig.err, tt.wantErr)
+				}
+				select {
+				case body := <-reader:
+					t.Fatalf("unexpected request delivered: %+v", body)
+				default:
+				}
 			}
 			if tt.name == "drain notice" && sig.retryAfter != 250*time.Millisecond {
 				t.Fatalf("retryAfter = %s", sig.retryAfter)

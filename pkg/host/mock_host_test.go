@@ -363,6 +363,34 @@ func TestStop_ImmediateAsRoot(t *testing.T) {
 	})
 }
 
+func TestStop_DelayExpires(t *testing.T) {
+	mockey.PatchConvey("Stop dispatches after delay expires", t, func() {
+		mockey.Mock(stdos.Geteuid).To(func() int { return 0 }).Build()
+
+		type stopCall struct {
+			ctx context.Context
+			cmd string
+		}
+		calls := make(chan stopCall, 1)
+		mockey.Mock(runStop).To(func(ctx context.Context, cmd string) error {
+			calls <- stopCall{ctx: ctx, cmd: cmd}
+			return nil
+		}).Build()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.NoError(t, Stop(ctx, WithDelaySeconds(1)))
+
+		select {
+		case call := <-calls:
+			assert.True(t, call.ctx == ctx)
+			assert.Equal(t, "sudo systemctl stop gpud", call.cmd)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for delayed stop")
+		}
+	})
+}
+
 // --- runStop tests ---
 
 func TestRunStop_WithInvalidCommand(t *testing.T) {

@@ -110,6 +110,33 @@ func TestFileAndDirectoryExistsErrorWithMockey(t *testing.T) {
 	})
 }
 
+func TestFindLibrary_PropagatesLookupErrorsWithMockey(t *testing.T) {
+	mockey.PatchConvey("directory lookup error", t, func() {
+		wantErr := errors.New("directory lookup failed")
+		mockey.Mock(directoryExists).To(func(dir string) (bool, error) {
+			return false, wantErr
+		}).Build()
+
+		path, err := FindLibrary("libtest.so", WithSearchDirs("test-dir"))
+		assert.Empty(t, path)
+		assert.Same(t, wantErr, err)
+	})
+
+	mockey.PatchConvey("library file lookup error", t, func() {
+		wantErr := errors.New("library file lookup failed")
+		mockey.Mock(directoryExists).To(func(dir string) (bool, error) {
+			return true, nil
+		}).Build()
+		mockey.Mock(fileExists).To(func(path string) (bool, error) {
+			return false, wantErr
+		}).Build()
+
+		path, err := FindLibrary("libtest.so", WithSearchDirs("test-dir"))
+		assert.Empty(t, path)
+		assert.Same(t, wantErr, err)
+	})
+}
+
 func TestLocateLib_EvalSymlinksErrorWithMockey(t *testing.T) {
 	mockey.PatchConvey("locateLib handles EvalSymlinks error", t, func() {
 		tmpDir, err := os.MkdirTemp("", "lib-test")

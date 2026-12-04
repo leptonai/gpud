@@ -362,6 +362,53 @@ func TestNew(t *testing.T) {
 	assert.Equal(t, Name, comp.Name())
 }
 
+func TestNewClassLoaderExclusions(t *testing.T) {
+	tests := []struct {
+		name       string
+		excluded   []string
+		wantMLX5_0 bool
+	}{
+		{name: "no exclusions", wantMLX5_0: true},
+		{name: "exclude mlx5_0", excluded: []string{"mlx5_0"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			comp, err := New(&components.GPUdInstance{
+				RootCtx: context.Background(),
+				NVIDIAToolOverwrites: pkgconfigcommon.ToolOverwrites{
+					InfinibandClassRootDir:    testClassDir,
+					ExcludedInfinibandDevices: tt.excluded,
+				},
+			})
+			require.NoError(t, err)
+			c, ok := comp.(*component)
+			require.True(t, ok)
+			defer func() { assert.NoError(t, c.Close()) }()
+
+			devices, err := c.getClassDevicesFunc(c.ignoreFiles)
+			require.NoError(t, err)
+			names := make([]string, 0, len(devices))
+			for _, device := range devices {
+				names = append(names, device.Name)
+			}
+			if tt.wantMLX5_0 {
+				assert.Contains(t, names, "mlx5_0")
+			} else {
+				assert.NotContains(t, names, "mlx5_0")
+			}
+			assert.Contains(t, names, "mlx5_1")
+
+			before := time.Now()
+			now := c.getTimeNowFunc()
+			after := time.Now()
+			assert.Equal(t, time.UTC, now.Location())
+			assert.False(t, now.Before(before))
+			assert.False(t, now.After(after))
+		})
+	}
+}
+
 // mockEventStore for testing New errors
 type mockEventStore struct {
 	bucketErr error
@@ -1531,6 +1578,55 @@ func (m *testIBPortsStore) Tombstone(_ time.Time) error {
 
 func (m *testIBPortsStore) Scan() error {
 	return m.scanError
+}
+
+func TestComponentCheckWithStoreWriteErrors(t *testing.T) {
+	insertErr := errors.New("insert failed")
+	scanErr := errors.New("scan failed")
+	tests := []struct {
+		name        string
+		insertError error
+		scanError   error
+		wantReason  string
+		wantError   error
+	}{
+		{name: "insert error", insertError: insertErr, wantReason: "error inserting ib ports into store", wantError: insertErr},
+		{name: "scan error", scanError: scanErr, wantReason: "error scanning ib ports from store", wantError: scanErr},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			c := &component{
+				ctx:            ctx,
+				cancel:         cancel,
+				ibPortsStore:   &testIBPortsStore{insertError: tt.insertError, scanError: tt.scanError},
+				nvmlInstance:   &mockNVMLInstance{exists: true, productName: "Tesla V100"},
+				getTimeNowFunc: func() time.Time { return time.Now().UTC() },
+				getThresholdsFunc: func() types.ExpectedPortStates {
+					return types.ExpectedPortStates{AtLeastPorts: 1, AtLeastRate: 400}
+				},
+				getClassDevicesFunc: func(_ map[string]struct{}) (infinibandclass.Devices, error) {
+					return infinibandclass.Devices{{
+						Name: "mlx5_0",
+						Ports: []infinibandclass.Port{{
+							Port: 1, Name: "1", State: "Active", PhysState: "LinkUp",
+							RateGBSec: 400, LinkLayer: "Infiniband",
+						}},
+					}}, nil
+				},
+			}
+
+			result, ok := c.Check().(*checkResult)
+			require.True(t, ok)
+			require.NotNil(t, result)
+			assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.health)
+			assert.Equal(t, tt.wantReason, result.reason)
+			assert.Same(t, tt.wantError, result.err)
+		})
+	}
 }
 
 // Tests for LastEvents error handling

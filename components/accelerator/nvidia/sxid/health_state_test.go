@@ -35,6 +35,26 @@ func createSXidEvent(eventTime time.Time, sxid uint64, eventType apiv1.EventType
 	return ret
 }
 
+func TestUint64FromIntBoundaries(t *testing.T) {
+	tests := []struct {
+		name  string
+		input int
+		want  uint64
+		ok    bool
+	}{
+		{name: "negative", input: -1, want: 0, ok: false},
+		{name: "zero", input: 0, want: 0, ok: true},
+		{name: "positive", input: 12028, want: 12028, ok: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := uint64FromInt(tt.input)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.ok, ok)
+		})
+	}
+}
+
 func TestStateUpdateBasedOnEvents(t *testing.T) {
 	t.Run("no event found", func(t *testing.T) {
 		state := evolveHealthyState(eventstore.Events{})

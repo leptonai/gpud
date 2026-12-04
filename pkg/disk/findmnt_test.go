@@ -22,6 +22,26 @@ func TestParseFindMntOutput(t *testing.T) {
 	}
 }
 
+func TestParseFindMntOutputInvalidNumericFields(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"size", `{"filesystems":[{"size":"invalid","used":"1G","avail":"9G","use%":"10%"}]}`},
+		{"used", `{"filesystems":[{"size":"10G","used":"invalid","avail":"9G","use%":"10%"}]}`},
+		{"available", `{"filesystems":[{"size":"10G","used":"1G","avail":"invalid","use%":"10%"}]}`},
+		{"percentage", `{"filesystems":[{"size":"10G","used":"1G","avail":"9G","use%":"invalid"}]}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := ParseFindMntOutput(tc.input)
+			assert.Error(t, err)
+			assert.Nil(t, out)
+		})
+	}
+}
+
 func TestExtractMntSources(t *testing.T) {
 	tests := []struct {
 		name     string

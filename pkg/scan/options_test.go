@@ -5,6 +5,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
+
 	"github.com/leptonai/gpud/components"
 )
 
@@ -66,6 +68,33 @@ func TestWithFailureInjector(t *testing.T) {
 			option(op)
 
 			assert.Equal(t, tt.injector, op.failureInjector)
+		})
+	}
+}
+
+func TestWithInfinibandExpectedPortStates(t *testing.T) {
+	tests := []struct {
+		name   string
+		states infinibandtypes.ExpectedPortStates
+	}{
+		{
+			name:   "configured inventory",
+			states: infinibandtypes.ExpectedPortStates{AtLeastPorts: 8, AtLeastRate: 400},
+		},
+		{
+			name:   "explicit zero disables threshold",
+			states: infinibandtypes.ExpectedPortStates{},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			op := &Op{}
+			WithInfinibandExpectedPortStates(tt.states)(op)
+
+			if assert.NotNil(t, op.infinibandExpectedPortStates) {
+				assert.Equal(t, tt.states, *op.infinibandExpectedPortStates)
+			}
 		})
 	}
 }

@@ -174,6 +174,32 @@ func (m *mockProcessStatus) Status() ([]string, error) {
 	return m.status, m.statErr
 }
 
+func TestProcessScansSkipEntryErrors(t *testing.T) {
+	t.Run("missing process name", func(t *testing.T) {
+		root := writeFakeProc(t, 1234, "target-process")
+		t.Setenv("HOST_PROC", root)
+
+		result, err := findProcessByName(context.Background(), "target-process", func(context.Context) ([]*procs.Process, error) {
+			return []*procs.Process{{Pid: 999999}, {Pid: 1234}}, nil
+		})
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Equal(t, int32(1234), result.PID())
+	})
+
+	t.Run("unexpected status error", func(t *testing.T) {
+		valid := &mockProcessStatus{status: []string{"running"}}
+		result, err := countProcessesByStatus(context.Background(), func(context.Context) ([]ProcessStatus, error) {
+			return []ProcessStatus{
+				&mockProcessStatus{statErr: errors.New("permission denied")},
+				valid,
+			}, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, map[string][]ProcessStatus{"running": {valid}}, result)
+	})
+}
+
 // TestCountProcessesByStatusWithMock tests the countProcessesByStatus function with mock process statuses
 func TestCountProcessesByStatusWithMock(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

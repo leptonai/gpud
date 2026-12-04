@@ -76,6 +76,12 @@ func TestApplyOpts(t *testing.T) {
 	}
 }
 
+func TestNewSessionRejectsDisabledAutoUpdateExitCode(t *testing.T) {
+	session, err := NewSession(context.Background(), "", "", "", WithEnableAutoUpdate(false), WithAutoUpdateExitCode(1))
+	require.ErrorIs(t, err, ErrAutoUpdateDisabledButExitCodeSet)
+	assert.Nil(t, session)
+}
+
 func TestNewSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -83,8 +89,9 @@ func TestNewSession(t *testing.T) {
 	endpoint := "test-endpoint.com"
 	machineID := "test-machine-id"
 	machineProof := "test-machine-proof"
+	injector := new(mockFaultInjector)
 
-	session, err := NewSession(ctx, "", endpoint, "", WithMachineID(machineID), WithMachineProof(machineProof), WithPipeInterval(time.Second), WithEnableAutoUpdate(true), WithComponentsRegistry(components.NewRegistry(nil)))
+	session, err := NewSession(ctx, "", endpoint, "", WithMachineID(machineID), WithMachineProof(machineProof), WithPipeInterval(time.Second), WithEnableAutoUpdate(true), WithComponentsRegistry(components.NewRegistry(nil)), WithFaultInjector(injector))
 	if err != nil {
 		t.Fatalf("error creating session: %v", err)
 	}
@@ -102,6 +109,7 @@ func TestNewSession(t *testing.T) {
 	if session.machineProof != machineProof {
 		t.Errorf("expected machineProof %s, got %s", machineProof, session.machineProof)
 	}
+	assert.Same(t, injector, session.faultInjector)
 }
 
 func TestCreateSessionRequestIncludesMachineProof(t *testing.T) {
@@ -616,6 +624,66 @@ func TestWriteBodyToPipe(t *testing.T) {
 	}
 }
 
+func TestHandleWriterPipeClosedReader(t *testing.T) {
+	reader, writer := io.Pipe()
+	require.NoError(t, reader.Close())
+
+	s := &Session{
+		writer: make(chan Body, 1),
+		closer: &closeOnce{closer: make(chan any)},
+	}
+	s.writer <- Body{ReqID: "test-req", Data: []byte("test-data")}
+	closec := make(chan any)
+	finish := make(chan any)
+	defer close(closec)
+	go s.handleWriterPipe(writer, closec, finish)
+
+	select {
+	case <-finish:
+	case <-time.After(3 * time.Second):
+		t.Fatal("writer handler did not finish after the pipe reader closed")
+	}
+	assert.Empty(t, s.writer)
+	_, err := writer.Write([]byte("after handler exit"))
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+func TestProcessReaderResponseClosedSession(t *testing.T) {
+	s := &Session{
+		auditLogger: log.NewNopAuditLogger(),
+		reader:      make(chan Body),
+		closer:      &closeOnce{closer: make(chan any)},
+	}
+	s.closer.Close()
+	body := &reconnectTestReadCloser{Reader: strings.NewReader(`{"req_id":"closed-request"}`)}
+	closec := make(chan any)
+	finish := make(chan any)
+	defer close(closec)
+
+	done := make(chan struct{})
+	go func() {
+		s.processReaderResponse(&http.Response{Body: body}, closec, finish)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("response processing did not return after session close")
+	}
+	select {
+	case msg := <-s.reader:
+		t.Fatalf("received message after session close: %+v", msg)
+	default:
+	}
+	select {
+	case <-finish:
+		assert.True(t, body.closed, "reader pipe must close the response body")
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader pipe did not finish after session close")
+	}
+}
+
 func TestTryWriteToReader(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -673,6 +741,24 @@ func TestTryWriteToReader(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTryWriteToReaderFullQueue(t *testing.T) {
+	s := &Session{
+		auditLogger: log.NewNopAuditLogger(),
+		reader:      make(chan Body, 1),
+		closer:      &closeOnce{closer: make(chan any)},
+	}
+	queued := Body{ReqID: "queued", Data: []byte("existing")}
+	s.reader <- queued
+	timestamp := time.Unix(123, 0)
+	s.setLastPackageTimestamp(timestamp)
+
+	assert.True(t, s.tryWriteToReader(Body{ReqID: "incoming", Data: []byte("new")}))
+	assert.Equal(t, timestamp, s.getLastPackageTimestamp())
+	require.Len(t, s.reader, 1)
+	assert.Equal(t, queued, <-s.reader)
+	assert.Empty(t, s.reader)
 }
 
 func TestHandleReaderPipe(t *testing.T) {
@@ -735,6 +821,25 @@ func TestHandleReaderPipe(t *testing.T) {
 			require.NoError(t, writer.Close())
 			require.NoError(t, reader.Close())
 		})
+	}
+}
+
+func TestHandleReaderPipeStaleTimestamp(t *testing.T) {
+	s := &Session{closer: &closeOnce{closer: make(chan any)}}
+	s.setLastPackageTimestamp(time.Now().Add(-3 * time.Minute))
+	body := &reconnectTestReadCloser{Reader: strings.NewReader("")}
+	closec := make(chan any)
+	finish := make(chan any)
+
+	go s.handleReaderPipe(body, closec, finish)
+
+	select {
+	case <-finish:
+		assert.True(t, body.closed, "reader pipe must close the response body")
+	case <-time.After(5 * time.Second):
+		close(closec)
+		<-finish
+		t.Fatal("reader pipe did not exit for a stale timestamp")
 	}
 }
 

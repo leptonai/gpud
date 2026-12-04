@@ -3,6 +3,8 @@ package log
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -296,4 +298,48 @@ func TestCreateLogger(t *testing.T) {
 		testLogger.Error("error message")
 		assert.Contains(t, buffer.String(), "error message", "Error message should be logged at error level")
 	})
+}
+
+func TestLoggerWrapperOutput(t *testing.T) {
+	tests := []struct {
+		name       string
+		log        func(*gpudLogger)
+		level      string
+		message    string
+		fieldKey   string
+		fieldValue string
+	}{
+		{"Printf", func(l *gpudLogger) { l.Printf("print %d", 1) }, "info", "print 1", "", ""},
+		{"Debugf", func(l *gpudLogger) { l.Debugf("debug %d", 2) }, "debug", "debug 2", "", ""},
+		{"Debugw", func(l *gpudLogger) { l.Debugw("debug structured", "detail", "debug value") }, "debug", "debug structured", "detail", "debug value"},
+		{"Infow", func(l *gpudLogger) { l.Infow("info structured", "detail", "info value") }, "info", "info structured", "detail", "info value"},
+		{"Warnf", func(l *gpudLogger) { l.Warnf("warn %d", 3) }, "warn", "warn 3", "", ""},
+		{"Errorf", func(l *gpudLogger) { l.Errorf("error %d", 4) }, "error", "error 4", "", ""},
+		{"With", func(l *gpudLogger) { l.With("detail", "with value").Info("with message") }, "info", "with message", "detail", "with value"},
+		{"Desugar", func(l *gpudLogger) { l.Desugar().Info("desugar message") }, "info", "desugar message", "", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buffer := &bytes.Buffer{}
+			core := zapcore.NewCore(
+				zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
+				zapcore.AddSync(buffer),
+				zapcore.DebugLevel,
+			)
+			logger := newGpudLogger(zap.New(core).Sugar())
+			tt.log(logger)
+
+			decoder := json.NewDecoder(buffer)
+			var entry map[string]interface{}
+			require.NoError(t, decoder.Decode(&entry))
+			assert.Equal(t, tt.level, entry["level"])
+			assert.Equal(t, tt.message, entry["msg"])
+			if tt.fieldKey != "" {
+				assert.Equal(t, tt.fieldValue, entry[tt.fieldKey])
+			}
+			var extra interface{}
+			assert.ErrorIs(t, decoder.Decode(&extra), io.EOF)
+		})
+	}
 }

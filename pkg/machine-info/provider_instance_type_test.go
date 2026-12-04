@@ -6,8 +6,29 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+
+	pkgprovidersall "github.com/leptonai/gpud/pkg/providers/all"
 )
+
+func TestNewInstanceTypeCollector(t *testing.T) {
+	mockey.PatchConvey("constructor refreshes instance type", t, func() {
+		mockey.Mock(pkgprovidersall.DetectInstanceType).To(func(context.Context) string {
+			return "  p5.48xlarge  "
+		}).Build()
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			collector := NewInstanceTypeCollector(ctx)
+			synctest.Wait()
+			assert.Equal(t, "p5.48xlarge", collector.Latest())
+			cancel()
+			synctest.Wait()
+		})
+	})
+}
 
 func TestInstanceTypeCollectorRefreshAndCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

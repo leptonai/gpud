@@ -81,6 +81,11 @@ func TestCreateDefaultEnvFileContent(t *testing.T) {
 	})
 }
 
+func TestCreateDefaultEnvFileRejectsInvalidSessionProtocol(t *testing.T) {
+	err := CreateDefaultEnvFile("", "", false, "invalid")
+	require.ErrorContains(t, err, `unsupported session protocol "invalid"`)
+}
+
 func TestWriteEnvFileRejectsInvalidSessionProtocol(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gpud.env")
 	err := writeEnvFile(path, "", "", false, `v2\" MALICIOUS=1`)
@@ -206,6 +211,17 @@ func TestProcessEnvFileLines(t *testing.T) {
 		_, err = processEnvFileLines(testFile, "")
 		assert.Error(t, err)
 	})
+}
+
+func TestProcessEnvFileLinesScannerError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gpud-env")
+	err := os.WriteFile(path, []byte("FLAGS=\""+strings.Repeat("x", 128*1024)+"\"\n"), 0644)
+	require.NoError(t, err)
+
+	lines, err := processEnvFileLines(path, "")
+
+	require.Error(t, err)
+	assert.Nil(t, lines)
 }
 
 func TestWriteEnvFile(t *testing.T) {

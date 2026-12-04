@@ -51,6 +51,14 @@ func TestRebootThresholdForXID(t *testing.T) {
 	assert.Equal(t, 5, rebootThresholdForXID(95, DefaultRebootThreshold, threshold))
 	assert.Equal(t, 2, rebootThresholdForXID(79, DefaultRebootThreshold, threshold))
 	assert.Equal(t, 2, rebootThresholdForXID(95, DefaultRebootThreshold, Thresholds{}))
+
+	t.Run("XID exceeds int range", func(t *testing.T) {
+		// An unchecked conversion of maxIntValue + 1 would select this override.
+		thresholds := Thresholds{Overrides: map[int]ThresholdOverride{
+			-maxIntValue - 1: {RebootThreshold: 9},
+		}}
+		assert.Equal(t, 7, rebootThresholdForXID(uint64(maxIntValue)+1, 7, thresholds))
+	})
 }
 
 func TestDefaultLookbackPeriod(t *testing.T) {

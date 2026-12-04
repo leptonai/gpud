@@ -183,6 +183,47 @@ func TestCheckVersion(t *testing.T) {
 	}
 }
 
+func TestDecideLsblkFlag_Parser(t *testing.T) {
+	tests := []struct {
+		name    string
+		version string
+		flag    string
+		input   string
+	}{
+		{
+			name:    "json at 2.37",
+			version: "lsblk from util-linux 2.37",
+			flag:    "--json",
+			input:   `{"blockdevices":[{"name":"/dev/sda","type":"disk","mountpoint":"/data","fstype":"ext4"},{"name":"/dev/loop0","type":"loop","mountpoint":"/loop","fstype":"squashfs"}]}`,
+		},
+		{
+			name:    "pairs at 2.36",
+			version: "lsblk from util-linux 2.36",
+			flag:    "--pairs",
+			input:   "NAME=\"/dev/sda\" TYPE=\"disk\" MOUNTPOINT=\"/data\" FSTYPE=\"ext4\"\nNAME=\"/dev/loop0\" TYPE=\"loop\" MOUNTPOINT=\"/loop\" FSTYPE=\"squashfs\"\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			flags, parser, err := decideLsblkFlag(context.Background(), tt.version)
+			require.NoError(t, err)
+			require.Contains(t, flags, tt.flag)
+			require.NotNil(t, parser)
+
+			devs, err := parser([]byte(tt.input), WithDeviceType(func(deviceType string) bool {
+				return deviceType == "disk"
+			}))
+			require.NoError(t, err)
+			require.Len(t, devs, 1)
+			assert.Equal(t, "/dev/sda", devs[0].Name)
+			assert.Equal(t, "disk", devs[0].Type)
+			assert.Equal(t, "/data", devs[0].MountPoint)
+			assert.Equal(t, "ext4", devs[0].FSType)
+		})
+	}
+}
+
 func Test_parseLsblkSize(t *testing.T) {
 	got, err := parseLsblkSize([]byte("     \"64.9M\"        "))
 	require.NoError(t, err)

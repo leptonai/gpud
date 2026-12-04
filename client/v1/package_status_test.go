@@ -3,6 +3,7 @@ package v1
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -113,4 +114,26 @@ func TestGetStatus(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetPackageStatusErrors(t *testing.T) {
+	t.Run("malformed URL", func(t *testing.T) {
+		status, err := GetPackageStatus(context.Background(), "http://[invalid")
+		assert.Error(t, err)
+		assert.Nil(t, status)
+	})
+
+	t.Run("truncated response body", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte("[]"))
+			assert.NoError(t, err)
+		}))
+		defer server.Close()
+
+		status, err := GetPackageStatus(context.Background(), server.URL)
+		assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		assert.Nil(t, status)
+	})
 }

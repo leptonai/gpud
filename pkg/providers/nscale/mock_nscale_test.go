@@ -407,6 +407,17 @@ func TestFetchVMEnvironment_WithMockey(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "nova", zone)
 	})
+
+	mockey.PatchConvey("VMEnvironment propagates OpenStack metadata errors", t, func() {
+		metadataErr := errors.New("metadata unavailable")
+		mockey.Mock(imds.FetchOpenStackMetadata).To(func(ctx context.Context) (*imds.OpenStackMetadataResponse, error) {
+			return nil, metadataErr
+		}).Build()
+
+		zone, err := VMEnvironment(context.Background())
+		require.Empty(t, zone)
+		require.ErrorIs(t, err, metadataErr)
+	})
 }
 
 func TestInstanceID_WithMockey(t *testing.T) {

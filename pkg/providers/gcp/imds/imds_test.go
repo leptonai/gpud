@@ -3,6 +3,7 @@ package imds
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -88,6 +89,17 @@ func TestFetchMetadataByPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFetchPrimaryPrivateIPv4CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ip, err := FetchPrimaryPrivateIPv4(ctx)
+	require.Empty(t, ip)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "failed to fetch metadata")
+	require.True(t, errors.Is(err, context.Canceled))
 }
 
 func TestFetchAvailabilityZone(t *testing.T) {

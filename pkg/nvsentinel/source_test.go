@@ -353,6 +353,38 @@ func TestSourceQueueFullFailsRPC(t *testing.T) {
 	assert.Equal(t, codes.Unavailable, st.Code())
 }
 
+func TestSourceShutdownRejectsDeliveryAndRPC(t *testing.T) {
+	// Model shutdown before the dispatcher exits and subscriber channels close.
+	sub := &subscription{
+		ch:   make(chan HealthEvent, 1),
+		done: make(chan struct{}),
+	}
+	sentinel := HealthEvent{CheckName: "sentinel"}
+	sub.ch <- sentinel
+	s := &source{
+		queue:   make(chan HealthEvent, 1),
+		closing: make(chan struct{}),
+		subs:    map[int]*subscription{0: sub},
+		closed:  true,
+	}
+	close(s.closing)
+
+	assert.False(t, s.deliver(HealthEvent{CheckName: "blocked"}))
+	require.Len(t, sub.ch, 1)
+	assert.Equal(t, sentinel, <-sub.ch)
+	assert.Empty(t, sub.ch)
+
+	srv := &platformConnectorServer{src: s}
+	resp, err := srv.HealthEventOccurredV1(context.Background(), &datamodels.HealthEvents{
+		Version: 1,
+		Events:  []*datamodels.HealthEvent{{CheckName: "after-shutdown"}},
+	})
+	assert.Nil(t, resp)
+	require.Error(t, err)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Empty(t, s.queue)
+}
+
 // TestSourceHoldsEventUntilFirstSubscriber verifies that events received
 // before any subscriber registers are not dropped: they stay in the
 // acknowledged receive queue and are delivered once a subscriber appears

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -483,6 +484,33 @@ func TestStart(t *testing.T) {
 
 	// Verify Check was called
 	assert.GreaterOrEqual(t, callCount.Load(), int32(1), "Check should have been called at least once")
+}
+
+func TestECCStartPeriodicCheck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var checks atomic.Int32
+		getDevices := func() map[string]device.Device {
+			checks.Add(1)
+			return nil
+		}
+		component := MockECCComponent(t.Context(), getDevices, nil, nil)
+		t.Cleanup(func() { assert.NoError(t, component.Close()) })
+		require.NoError(t, component.Start())
+
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load(), "Start should check immediately")
+		states := component.LastHealthStates()
+		require.Len(t, states, 1)
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, states[0].Health)
+
+		time.Sleep(time.Minute - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load(), "no repeat check before one minute")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(2), checks.Load(), "repeat check at one minute")
+	})
 }
 
 func TestClose(t *testing.T) {

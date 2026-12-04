@@ -109,3 +109,43 @@ func TestMockDevice(t *testing.T) {
 		})
 	}
 }
+
+func TestMockDevice_GetArchitecture(t *testing.T) {
+	tests := []struct {
+		name     string
+		getArch  func() (nvml.DeviceArchitecture, nvml.Return)
+		wantArch nvml.DeviceArchitecture
+		wantRet  nvml.Return
+	}{
+		{
+			name:     "function unset",
+			wantArch: nvml.DEVICE_ARCH_UNKNOWN,
+			wantRet:  nvml.ERROR_NOT_SUPPORTED,
+		},
+		{
+			name: "delegated success",
+			getArch: func() (nvml.DeviceArchitecture, nvml.Return) {
+				return nvml.DEVICE_ARCH_AMPERE, nvml.SUCCESS
+			},
+			wantArch: nvml.DEVICE_ARCH_AMPERE,
+			wantRet:  nvml.SUCCESS,
+		},
+		{
+			name: "delegated error",
+			getArch: func() (nvml.DeviceArchitecture, nvml.Return) {
+				return nvml.DEVICE_ARCH_UNKNOWN, nvml.ERROR_UNKNOWN
+			},
+			wantArch: nvml.DEVICE_ARCH_UNKNOWN,
+			wantRet:  nvml.ERROR_UNKNOWN,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &MockDevice{Device: &mock.Device{GetArchitectureFunc: tt.getArch}}
+			arch, ret := d.GetArchitecture()
+			assert.Equal(t, tt.wantArch, arch)
+			assert.Equal(t, tt.wantRet, ret)
+		})
+	}
+}

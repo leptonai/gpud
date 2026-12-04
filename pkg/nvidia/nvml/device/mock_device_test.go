@@ -446,6 +446,41 @@ func TestNew_BasicDevice(t *testing.T) {
 	assert.Equal(t, "GPU-12345", dev.UUID())
 }
 
+func TestNew_UUIDAndRubin(t *testing.T) {
+	t.Run("UUID query fails", func(t *testing.T) {
+		md := &mock.Device{
+			GetUUIDFunc: func() (string, nvml.Return) {
+				return "", nvml.ERROR_UNKNOWN
+			},
+		}
+		require.PanicsWithValue(t, "failed to get device UUID: "+nvml.ErrorString(nvml.ERROR_UNKNOWN), func() {
+			New(newStubDevice(md), "0000:01:00.0")
+		})
+	})
+
+	for _, tc := range []struct {
+		name  string
+		rubin bool
+	}{
+		{name: "Rubin enabled", rubin: true},
+		{name: "Rubin disabled", rubin: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := &mock.Device{
+				GetUUIDFunc: func() (string, nvml.Return) {
+					return "GPU-rubin", nvml.SUCCESS
+				},
+			}
+			dev := New(newStubDevice(md), "0000:01:00.0", WithRubin(tc.rubin))
+			nvDev, ok := dev.(*nvDevice)
+			require.True(t, ok)
+			assert.Equal(t, tc.rubin, nvDev.rubin)
+			assert.Equal(t, "GPU-rubin", dev.UUID())
+			assert.Equal(t, "0000:01:00.0", dev.PCIBusID())
+		})
+	}
+}
+
 // TestNew_WithDriverMajor tests New() with the WithDriverMajor option.
 func TestNew_WithDriverMajor(t *testing.T) {
 	md := &mock.Device{

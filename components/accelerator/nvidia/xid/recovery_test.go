@@ -23,6 +23,24 @@ func recoveryLine(device, to string) string {
 	return fmt.Sprintf("NVRM: Xid (PCI:%s): 154, GPU recovery action changed from 0x4 (Drain and Reset) to %s", device, to)
 }
 
+func TestIsRecoveryMessage(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		want    bool
+	}{
+		{"recovery transition", recoveryLine("0000:01:00", "0x2 (Node Reboot Required)"), true},
+		{"truncated recovery transition", recoveryLine("0000:01:00", "truncated"), true},
+		{"other xid", "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus", false},
+		{"unrelated message", "unrelated kernel message", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isRecoveryMessage(kmsg.Message{Message: tc.message}))
+		})
+	}
+}
+
 func recoveryEvent(t *testing.T, device, to string) eventstore.Event {
 	t.Helper()
 	parsed := Match(recoveryLine(device, to))

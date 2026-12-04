@@ -100,6 +100,26 @@ func TestCreateCommand_Success(t *testing.T) {
 	})
 }
 
+func TestCreateCommand_TrimsComponents(t *testing.T) {
+	mockey.PatchConvey("trim component names", t, func() {
+		var capturedComponents []string
+		mockey.Mock(clientv1.SetHealthyComponents).To(func(ctx context.Context, addr string, components []string, opts ...clientv1.OpOption) ([]string, error) {
+			capturedComponents = components
+			return components, nil
+		}).Build()
+
+		cliContext := newCLIContext(t, []string{" disk , gpu "})
+		cmd := CreateCommand()
+		output := captureStdout(t, func() {
+			err := cmd(cliContext)
+			require.NoError(t, err)
+		})
+
+		assert.Equal(t, []string{"disk", "gpu"}, capturedComponents)
+		assert.Contains(t, output, "successfully set components to healthy: disk, gpu")
+	})
+}
+
 // TestCreateCommand_WithServerFlag tests the command with a custom server address.
 func TestCreateCommand_WithServerFlag(t *testing.T) {
 	mockey.PatchConvey("with server flag", t, func() {

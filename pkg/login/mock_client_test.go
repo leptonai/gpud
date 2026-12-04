@@ -3,6 +3,7 @@ package login
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -14,6 +15,33 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 )
+
+func TestSendRequest_ConstructionErrors(t *testing.T) {
+	const endpoint = "https://example.com/api/v1/login"
+
+	t.Run("marshal error", func(t *testing.T) {
+		mockey.PatchConvey("marshal failure is wrapped", t, func() {
+			sentinel := errors.New("marshal failed")
+			mockey.Mock(json.Marshal).To(func(any) ([]byte, error) {
+				return nil, sentinel
+			}).Build()
+
+			resp, err := sendRequest(context.Background(), endpoint, apiv1.LoginRequest{}, "", "")
+			require.Nil(t, resp)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "error marshaling login request")
+			require.ErrorIs(t, err, sentinel)
+		})
+	})
+
+	t.Run("nil context", func(t *testing.T) {
+		resp, err := sendRequest(nil, endpoint, apiv1.LoginRequest{}, "", "") //nolint:staticcheck // Intentionally exercise the nil context error path.
+		require.Nil(t, resp)
+		require.Error(t, err)
+		require.ErrorContains(t, err, "error creating request")
+		require.ErrorContains(t, err, "nil Context")
+	})
+}
 
 func TestSendRequest_ExplicitEmptyNodeLabelsUsesRequestBody(t *testing.T) {
 	mockey.PatchConvey("send request preserves explicit empty node labels", t, func() {

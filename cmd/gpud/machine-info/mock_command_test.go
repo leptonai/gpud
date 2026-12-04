@@ -89,6 +89,48 @@ func captureOutput(t *testing.T, fn func()) (string, string) {
 	return stdout, stderr
 }
 
+func TestCommand_EarlyErrors(t *testing.T) {
+	t.Run("invalid output format", func(t *testing.T) {
+		err := Command(newCLIContext(t, []string{"--output-format", "invalid"}))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `invalid output format "invalid"`)
+		assert.Contains(t, err.Error(), `supported: "plain", "json"`)
+	})
+
+	t.Run("read-only state file open fails", func(t *testing.T) {
+		mockey.PatchConvey("read-only state file open fails", t, func() {
+			stateFile := filepath.Join(t.TempDir(), "state.db")
+			require.NoError(t, os.WriteFile(stateFile, nil, 0600))
+			mockey.Mock(gpudcommon.StateFileFromContext).To(func(*cli.Context) (string, error) {
+				return stateFile, nil
+			}).Build()
+
+			openErr := errors.New("read-only open sentinel")
+			openCalls := 0
+			mockey.Mock(sqlite.Open).To(func(path string, opts ...sqlite.OpOption) (*sql.DB, error) {
+				openCalls++
+				assert.Equal(t, stateFile, path)
+				if openCalls == 1 {
+					require.Empty(t, opts)
+					return sql.Open("sqlite3", ":memory:")
+				}
+				require.Equal(t, 2, openCalls)
+				require.Len(t, opts, 1)
+				return nil, openErr
+			}).Build()
+
+			err := Command(newCLIContext(t, []string{"--output-format", "json"}))
+			require.Error(t, err)
+			assert.Equal(t, 2, openCalls)
+			jsonErr, ok := gpudcommon.AsJSONCommandError(err)
+			require.True(t, ok)
+			assert.Equal(t, "failed_to_open_state_file", jsonErr.Code())
+			assert.Contains(t, jsonErr.Error(), "failed to open state file")
+			assert.Contains(t, jsonErr.Error(), openErr.Error())
+		})
+	})
+}
+
 // TestCommand_InvalidLogLevel tests when an invalid log level is provided.
 func TestCommand_InvalidLogLevel(t *testing.T) {
 	mockey.PatchConvey("command invalid log level", t, func() {
@@ -426,6 +468,35 @@ func TestCommand_WithExistingStateFile(t *testing.T) {
 		err = Command(cliContext)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to open state file")
+	})
+}
+
+func TestCommand_ExistingStateFilePlainMachineID(t *testing.T) {
+	mockey.PatchConvey("command prints machine ID from existing state file", t, func() {
+		stateFile := filepath.Join(t.TempDir(), "state.db")
+		require.NoError(t, os.WriteFile(stateFile, nil, 0600))
+
+		mockey.Mock(gpudcommon.StateFileFromContext).To(func(*cli.Context) (string, error) {
+			return stateFile, nil
+		}).Build()
+		mockey.Mock(sqlite.Open).To(func(string, ...sqlite.OpOption) (*sql.DB, error) {
+			return sql.Open("sqlite3", ":memory:")
+		}).Build()
+		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
+			return "test-machine-id", nil
+		}).Build()
+		nvmlErr := errors.New("sentinel NVML initialization failure")
+		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
+			return nil, nvmlErr
+		}).Build()
+
+		var commandErr error
+		stdout, _ := captureOutput(t, func() {
+			commandErr = Command(newCLIContext(t, nil))
+		})
+		assert.Contains(t, stdout, "GPUd machine ID: \"test-machine-id\"\n\n")
+		require.Error(t, commandErr)
+		assert.ErrorIs(t, commandErr, nvmlErr)
 	})
 }
 

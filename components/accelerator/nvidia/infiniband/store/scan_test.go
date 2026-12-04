@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,71 @@ import (
 
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
+
+func TestScanPersistsDetectedEvents(t *testing.T) {
+	ctx := context.Background()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+
+	store, err := New(ctx, dbRW, dbRO)
+	require.NoError(t, err)
+	s, ok := store.(*ibPortsStore)
+	require.True(t, ok)
+
+	now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+	s.getTimeNow = func() time.Time { return now }
+	s.retentionPeriod = time.Hour
+	s.ibPortFlapDownIntervalThreshold = 20 * time.Second
+	s.ibPortFlapBackToActiveThreshold = 2
+	s.ibPortDropThreshold = 2 * time.Minute
+	s.updateAllDeviceValues(map[string]any{"mlx5_0": nil})
+	s.updateAllPortValues(map[uint]any{1: nil})
+
+	firstDown := now.Add(-10 * time.Minute)
+	secondDown := now.Add(-9 * time.Minute)
+	flapTime := secondDown.Add(30 * time.Second)
+	dropStart := now.Add(-5 * time.Minute)
+	dropTime := now.Add(-2 * time.Minute)
+	for _, snapshot := range []struct {
+		ts    time.Time
+		state string
+	}{
+		{firstDown, "down"},
+		{firstDown.Add(25 * time.Second), "down"},
+		{firstDown.Add(30 * time.Second), "active"},
+		{secondDown, "down"},
+		{secondDown.Add(25 * time.Second), "down"},
+		{flapTime, "active"},
+		{dropStart, "down"},
+		{dropTime, "down"},
+	} {
+		insertSnapshotData(ctx, t, dbRW, s.historyTable, snapshot.ts, "mlx5_0", 1, snapshot.state, 5)
+	}
+
+	require.NoError(t, store.Scan())
+
+	query := fmt.Sprintf("SELECT timestamp, event_type, event_reason FROM %s WHERE event_type != '' ORDER BY timestamp", s.historyTable)
+	rows, err := dbRO.QueryContext(ctx, query)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rows.Close()) }()
+
+	type eventMark struct {
+		timestamp int64
+		eventType string
+		reason    string
+	}
+	var marks []eventMark
+	for rows.Next() {
+		var mark eventMark
+		require.NoError(t, rows.Scan(&mark.timestamp, &mark.eventType, &mark.reason))
+		marks = append(marks, mark)
+	}
+	require.NoError(t, rows.Err())
+	assert.Equal(t, []eventMark{
+		{flapTime.Unix(), EventTypeIbPortFlap, fmt.Sprintf("mlx5_0 port 1 down since %s (and flapped back to active)", secondDown.Format(time.RFC3339))},
+		{dropTime.Unix(), EventTypeIbPortDrop, fmt.Sprintf("mlx5_0 port 1 down since %s", dropStart.Format(time.RFC3339))},
+	}, marks)
+}
 
 func TestScan(t *testing.T) {
 	ctx := context.Background()

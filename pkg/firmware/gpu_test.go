@@ -71,6 +71,18 @@ func TestCollectGPU_NamesFollowPCIBusID(t *testing.T) {
 	}
 }
 
+func TestCollectGPU_EqualBusIDsOrderedByUUID(t *testing.T) {
+	found := collectGPU(newFakeNVML(
+		fakeGPU{busID: "0000:01:00.0", version: "version-for-uuid-0000", ret: nvml.SUCCESS},
+		fakeGPU{busID: "0000:01:00.0", version: "version-for-uuid-0001", ret: nvml.SUCCESS},
+	))
+
+	assert.Equal(t, []instance{
+		{component: apiv1.FirmwareComponentGPU, version: "version-for-uuid-0000", name: "gpu1"},
+		{component: apiv1.FirmwareComponentGPU, version: "version-for-uuid-0001", name: "gpu2"},
+	}, found)
+}
+
 func TestCollectGPU_FailedReadKeepsOtherNames(t *testing.T) {
 	found := collectGPU(newFakeNVML(
 		fakeGPU{busID: "0000:03:00.0", version: "97.10.4A.00.0B", ret: nvml.SUCCESS},

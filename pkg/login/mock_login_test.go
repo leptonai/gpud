@@ -13,6 +13,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/config"
+	configcommon "github.com/leptonai/gpud/pkg/config/common"
 	"github.com/leptonai/gpud/pkg/httputil"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
@@ -868,6 +869,52 @@ func TestLogin_CreateLoginRequestError(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to create login request")
 		assert.False(t, sendCalled)
 		assert.False(t, persistCalled)
+	})
+}
+
+func TestLogin_WithContainerdConfig(t *testing.T) {
+	mockey.PatchConvey("configured containerd request builder", t, func() {
+		mockDB := &sql.DB{}
+		mockNVML := nvidianvml.NewNoOp()
+		builderErr := errors.New("containerd request failed")
+		cfg := LoginConfig{
+			Token: "test-token", MachineID: "machine-123", NodeGroup: "group-123",
+			GPUCount: "4", Region: "region-1", InstanceID: "instance-123",
+			DataDir: "/tmp/test", Endpoint: "https://example.com",
+			Containerd: configcommon.ContainerdConfig{Endpoint: "unix:///run/custom/containerd.sock", ServiceName: "custom-containerd"},
+		}
+		builderCalls, defaultCalls := 0, 0
+
+		mockey.Mock(config.ResolveDataDir).To(func(string) (string, error) { return "/tmp/test", nil }).Build()
+		mockey.Mock(sqlite.Open).To(func(string, ...sqlite.OpOption) (*sql.DB, error) { return mockDB, nil }).Build()
+		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error { return nil }).Build()
+		mockey.Mock(pkgmetadata.CreateTableMetadata).To(func(context.Context, *sql.DB) error { return nil }).Build()
+		mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error { return nil }).Build()
+		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) { return "", nil }).Build()
+		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) { return mockNVML, nil }).Build()
+		mockey.Mock((nvidianvml.Instance).Shutdown).To(func() error { return nil }).Build()
+		mockey.Mock(pkgmachineinfo.CreateLoginRequestWithOverrides).To(func(_, _, _, _, _, _ string, _ nvidianvml.Instance) (*apiv1.LoginRequest, error) {
+			defaultCalls++
+			return nil, builderErr
+		}).Build()
+		mockey.Mock(pkgmachineinfo.CreateLoginRequestWithContainerd).To(func(token, machineID, nodeGroup, gpuCount, region, instanceID string, instance nvidianvml.Instance, containerd configcommon.ContainerdConfig) (*apiv1.LoginRequest, error) {
+			builderCalls++
+			assert.Equal(t, cfg.Token, token)
+			assert.Equal(t, cfg.MachineID, machineID)
+			assert.Equal(t, cfg.NodeGroup, nodeGroup)
+			assert.Equal(t, cfg.GPUCount, gpuCount)
+			assert.Equal(t, cfg.Region, region)
+			assert.Equal(t, cfg.InstanceID, instanceID)
+			assert.Same(t, mockNVML, instance)
+			assert.Equal(t, cfg.Containerd, containerd)
+			return nil, builderErr
+		}).Build()
+
+		err := Login(context.Background(), cfg)
+		require.ErrorIs(t, err, builderErr)
+		assert.Contains(t, err.Error(), "failed to create login request")
+		assert.Equal(t, 1, builderCalls)
+		assert.Zero(t, defaultCalls)
 	})
 }
 

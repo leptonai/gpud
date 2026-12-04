@@ -194,15 +194,48 @@ func TestReadCPUTopologyDoesNotHideInvalidModernSiblingList(t *testing.T) {
 	require.Error(t, err)
 }
 
+type overlappingSiblingFS struct {
+	fs.FS
+	firstCPU string
+}
+
+func (f *overlappingSiblingFS) ReadFile(name string) ([]byte, error) {
+	var cpu string
+	switch name {
+	case "cpu0/topology/core_cpus_list":
+		cpu = "0"
+	case "cpu1/topology/core_cpus_list":
+		cpu = "1"
+	default:
+		return fs.ReadFile(f.FS, name)
+	}
+	if f.firstCPU == "" {
+		f.firstCPU = cpu
+		return []byte(cpu + "\n"), nil
+	}
+	return []byte(cpu + "," + f.firstCPU + "\n"), nil
+}
+
+func TestReadCPUTopologyRejectsOverlappingSiblingGroups(t *testing.T) {
+	files := topologyTestFS(t, "0-1", []topologyTestCore{{0, "0"}, {0, "1"}})
+	got, err := readCPUTopology(context.Background(), &overlappingSiblingFS{FS: files})
+	require.ErrorContains(t, err, "overlapping sibling topology")
+	assert.Equal(t, cpuTopology{}, got)
+}
+
 type changingOnlineFS struct {
 	fs.FS
-	reads int
+	reads         int
+	secondPayload string
 }
 
 func (f *changingOnlineFS) ReadFile(name string) ([]byte, error) {
 	if name == "online" {
 		f.reads++
 		if f.reads > 1 {
+			if f.secondPayload != "" {
+				return []byte(f.secondPayload), nil
+			}
 			return []byte("0-2\n"), nil
 		}
 	}
@@ -214,6 +247,15 @@ func TestReadCPUTopologyRejectsOnlineCPUChanges(t *testing.T) {
 	got, err := readCPUTopology(context.Background(), &changingOnlineFS{FS: files})
 	require.ErrorContains(t, err, "online CPUs changed")
 	assert.Equal(t, cpuTopology{}, got)
+}
+
+func TestReadCPUTopologyInvalidSecondOnlineRead(t *testing.T) {
+	files := topologyTestFS(t, "0", []topologyTestCore{{0, "0"}})
+	sysfs := &changingOnlineFS{FS: files, secondPayload: "0-x\n"}
+	got, err := readCPUTopology(context.Background(), sysfs)
+	require.ErrorContains(t, err, "invalid CPU list in online")
+	assert.Equal(t, cpuTopology{}, got)
+	assert.Equal(t, 2, sysfs.reads)
 }
 
 func TestReadCPUTopologyCanceled(t *testing.T) {
