@@ -100,6 +100,124 @@ func TestKeepAliveReconnectionDelay(t *testing.T) {
 	}
 }
 
+func TestKeepAliveCanceledAsStartupDelayCompletes(t *testing.T) {
+	for attempt := 0; attempt < 32; attempt++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		var healthChecks int32
+		s := &Session{
+			ctx:      ctx,
+			protocol: ProtocolV1,
+			jitterFunc: func(time.Duration) time.Duration {
+				return time.Second
+			},
+			timeAfterFunc: func(time.Duration) <-chan time.Time {
+				cancel()
+				ready := make(chan time.Time, 1)
+				ready <- time.Now()
+				return ready
+			},
+			checkServerHealthFunc: func(context.Context, *cookiejar.Jar, string) error {
+				atomic.AddInt32(&healthChecks, 1)
+				return fmt.Errorf("unexpected health check")
+			},
+		}
+
+		done := make(chan struct{})
+		go func() {
+			s.keepAlive()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatalf("attempt %d: keepAlive did not exit", attempt)
+		}
+		cancel()
+		if got := atomic.LoadInt32(&healthChecks); got != 0 {
+			t.Fatalf("attempt %d: got %d health checks, want none", attempt, got)
+		}
+	}
+}
+
+func TestKeepAliveStableConnectionResetsBackoffAndCanceledHealthRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var healthChecks, readerStarts, writerStarts int32
+	var durations []time.Duration
+	var nowCalls int
+	start := time.Unix(0, 0)
+	s := &Session{
+		ctx:      ctx,
+		protocol: ProtocolV1,
+		reader:   make(chan Body, 1),
+		writer:   make(chan Body, 1),
+	}
+	s.jitterFunc = func(max time.Duration) time.Duration {
+		if max == startupJitterMax {
+			return 0
+		}
+		return max
+	}
+	s.checkServerHealthFunc = func(context.Context, *cookiejar.Jar, string) error {
+		if atomic.AddInt32(&healthChecks, 1) == 3 {
+			return nil
+		}
+		return fmt.Errorf("health check failed")
+	}
+	s.nowFunc = func() time.Time {
+		nowCalls++
+		if nowCalls == 1 {
+			return start
+		}
+		return start.Add(reconnectStableWindow)
+	}
+	s.timeSleepFunc = func(time.Duration) {}
+	s.timeAfterFunc = func(d time.Duration) <-chan time.Time {
+		durations = append(durations, d)
+		if len(durations) == 4 {
+			cancel()
+			return make(chan time.Time)
+		}
+		ch := make(chan time.Time, 1)
+		ch <- start
+		return ch
+	}
+	s.startReaderFunc = func(_ context.Context, exit chan reconnectSignal, _ *cookiejar.Jar) {
+		atomic.AddInt32(&readerStarts, 1)
+		sendReconnectSignal(exit, reconnectSignal{side: reconnectSideReader, reason: "connection closed"})
+	}
+	s.startWriterFunc = func(ctx context.Context, exit chan reconnectSignal, _ *cookiejar.Jar) {
+		atomic.AddInt32(&writerStarts, 1)
+		<-ctx.Done()
+		sendReconnectSignal(exit, reconnectSignal{side: reconnectSideWriter, err: ctx.Err()})
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.keepAlive()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("keepAlive did not exit after cancellation")
+	}
+
+	assert.Equal(t, []time.Duration{
+		reconnectInitialBackoff,
+		2 * reconnectInitialBackoff,
+		reconnectInitialBackoff,
+		2 * reconnectInitialBackoff,
+	}, durations)
+	assert.Equal(t, int32(4), atomic.LoadInt32(&healthChecks))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&readerStarts))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&writerStarts))
+	assert.Equal(t, context.Canceled, ctx.Err())
+}
+
 func TestKeepAliveReaderRetryAfterControlsReconnectDelay(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

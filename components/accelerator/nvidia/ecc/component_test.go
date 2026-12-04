@@ -485,6 +485,39 @@ func TestStart(t *testing.T) {
 	assert.GreaterOrEqual(t, callCount.Load(), int32(1), "Check should have been called at least once")
 }
 
+func TestECCStartPeriodicCheck(t *testing.T) {
+	calls := make(chan struct{}, 2)
+	getDevicesFunc := func() map[string]device.Device {
+		select {
+		case calls <- struct{}{}:
+		default:
+		}
+		return map[string]device.Device{}
+	}
+
+	component := MockECCComponent(t.Context(), getDevicesFunc, nil, nil)
+	t.Cleanup(func() { assert.NoError(t, component.Close()) })
+	require.NoError(t, component.Start())
+
+	select {
+	case <-calls:
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial check did not enumerate devices")
+	}
+
+	require.Eventually(t, func() bool {
+		states := component.LastHealthStates()
+		return len(states) == 1 && states[0].Health == apiv1.HealthStateTypeHealthy &&
+			states[0].Reason == "all 0 GPU(s) were checked, no ECC issue found"
+	}, 5*time.Second, 10*time.Millisecond, "initial check should publish a healthy result")
+
+	select {
+	case <-calls:
+	case <-time.After(70 * time.Second):
+		t.Fatal("periodic check did not enumerate devices")
+	}
+}
+
 func TestClose(t *testing.T) {
 	ctx := context.Background()
 	component := mustComponent(t, MockECCComponent(ctx, nil, nil, nil))

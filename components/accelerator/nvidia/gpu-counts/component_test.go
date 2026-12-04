@@ -16,6 +16,7 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
+	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
@@ -182,6 +183,59 @@ func (m *mockEventBucket) Purge(_ context.Context, beforeTimestamp int64) (int, 
 }
 
 func (m *mockEventBucket) Close() {}
+
+type lifecycleEventStore struct {
+	requestedName string
+	bucket        eventstore.Bucket
+	err           error
+}
+
+func (s *lifecycleEventStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.requestedName = name
+	return s.bucket, s.err
+}
+
+type lifecycleEventBucket struct {
+	*mockEventBucket
+	closed bool
+}
+
+func (b *lifecycleEventBucket) Close() {
+	b.closed = true
+}
+
+func TestNew_EventStoreLifecycle(t *testing.T) {
+	t.Run("bucket creation fails", func(t *testing.T) {
+		wantErr := errors.New("bucket creation failed")
+		store := &lifecycleEventStore{err: wantErr}
+		comp, err := New(&components.GPUdInstance{
+			RootCtx:    context.Background(),
+			EventStore: store,
+		})
+
+		assert.Equal(t, Name, store.requestedName)
+		assert.ErrorIs(t, err, wantErr)
+		assert.Nil(t, comp)
+	})
+
+	t.Run("bucket is closed", func(t *testing.T) {
+		bucket := &lifecycleEventBucket{mockEventBucket: &mockEventBucket{}}
+		store := &lifecycleEventStore{bucket: bucket}
+		comp, err := New(&components.GPUdInstance{
+			RootCtx:    context.Background(),
+			EventStore: store,
+		})
+		require.NoError(t, err)
+		c, ok := comp.(*component)
+		require.True(t, ok)
+
+		assert.Equal(t, Name, store.requestedName)
+		assert.Same(t, bucket, c.eventBucket)
+		assert.NoError(t, c.Close())
+		assert.True(t, bucket.closed)
+		assert.ErrorIs(t, c.ctx.Err(), context.Canceled)
+	})
+}
 
 // TestNew tests the New function
 func TestNew(t *testing.T) {
@@ -464,6 +518,25 @@ func TestComponent_Check_NVMLNotLoaded(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.health)
 	assert.Equal(t, "NVIDIA NVML library is not loaded", cr.reason)
 	assert.Nil(t, cr.err)
+}
+
+func TestComponent_Check_NVMLInitError(t *testing.T) {
+	now := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	c := &component{
+		ctx:          context.Background(),
+		nvmlInstance: nvidianvml.NewErrored(errors.New("device handle failed")),
+		getTimeNowFunc: func() time.Time {
+			return now
+		},
+	}
+
+	cr, ok := c.Check().(*checkResult)
+	require.True(t, ok)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+	assert.Equal(t, "NVML initialization error: device handle failed", cr.reason)
+	require.NotNil(t, cr.suggestedActions)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, cr.suggestedActions.RepairActions)
+	assert.Same(t, cr, c.lastCheckResult)
 }
 
 // TestComponent_Check_EmptyProductName tests the Check method when product name is empty
@@ -1608,6 +1681,53 @@ func TestComponent_Check_OnlyNVMLMatters(t *testing.T) {
 
 			// No error should be stored in checkResult (lspci errors are just logged)
 			assert.Nil(t, cr.err, "Test case: %s", tc.name)
+		})
+	}
+}
+
+func TestComponent_Check_RecordMismatchError(t *testing.T) {
+	findErr := errors.New("find failed")
+	insertErr := errors.New("insert failed")
+	tests := []struct {
+		name       string
+		findErr    error
+		insertErr  error
+		wantErr    error
+		wantReason string
+		wantInsert bool
+	}{
+		{name: "find error", findErr: findErr, wantErr: findErr, wantReason: "error finding gpu count mismatch event"},
+		{name: "insert error", insertErr: insertErr, wantErr: insertErr, wantReason: "error inserting gpu count mismatch event", wantInsert: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bucket := &mockEventBucket{name: Name, findErr: tt.findErr, insertErr: tt.insertErr}
+			c := &component{
+				ctx: context.Background(),
+				nvmlInstance: &mockNVMLInstance{
+					nvmlExists:  true,
+					productName: "test-product",
+					devices: map[string]device.Device{
+						"test-uuid": testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "1.0", "0000:00:00.0"),
+					},
+				},
+				getThresholdsFunc: func() ExpectedGPUCounts { return ExpectedGPUCounts{Count: 2} },
+				getTimeNowFunc:    func() time.Time { return time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC) },
+				rebootEventStore:  &mockRebootEventStore{err: errors.New("reboot lookup failed")},
+				eventBucket:       bucket,
+				lookbackPeriod:    72 * time.Hour,
+			}
+
+			cr, ok := c.Check().(*checkResult)
+			require.True(t, ok)
+			assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+			assert.ErrorIs(t, cr.err, tt.wantErr)
+			assert.Equal(t, tt.wantErr.Error(), cr.getError())
+			assert.Equal(t, tt.wantReason, cr.reason)
+			assert.Nil(t, cr.getSuggestedActions())
+			assert.True(t, bucket.findCalled)
+			assert.Equal(t, tt.wantInsert, bucket.insertCalled)
 		})
 	}
 }

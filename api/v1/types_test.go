@@ -3,6 +3,7 @@ package v1
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -210,7 +211,43 @@ func TestMachineInfo_RenderTable(t *testing.T) {
 		name         string
 		machineInfo  MachineInfo
 		wantContains []string
+		wantRows     [][2]string
 	}{
+		{
+			name: "Machine info with CPU, memory, fabric cliques, and private interfaces",
+			machineInfo: MachineInfo{
+				CPUInfo: &MachineCPUInfo{
+					Type: "Example CPU", Manufacturer: "Example vendor", Architecture: "example-arch",
+					LogicalCores: 64, CPUsPerCore: 2, NumCores: 32, NumSockets: 1,
+				},
+				MemoryInfo: &MachineMemoryInfo{TotalBytes: 2 * 1024 * 1024 * 1024},
+				GPUInfo: &MachineGPUInfo{Cliques: []GPUFabricClique{
+					{Type: 0, ID: 11}, {Type: 1, ID: 22}, {Type: 2, ID: 33},
+					{Type: 3, ID: 44}, {Type: 9, ID: 55},
+				}},
+				NICInfo: &MachineNICInfo{PrivateIPInterfaces: []MachineNetworkInterface{
+					{Interface: "a", MAC: "02:00:00:00:00:01", IP: "fc00::1"},
+					{Interface: "b", MAC: "02:00:00:00:00:02", IP: "fc00::2"},
+				}},
+			},
+			wantRows: [][2]string{
+				{"CPU Type", "Example CPU"},
+				{"CPU Manufacturer", "Example vendor"},
+				{"CPU Architecture", "example-arch"},
+				{"CPU Logical Cores", "64"},
+				{"CPU Threads Per Core", "2"},
+				{"CPU Physical Cores", "32"},
+				{"CPU Sockets", "1"},
+				{"Memory Total", "2.0 GiB"},
+				{"GPU Fabric Unicast Pointer", "11"},
+				{"GPU Fabric Multicast Pointer", "22"},
+				{"GPU Fabric Unicast LE", "33"},
+				{"GPU Fabric Multicast LE", "44"},
+				{"GPU Fabric Unknown Type 9", "55"},
+				{"Private IP Interface 1", "a (02:00:00:00:00:01, fc00::1)"},
+				{"Private IP Interface 2", "b (02:00:00:00:00:02, fc00::2)"},
+			},
+		},
 		{
 			name: "Basic machine info",
 			machineInfo: MachineInfo{
@@ -373,6 +410,19 @@ func TestMachineInfo_RenderTable(t *testing.T) {
 			for _, wantStr := range tt.wantContains {
 				if !bytes.Contains(buf.Bytes(), []byte(wantStr)) {
 					t.Errorf("MachineInfo.RenderTable() output does not contain %q\nGot: %q", wantStr, rendered)
+				}
+			}
+			for _, want := range tt.wantRows {
+				found := false
+				for _, line := range strings.Split(rendered, "\n") {
+					cells := strings.Split(line, "|")
+					if len(cells) == 4 && strings.TrimSpace(cells[1]) == want[0] && strings.TrimSpace(cells[2]) == want[1] {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Errorf("MachineInfo.RenderTable() missing row %q = %q\nGot: %s", want[0], want[1], rendered)
 				}
 			}
 		})

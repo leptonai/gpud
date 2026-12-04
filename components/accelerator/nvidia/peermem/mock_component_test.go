@@ -5,6 +5,7 @@ package peermem
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,8 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
+	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	nvidiaproduct "github.com/leptonai/gpud/pkg/nvidia/product"
@@ -50,6 +53,66 @@ func (m *customMockNVMLInstancePeermem) NVMLExists() bool      { return m.nvmlEx
 func (m *customMockNVMLInstancePeermem) Library() lib.Library  { return nil }
 func (m *customMockNVMLInstancePeermem) Shutdown() error       { return nil }
 func (m *customMockNVMLInstancePeermem) InitError() error      { return m.initErr }
+
+type rootSyncerTestStore struct {
+	bucket *mockEventBucket
+	name   string
+}
+
+func (s *rootSyncerTestStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.name = name
+	return s.bucket, nil
+}
+
+type rootSyncerTestWatcher struct {
+	ch     chan kmsg.Message
+	closed bool
+}
+
+func (w *rootSyncerTestWatcher) Watch() (<-chan kmsg.Message, error) { return w.ch, nil }
+func (w *rootSyncerTestWatcher) Close() error {
+	w.closed = true
+	close(w.ch)
+	return nil
+}
+
+func TestNew_RootEventStoreSyncerLifecycle(t *testing.T) {
+	t.Run("success closes watcher and bucket", func(t *testing.T) {
+		mockey.PatchConvey("root event store syncer", t, func() {
+			bucket := newMockEventBucket()
+			store := &rootSyncerTestStore{bucket: bucket}
+			watcher := &rootSyncerTestWatcher{ch: make(chan kmsg.Message)}
+			mockey.Mock(os.Geteuid).To(func() int { return 0 }).Build()
+			mockey.Mock(kmsg.NewWatcher).To(func(_ ...kmsg.OpOption) (kmsg.Watcher, error) {
+				return watcher, nil
+			}).Build()
+
+			comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store})
+			require.NoError(t, err)
+			require.NotNil(t, comp)
+			assert.Equal(t, Name, store.name)
+			assert.NoError(t, comp.Close())
+			assert.True(t, watcher.closed)
+			assert.True(t, bucket.closed)
+		})
+	})
+
+	t.Run("watcher creation error", func(t *testing.T) {
+		mockey.PatchConvey("root event store watcher error", t, func() {
+			store := &rootSyncerTestStore{bucket: newMockEventBucket()}
+			watcherErr := errors.New("watcher creation failed")
+			mockey.Mock(os.Geteuid).To(func() int { return 0 }).Build()
+			mockey.Mock(kmsg.NewWatcher).To(func(_ ...kmsg.OpOption) (kmsg.Watcher, error) {
+				return nil, watcherErr
+			}).Build()
+
+			comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store})
+			assert.Equal(t, Name, store.name)
+			assert.ErrorIs(t, err, watcherErr)
+			assert.Nil(t, comp)
+		})
+	})
+}
 
 // TestNew_WithMockey tests the New function using mockey for isolation
 func TestNew_WithMockey(t *testing.T) {

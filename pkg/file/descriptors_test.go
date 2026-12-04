@@ -1,6 +1,9 @@
 package file
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -35,6 +38,17 @@ func Test_getFileHandles(t *testing.T) {
 	}
 	if unused != 0 {
 		t.Fatalf("unused is not 0: %v", unused)
+	}
+}
+
+func Test_getFileHandles_missingPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing")
+	allocated, unused, err := getFileHandles(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("getFileHandles error = %v, want file-not-found error", err)
+	}
+	if allocated != 0 || unused != 0 {
+		t.Fatalf("getFileHandles counts = (%d, %d), want (0, 0)", allocated, unused)
 	}
 }
 

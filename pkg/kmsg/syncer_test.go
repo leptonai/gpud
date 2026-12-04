@@ -59,6 +59,26 @@ func (m *mockChannelWatcher) Close() error {
 	return nil
 }
 
+func TestSyncer_ContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch := make(chan Message)
+	done := make(chan struct{})
+	w := &Syncer{ctx: ctx}
+	go func() {
+		w.sync(ch)
+		close(done)
+	}()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("sync did not return after context cancellation")
+	}
+}
+
 func TestSyncer_Deduplication(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

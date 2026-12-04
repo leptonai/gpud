@@ -682,6 +682,11 @@ func TestData_Summary(t *testing.T) {
 		expected string
 	}{
 		{
+			name:     "nil data",
+			data:     nil,
+			expected: "",
+		},
+		{
 			name: "with reason",
 			data: &checkResult{
 				reason: "test reason",
@@ -1064,6 +1069,29 @@ func TestComponent_GetHostUptimeFuncHealthStates(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
 	assert.Equal(t, "error getting uptime", state.Reason)
 	assert.Equal(t, "uptime retrieval failed", state.Error)
+}
+
+func TestComponent_StartCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	comp, _ := newTestComponent(t, ctx, &mockRebootEventStore{}, nil)
+	defer func() { assert.NoError(t, comp.Close()) }()
+
+	comp.getHostUptimeFunc = func(context.Context) (uint64, error) {
+		return 0, errors.New("start uptime failure")
+	}
+	cancel()
+	require.NoError(t, comp.Start())
+
+	require.Eventually(t, func() bool {
+		states := comp.LastHealthStates()
+		return len(states) == 1 && states[0].Error == "start uptime failure"
+	}, 5*time.Second, 10*time.Millisecond)
+	states := comp.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
+	assert.Equal(t, "error getting uptime", states[0].Reason)
+	assert.Equal(t, "start uptime failure", states[0].Error)
 }
 
 // TestComponent_CheckWithProcessError tests the Check method with mocked process error
@@ -4597,4 +4625,28 @@ func (m *mockEventStore) Bucket(_ string, _ ...eventstore.OpOption) (eventstore.
 
 func (m *mockEventStore) Close() {
 	// No-op
+}
+
+type failingBucketStore struct {
+	requestedName string
+	err           error
+}
+
+func (s *failingBucketStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.requestedName = name
+	return nil, s.err
+}
+
+func TestComponent_BucketCreationError(t *testing.T) {
+	wantErr := errors.New("bucket creation failed")
+	store := &failingBucketStore{err: wantErr}
+
+	comp, err := newComponent(&components.GPUdInstance{
+		RootCtx:    context.Background(),
+		EventStore: store,
+	}, t.TempDir())
+
+	assert.Nil(t, comp)
+	assert.ErrorIs(t, err, wantErr)
+	assert.Equal(t, Name, store.requestedName)
 }

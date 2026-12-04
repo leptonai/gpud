@@ -613,6 +613,24 @@ func TestGetSystemResourceRootVolumeTotal_WithMockedDisk(t *testing.T) {
 		assert.Equal(t, "1k", volume)
 	})
 
+	mockey.PatchConvey("non-Linux root capacity wraps native usage errors", t, func() {
+		previousCommands := diskCommandConfig.Load()
+		SetDiskCommands("", "", "")
+		defer diskCommandConfig.Store(previousCommands)
+
+		usageErr := errors.New("native disk usage failed")
+		mockey.Mock(currentGOOS).Return("darwin").Build()
+		mockey.Mock(disk.GetUsage).To(func(_ context.Context, path string) (*disk.Usage, error) {
+			assert.Equal(t, "/", path)
+			return nil, usageErr
+		}).Build()
+
+		volume, err := GetSystemResourceRootVolumeTotal()
+		require.ErrorIs(t, err, usageErr)
+		assert.Empty(t, volume)
+		assert.Contains(t, err.Error(), "failed to get disk usage")
+	})
+
 	mockey.PatchConvey("GetSystemResourceRootVolumeTotal host df error", t, func() {
 		SetDiskCommands("", "", "host-df")
 		defer SetDiskCommands("", "", "")
@@ -1123,6 +1141,48 @@ func TestLoginInstanceIDOverrideDoesNotChangeRuntimeDiscovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateLoginRequestPublicWrapper(t *testing.T) {
+	mockey.PatchConvey("public wrapper constructs a login request", t, func() {
+		instance := &mockNvmlInstance{}
+		providerCalls := 0
+		machineInfoCalls := 0
+		mockey.Mock(netutil.PublicIP).To(func() (string, error) { return "1.2.3.4", nil }).Build()
+		mockey.Mock(getProviderForLogin).To(func(ip, region, instanceID string) *providers.Info {
+			providerCalls++
+			require.Equal(t, "1.2.3.4", ip)
+			require.Empty(t, region)
+			require.Empty(t, instanceID)
+			return &providers.Info{Provider: "aws", Region: "eu-west-2", PublicIP: ip, PrivateIP: "10.0.0.2"}
+		}).Build()
+		mockey.Mock(GetMachineInfo).To(func(got nvidianvml.Instance) (*apiv1.MachineInfo, error) {
+			machineInfoCalls++
+			require.Same(t, instance, got)
+			return &apiv1.MachineInfo{
+				CPUInfo:    &apiv1.MachineCPUInfo{LogicalCores: 8},
+				MemoryInfo: &apiv1.MachineMemoryInfo{TotalBytes: 1024},
+			}, nil
+		}).Build()
+		mockey.Mock(GetSystemResourceRootVolumeTotal).To(func() (string, error) { return "100Gi", nil }).Build()
+
+		req, err := CreateLoginRequest("test-token", "test-machine", "test-group", "2", instance)
+		require.NoError(t, err)
+		require.NotNil(t, req)
+		require.Equal(t, 1, providerCalls)
+		require.Equal(t, 1, machineInfoCalls)
+		require.Equal(t, "test-token", req.Token)
+		require.Equal(t, "test-machine", req.MachineID)
+		require.Equal(t, "test-group", req.NodeGroup)
+		require.NotNil(t, req.Location)
+		require.Equal(t, "eu-west-2", req.Location.Region)
+		require.NotNil(t, req.Network)
+		require.Equal(t, "10.0.0.2", req.Network.PrivateIP)
+		require.Equal(t, "8", req.Resources["cpu"])
+		require.Equal(t, "1024", req.Resources["memory"])
+		require.Equal(t, "100Gi", req.Resources["ephemeral-storage"])
+		require.Equal(t, "2", req.Resources["nvidia.com/gpu"])
+	})
 }
 
 func TestCreateLoginRequestInstanceIDOverrideKeepsRegionValidation(t *testing.T) {

@@ -377,6 +377,13 @@ func TestHasStoredXidTwinCorruptPayload(t *testing.T) {
 	assert.False(t, c.hasStoredXidTwin(79, "", now))
 }
 
+func TestHasStoredXidTwinGetError(t *testing.T) {
+	c, _ := newTestComponentWithNVSentinel(t, nil)
+	c.eventBucket = &stubEventBucket{getErr: errors.New("lookup failed")}
+
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", time.Now().UTC()))
+}
+
 func TestNVSentinelXidNonFatalEvent(t *testing.T) {
 	src := nvsentineltest.NewFakeSource()
 	c, _ := newTestComponentWithNVSentinel(t, src)
@@ -675,6 +682,34 @@ func TestNVSentinelXidHealthyEventDoesNotCover(t *testing.T) {
 	assert.False(t, src.Covers(time.Hour, func(ev nvsentinel.HealthEvent) bool {
 		return ev.CheckName == "SysLogsXIDError"
 	}))
+}
+
+func TestNVSentinelXidCanceledQueueDoesNotClaimCoverage(t *testing.T) {
+	src := nvsentineltest.NewFakeSource()
+	c, _ := newTestComponentWithNVSentinel(t, src)
+
+	// With no receiver, the unbuffered queue cannot accept the event.
+	c.extraEventCh = make(chan pendingEvent)
+	c.cancel()
+	ev := newNVSentinelXidEvent("154", "GPU-abc")
+
+	done := make(chan struct{})
+	go func() {
+		c.onNVSentinelEvent(ev)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("canceled event handler did not return")
+	}
+
+	assert.False(t, src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool {
+		return covered.ID == ev.ID
+	}))
+	events, err := c.eventBucket.Get(context.Background(), ev.GeneratedTimestamp.Add(-time.Hour))
+	require.NoError(t, err)
+	assert.Empty(t, events)
 }
 
 func TestNVSentinelXidInsertFailureDoesNotCover(t *testing.T) {

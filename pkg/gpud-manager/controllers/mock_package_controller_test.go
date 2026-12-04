@@ -2,9 +2,12 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/leptonai/gpud/pkg/log"
 	"github.com/leptonai/gpud/pkg/process"
 )
 
@@ -81,4 +85,83 @@ func TestRunCommand_OutputFileOpenErrorWithMockey(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "open failed")
 	})
+}
+
+type cleanupErrorProcess struct {
+	*stubProcess
+	closeErr error
+}
+
+func (p *cleanupErrorProcess) Close(context.Context) error {
+	p.closed = true
+	return p.closeErr
+}
+
+func TestRunCommand_CleanupErrors(t *testing.T) {
+	// This test replaces the global logger to inspect warnings. Isolate it from
+	// background controller goroutines started by other tests in this package.
+	const childEnv = "GPUD_TEST_RUN_COMMAND_CLEANUP_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestRunCommand_CleanupErrors$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "isolated test failed:\n%s", output)
+		return
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "script.sh")
+	commandLog := filepath.Join(dir, "install.log")
+	warningsLog := filepath.Join(dir, "warnings.json")
+
+	config := log.DefaultLoggerConfig()
+	config.OutputPaths = []string{warningsLog}
+	originalLogger := log.Logger
+	log.Logger = log.CreateLoggerWithConfig(config)
+	defer func() { log.Logger = originalLogger }()
+
+	waitErr := errors.New("injected wait failure")
+	processCloseErr := errors.New("injected process close failure")
+	fileCloseErr := errors.New("injected file close failure")
+	proc := &cleanupErrorProcess{stubProcess: newStubProcess(""), closeErr: processCloseErr}
+	proc.waitCh = make(chan error, 1)
+	proc.waitCh <- waitErr
+
+	processPatch := mockey.Mock(process.New).To(func(...process.OpOption) (process.Process, error) {
+		return proc, nil
+	}).Build()
+	defer processPatch.UnPatch()
+
+	var openedLog *os.File
+	filePatch := mockey.Mock((*os.File).Close).
+		When(func(f *os.File) bool { return f.Name() == commandLog }).
+		To(func(f *os.File) error {
+			openedLog = f
+			return fileCloseErr
+		}).Build()
+	defer func() {
+		filePatch.UnPatch()
+		if openedLog != nil {
+			_ = openedLog.Close()
+		}
+	}()
+
+	err := runCommand(context.Background(), script, "install", nil)
+	require.ErrorIs(t, err, waitErr)
+	require.True(t, proc.started)
+	require.True(t, proc.closed)
+	require.NotNil(t, openedLog)
+
+	contents, err := os.ReadFile(warningsLog)
+	require.NoError(t, err)
+	var entries []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(contents)), "\n") {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry))
+		entries = append(entries, entry)
+	}
+	require.Len(t, entries, 2)
+	assert.Equal(t, "failed to abort command", entries[0]["msg"])
+	assert.Equal(t, processCloseErr.Error(), entries[0]["err"])
+	assert.Equal(t, "failed to close log file", entries[1]["msg"])
+	assert.Equal(t, fileCloseErr.Error(), entries[1]["error"])
 }

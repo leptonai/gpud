@@ -48,6 +48,15 @@ func TestTriggerComponentCheck(t *testing.T) {
 			expectedResult: testGPUdHealthStates,
 		},
 		{
+			name:           "explicit accept encoding",
+			componentName:  "test-component",
+			serverResponse: mustMarshalJSON(t, testGPUdHealthStates),
+			contentType:    httputil.RequestHeaderJSON,
+			acceptEncoding: "identity",
+			statusCode:     http.StatusOK,
+			expectedResult: testGPUdHealthStates,
+		},
+		{
 			name:          "empty component name",
 			componentName: "",
 			expectedError: "component name is required",
@@ -108,6 +117,10 @@ func TestTriggerComponentCheck(t *testing.T) {
 			}
 			if tt.acceptEncoding == httputil.RequestHeaderEncodingGzip {
 				opts = append(opts, WithAcceptEncodingGzip())
+			} else if tt.acceptEncoding == "identity" {
+				opts = append(opts, func(op *Op) {
+					op.requestAcceptEncoding = "identity"
+				})
 			}
 
 			result, err := TriggerComponent(context.Background(), srv.URL, tt.componentName, opts...)

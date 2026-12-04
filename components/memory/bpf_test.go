@@ -96,3 +96,9 @@ func Test_processLineBPFJITAllocExec_InvalidSize(t *testing.T) {
 	_, err := processLineBPFJITAllocExec(line)
 	assert.Error(t, err)
 }
+
+func Test_processLineBPFJITAllocExec_SingleField(t *testing.T) {
+	size, err := processLineBPFJITAllocExec([]byte("bpf_jit_alloc_exec"))
+	assert.Equal(t, uint64(0), size)
+	require.EqualError(t, err, "invalid line: \"bpf_jit_alloc_exec\" (expected at least 2 fields)")
+}

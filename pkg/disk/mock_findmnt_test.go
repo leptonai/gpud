@@ -48,6 +48,51 @@ func newStubProcess(output string) *stubProcess {
 	}
 }
 
+type closeErrorProcess struct {
+	*stubProcess
+	closeErr error
+}
+
+func (s *closeErrorProcess) Close(context.Context) error {
+	s.closed = true
+	return s.closeErr
+}
+
+func TestFindMnt_ProcessLifecycleErrorsWithMockey(t *testing.T) {
+	t.Run("construction error", func(t *testing.T) {
+		mockey.PatchConvey("process construction fails", t, func() {
+			wantErr := errors.New("construction failed")
+			mockey.Mock(process.New).To(func(...process.OpOption) (process.Process, error) {
+				return nil, wantErr
+			}).Build()
+
+			out, err := FindMntWithCommand(context.Background(), "/mnt/test", "findmnt")
+			require.ErrorIs(t, err, wantErr)
+			assert.Nil(t, out)
+		})
+	})
+
+	t.Run("cleanup error", func(t *testing.T) {
+		mockey.PatchConvey("process cleanup fails after successful parsing", t, func() {
+			jsonOutput := `{"filesystems":[{"target":"/mnt/test","source":"/dev/sda1","fstype":"ext4","size":"10G","used":"1G","avail":"9G","use%":"10%"}]}`
+			proc := &closeErrorProcess{stubProcess: newStubProcess(jsonOutput), closeErr: errors.New("cleanup failed")}
+			mockey.Mock(process.New).To(func(...process.OpOption) (process.Process, error) {
+				return proc, nil
+			}).Build()
+
+			out, err := FindMntWithCommand(context.Background(), "/mnt/test", "findmnt")
+			require.NoError(t, err)
+			assert.True(t, proc.closed)
+			require.NotNil(t, out)
+			assert.Equal(t, "/mnt/test", out.Target)
+			require.Len(t, out.Filesystems, 1)
+			assert.Equal(t, "/mnt/test", out.Filesystems[0].MountedPoint)
+			assert.Equal(t, []string{"/dev/sda1"}, out.Filesystems[0].Sources)
+			assert.Equal(t, "ext4", out.Filesystems[0].Fstype)
+		})
+	})
+}
+
 func TestFindMnt_LocateExecutableErrorWithMockey(t *testing.T) {
 	mockey.PatchConvey("FindMnt returns locate executable error", t, func() {
 		mockey.Mock(file.LocateExecutable).To(func(bin string) (string, error) {

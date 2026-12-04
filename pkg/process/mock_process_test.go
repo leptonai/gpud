@@ -128,6 +128,42 @@ func TestRunUntilCompletion_CreateTempError(t *testing.T) {
 	})
 }
 
+func TestRunUntilCompletion_InvalidEnvironment(t *testing.T) {
+	runner := NewExclusiveRunner()
+	output, exitCode, err := runner.RunUntilCompletion(context.Background(), "echo hello", WithEnvs("INVALID_ENV"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid environment variable format: INVALID_ENV")
+	assert.Nil(t, output)
+	assert.Equal(t, int32(0), exitCode)
+}
+
+func TestRunUntilCompletion_CloseError(t *testing.T) {
+	var closedProcess *process
+	t.Cleanup(func() {
+		if closedProcess != nil {
+			_ = closedProcess.Close(context.Background())
+		}
+	})
+
+	mockey.PatchConvey("RunUntilCompletion clears running after Close error", t, func() {
+		closeErr := errors.New("close failed")
+		mockey.Mock((*process).Close).To(func(p *process, _ context.Context) error {
+			closedProcess = p
+			return closeErr
+		}).Build()
+
+		runner := NewExclusiveRunner().(*exclusiveRunner)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		output, exitCode, err := runner.RunUntilCompletion(ctx, "echo hello", WithRunBashInline())
+		require.NoError(t, err)
+		assert.Equal(t, "hello\n", string(output))
+		assert.Equal(t, int32(0), exitCode)
+		assert.NotNil(t, closedProcess)
+		assert.False(t, runner.alreadyRunning())
+	})
+}
+
 // --- CountRunningPids mockey tests ---
 
 // NOTE: TestCountRunningPids_PidsError and TestCountRunningPids_Success are

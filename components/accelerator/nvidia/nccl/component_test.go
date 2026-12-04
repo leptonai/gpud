@@ -2,11 +2,14 @@ package nccl
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -193,6 +196,29 @@ func (m *mockNVMLInstance) InitError() error {
 // TestCheck tests the Check method in various scenarios
 func TestCheck(t *testing.T) {
 	t.Parallel()
+
+	t.Run("nvml initialization error", func(t *testing.T) {
+		initErr := fmt.Errorf("device handle unavailable")
+		mockNvml := new(mockNVMLInstance)
+		mockNvml.On("NVMLExists").Return(true)
+		mockNvml.On("InitError").Return(initErr)
+
+		comp := &component{
+			nvmlInstance: mockNvml,
+			readAllKmsg: func(context.Context) ([]kmsg.Message, error) {
+				t.Fatal("kmsg reader called after NVML initialization error")
+				return nil, nil
+			},
+		}
+		result, ok := comp.Check().(*checkResult)
+		require.True(t, ok)
+		assert.Equal(t, Name, result.ComponentName())
+		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.HealthStateType())
+		assert.Contains(t, result.Summary(), initErr.Error())
+		require.NotNil(t, result.suggestedActions)
+		assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, result.suggestedActions.RepairActions)
+		mockNvml.AssertExpectations(t)
+	})
 
 	t.Run("nil nvmlInstance", func(t *testing.T) {
 		comp := &component{
@@ -455,6 +481,23 @@ func TestComponentEvents(t *testing.T) {
 	mockEventBucket.AssertCalled(t, "Get", mock.Anything, since)
 }
 
+func TestComponentEventsBucketError(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	since := time.Date(2024, time.January, 1, 0, 0, 0, 0, time.UTC)
+	wantErr := fmt.Errorf("bucket read failed")
+	bucket := new(mockEventBucket)
+	bucket.On("Get", ctx, since).Return(eventstore.Events(nil), wantErr).Once()
+	comp := &component{eventBucket: bucket}
+
+	events, err := comp.Events(ctx, since)
+
+	assert.Nil(t, events)
+	assert.Same(t, wantErr, err)
+	bucket.AssertExpectations(t)
+}
+
 func TestComponentClose(t *testing.T) {
 	t.Parallel()
 
@@ -713,6 +756,75 @@ func TestNew(t *testing.T) {
 		err = comp.Close()
 		assert.NoError(t, err)
 	})
+}
+
+func TestNew_RootSyncerLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr error
+	}{
+		{name: "syncer created"},
+		{name: "syncer creation fails", wantErr: errors.New("syncer creation failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey(tc.name, t, func() {
+				mockey.Mock(os.Geteuid).Return(0).Build()
+				store := new(MockEventStore)
+				bucket := new(mockEventBucket)
+				store.On("Bucket", Name).Return(bucket, nil).Once()
+				syncer := &kmsg.Syncer{}
+				var syncerCtx context.Context
+				var match kmsg.MatchFunc
+				var passedBucket eventstore.Bucket
+				mockey.Mock(kmsg.NewSyncer).To(func(ctx context.Context, matcher kmsg.MatchFunc, b eventstore.Bucket, _ ...kmsg.OpOption) (*kmsg.Syncer, error) {
+					syncerCtx, match, passedBucket = ctx, matcher, b
+					if tc.wantErr != nil {
+						return nil, tc.wantErr
+					}
+					return syncer, nil
+				}).Build()
+
+				var closedSyncer *kmsg.Syncer
+				mockey.Mock((*kmsg.Syncer).Close).To(func(s *kmsg.Syncer) {
+					closedSyncer = s
+				}).Build()
+				if tc.wantErr == nil {
+					bucket.On("Close").Return().Once()
+				}
+
+				created, err := New(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store})
+				require.NotNil(t, syncerCtx)
+				require.NotNil(t, match)
+				assert.Same(t, bucket, passedBucket)
+				name, message := match("segfault at 7f797fe00000 ip 00007f7c7ac69996 sp 00007f7c12fd7c30 error 4 in libnccl.so")
+				assert.Equal(t, eventNCCLSegfaultInLibnccl, name)
+				assert.Equal(t, messageNCCLSegfaultInLibnccl, message)
+				store.AssertExpectations(t)
+
+				if tc.wantErr != nil {
+					assert.Nil(t, created)
+					assert.Same(t, tc.wantErr, err)
+					assert.ErrorIs(t, syncerCtx.Err(), context.Canceled)
+					bucket.AssertExpectations(t)
+					return
+				}
+
+				require.NoError(t, err)
+				c, ok := created.(*component)
+				require.True(t, ok)
+				assert.Same(t, syncer, c.kmsgSyncer)
+				if runtime.GOOS == "linux" {
+					assert.NotNil(t, c.readAllKmsg)
+				} else {
+					assert.Nil(t, c.readAllKmsg)
+				}
+				require.NoError(t, c.Close())
+				assert.Same(t, syncer, closedSyncer)
+				assert.ErrorIs(t, syncerCtx.Err(), context.Canceled)
+				bucket.AssertExpectations(t)
+			})
+		})
+	}
 }
 
 func TestCheckResult_GetError(t *testing.T) {

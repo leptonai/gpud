@@ -3,6 +3,7 @@ package customplugins
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -3411,6 +3412,28 @@ func TestSpecsEqual(t *testing.T) {
 			result := tc.a.Equal(tc.b)
 			assert.Equal(t, tc.expected, result)
 		})
+	}
+}
+
+func TestSaveSpecsExistingDirectory(t *testing.T) {
+	path := t.TempDir()
+	updated, err := SaveSpecs(path, Specs{{PluginName: "test-plugin", PluginType: SpecTypeComponent}})
+	if updated {
+		t.Error("SaveSpecs reported an update for a directory")
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		t.Fatalf("SaveSpecs error = %v, want *os.PathError", err)
+	}
+	if pathErr.Op != "read" || pathErr.Path != path {
+		t.Errorf("SaveSpecs error = %v, want read error for %q", pathErr, path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat destination: %v", err)
+	}
+	if !info.IsDir() {
+		t.Error("destination is no longer a directory")
 	}
 }
 

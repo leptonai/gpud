@@ -3,6 +3,7 @@ package distsign
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net/http"
@@ -16,6 +17,29 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestParseRootsKeyParseError(t *testing.T) {
+	mockey.PatchConvey("root key parse error", t, func() {
+		parseErr := errors.New("invalid root key")
+		var calls int
+		var input []byte
+		var typeTag string
+		mockey.Mock(parseSinglePublicKey).To(func(data []byte, tag string) (ed25519.PublicKey, error) {
+			calls++
+			input = data
+			typeTag = tag
+			return nil, parseErr
+		}).Build()
+
+		keys, err := parseRoots()
+		assert.Equal(t, 1, calls)
+		assert.NotEmpty(t, input)
+		assert.Equal(t, pemTypeRootPublic, typeTag)
+		assert.Nil(t, keys)
+		require.ErrorIs(t, err, parseErr)
+		assert.Contains(t, err.Error(), `parsing root key "gpud-root-1.pem"`)
+	})
+}
 
 // TestNewClient_Success tests successful client creation.
 // NOTE: roots() uses sync.OnceValue and cannot be mocked directly.
@@ -185,6 +209,81 @@ func TestVerifyAny_MultipleKeys(t *testing.T) {
 	// pub2 should verify
 	result := VerifyAny([]ed25519.PublicKey{pub1, pub2, pub3}, msg, sig)
 	assert.True(t, result)
+}
+
+func TestMalformedPEMKeys(t *testing.T) {
+	block := func(keyType string, size int) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: keyType, Bytes: make([]byte, size)})
+	}
+	tests := []struct {
+		name    string
+		parse   func([]byte) (bool, error)
+		input   []byte
+		wantErr string
+	}{
+		{
+			name: "root private trailing data",
+			parse: func(data []byte) (bool, error) {
+				key, err := ParseRootKey(data)
+				return key == nil, err
+			},
+			input:   append(block(pemTypeRootPrivate, ed25519.PrivateKeySize), []byte("trailing")...),
+			wantErr: "trailing PEM data",
+		},
+		{
+			name: "root private short key",
+			parse: func(data []byte) (bool, error) {
+				key, err := ParseRootKey(data)
+				return key == nil, err
+			},
+			input:   block(pemTypeRootPrivate, ed25519.PrivateKeySize-1),
+			wantErr: "private key has incorrect length",
+		},
+		{
+			name: "signing public wrong type",
+			parse: func(data []byte) (bool, error) {
+				keys, err := ParseSigningKeyBundle(data)
+				return keys == nil, err
+			},
+			input:   block(pemTypeRootPublic, ed25519.PublicKeySize),
+			wantErr: "PEM type is",
+		},
+		{
+			name: "signing public short key",
+			parse: func(data []byte) (bool, error) {
+				keys, err := ParseSigningKeyBundle(data)
+				return keys == nil, err
+			},
+			input:   block(pemTypeSigningPublic, ed25519.PublicKeySize-1),
+			wantErr: "public key has incorrect length",
+		},
+		{
+			name: "single public invalid PEM",
+			parse: func(data []byte) (bool, error) {
+				key, err := parseSinglePublicKey(data, pemTypeRootPublic)
+				return key == nil, err
+			},
+			input:   []byte("not a pem"),
+			wantErr: "failed to decode PEM data",
+		},
+		{
+			name: "single public trailing data",
+			parse: func(data []byte) (bool, error) {
+				key, err := parseSinglePublicKey(data, pemTypeRootPublic)
+				return key == nil, err
+			},
+			input:   append(block(pemTypeRootPublic, ed25519.PublicKeySize), []byte("trailing")...),
+			wantErr: "trailing PEM data",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			isNil, err := tt.parse(tt.input)
+			require.Error(t, err)
+			assert.True(t, isNil, "expected no key")
+			assert.Contains(t, err.Error(), tt.wantErr)
+		})
+	}
 }
 
 // TestParseSigningKeyBundle_EmptyBundle tests parsing empty bundle.

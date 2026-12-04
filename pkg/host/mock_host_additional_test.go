@@ -233,6 +233,37 @@ func TestReboot_DelayContextCancel(t *testing.T) {
 	})
 }
 
+func TestReboot_DelayExpires(t *testing.T) {
+	mockey.PatchConvey("reboot delay expires", t, func() {
+		mockey.Mock(stdos.Geteuid).To(func() int {
+			return 0
+		}).Build()
+
+		type rebootCall struct {
+			ctx context.Context
+			cmd string
+		}
+		calls := make(chan rebootCall, 1)
+		mockey.Mock(runReboot).To(func(ctx context.Context, cmd string) error {
+			calls <- rebootCall{ctx: ctx, cmd: cmd}
+			return nil
+		}).Build()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		err := Reboot(ctx, WithDelaySeconds(1), WithSystemctl(true))
+		require.NoError(t, err)
+
+		select {
+		case call := <-calls:
+			require.Same(t, ctx, call.ctx)
+			require.Equal(t, "sudo systemctl reboot", call.cmd)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for delayed reboot dispatch")
+		}
+	})
+}
+
 func TestStop_DelayContextCancel(t *testing.T) {
 	mockey.PatchConvey("stop delay path with canceled context", t, func() {
 		mockey.Mock(stdos.Geteuid).To(func() int {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -127,6 +128,23 @@ func TestSendRequest_RedirectToAnotherHostDropsMachineProof(t *testing.T) {
 
 func TestSendRequest_RedirectOnSameHostKeepsMachineProof(t *testing.T) {
 	assert.Equal(t, "previous-proof", redirectedProof(t, "127.0.0.1"))
+}
+
+func TestSendRequest_RedirectLimit(t *testing.T) {
+	var requests int32
+	server := newLocalHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		http.Redirect(w, r, r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+
+	resp, err := sendRequest(context.Background(), server.URL+"/api/v1/login", apiv1.LoginRequest{
+		Token: "test-token",
+	}, "previous-proof", "")
+
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Contains(t, err.Error(), "stopped after 10 redirects")
+	assert.Equal(t, int32(10), atomic.LoadInt32(&requests))
 }
 
 func TestDropMachineProofOnRedirect_HTTPSDowngrade(t *testing.T) {

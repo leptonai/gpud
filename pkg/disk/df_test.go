@@ -2,7 +2,9 @@ package disk
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -37,6 +39,26 @@ printf '%s\n' 'Filesystem Type 1B-blocks Used Available Capacity Mounted on' '/d
 			assert.Equal(t, &Usage{TotalBytes: 1000, UsedBytes: 400, FreeBytes: 600}, usage)
 		})
 	}
+}
+
+func TestGetUsageWithCommandDefaultDf(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$#" -eq 5 ] && [ "$1 $2 $3 $4 $5" = '-T -B1 -P -- /' ] || exit 9
+printf '%s\n' '/dev/root ext4 1000 400 600 40% /'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "df"), []byte(script), 0700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	usage, err := GetUsageWithCommand(context.Background(), "/", "")
+	require.NoError(t, err)
+	assert.Equal(t, &Usage{TotalBytes: 1000, UsedBytes: 400, FreeBytes: 600}, usage)
+}
+
+func TestGetUsageWithCommandRejectsEmptyTarget(t *testing.T) {
+	usage, err := GetUsageWithCommand(context.Background(), "", "exit 99")
+	assert.Nil(t, usage)
+	require.EqualError(t, err, "empty usage target")
 }
 
 func TestGetUsageWithCommandRejectsMissingUsage(t *testing.T) {
@@ -168,6 +190,25 @@ Filesystem Type 1B-blocks Used Available Capacity Mounted on
 }
 
 func TestFilterDfPartitions(t *testing.T) {
+	t.Run("configured df excludes rejected mount point", func(t *testing.T) {
+		command := diskCommandFixture(t, `
+printf '%s\n' '/dev/keep ext4 1000 400 600 40% /keep' '/dev/drop ext4 2000 500 1500 25% /drop'
+`)
+		parts, err := GetPartitions(context.Background(),
+			WithBlockdevUsageCommand(command),
+			WithMountPoint(func(mountPoint string) bool { return mountPoint == "/keep" }),
+		)
+		require.NoError(t, err)
+		require.Len(t, parts, 1)
+		assert.Equal(t, Partition{
+			Device:     "/dev/keep",
+			Fstype:     "ext4",
+			MountPoint: "/keep",
+			Mounted:    true,
+			Usage:      &Usage{TotalBytes: 1000, UsedBytes: 400, FreeBytes: 600},
+		}, parts[0])
+	})
+
 	parsed := Partitions{
 		{Device: "/dev/root", Fstype: "ext4", MountPoint: "/", Usage: &Usage{TotalBytes: 1000}},
 		{Device: "overlay", Fstype: "overlay", MountPoint: "/", Usage: &Usage{TotalBytes: 9999}},

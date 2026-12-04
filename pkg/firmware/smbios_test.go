@@ -85,6 +85,15 @@ func (r *openRecorder) Open(name string) (fs.File, error) {
 	return r.FS.Open(name)
 }
 
+type permissionDeniedFS struct {
+	opened []string
+}
+
+func (f *permissionDeniedFS) Open(name string) (fs.File, error) {
+	f.opened = append(f.opened, name)
+	return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrPermission}
+}
+
 func dmiFS(table []byte) fstest.MapFS {
 	return fstest.MapFS{dmiTablePath: {Data: table}}
 }
@@ -193,6 +202,11 @@ func TestCollectHostBIOS_GatesSkipTheRead(t *testing.T) {
 	})
 	t.Run("missing table", func(t *testing.T) {
 		assert.Nil(t, collectHostBIOS(fstest.MapFS{}, "arm64", notVM))
+	})
+	t.Run("permission denied reading table", func(t *testing.T) {
+		hostFS := &permissionDeniedFS{}
+		assert.Nil(t, collectHostBIOS(hostFS, "arm64", notVM))
+		assert.Equal(t, []string{dmiTablePath}, hostFS.opened)
 	})
 }
 

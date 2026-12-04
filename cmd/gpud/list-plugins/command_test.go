@@ -1,18 +1,76 @@
 package listplugins
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/urfave/cli"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	clientv1 "github.com/leptonai/gpud/client/v1"
+	"github.com/leptonai/gpud/pkg/config"
 	pkgcustomplugins "github.com/leptonai/gpud/pkg/custom-plugins"
 )
+
+func TestCmdListPluginsDefaultAndInvalidLog(t *testing.T) {
+	tests := []struct {
+		name      string
+		args      []string
+		wantError bool
+		wantCalls int
+		wantAddr  string
+	}{
+		{
+			name:      "invalid log level",
+			args:      []string{"--log-level", "invalid-level"},
+			wantError: true,
+		},
+		{
+			name:      "default server",
+			wantCalls: 1,
+			wantAddr:  fmt.Sprintf("https://localhost:%d", config.DefaultGPUdPort),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchConvey(tt.name, t, func() {
+				var calls int
+				var addr string
+				mockey.Mock(clientv1.GetPluginSpecs).To(func(_ context.Context, serverAddr string, _ ...clientv1.OpOption) (pkgcustomplugins.Specs, error) {
+					calls++
+					addr = serverAddr
+					return pkgcustomplugins.Specs{}, nil
+				}).Build()
+
+				app := cli.NewApp()
+				app.Commands = []cli.Command{{
+					Name:   "list-plugins",
+					Action: Command,
+					Flags: []cli.Flag{
+						cli.StringFlag{Name: "server"},
+						cli.StringFlag{Name: "log-level"},
+					},
+				}}
+				err := app.Run(append([]string{"gpud", "list-plugins"}, tt.args...))
+				if tt.wantError {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+				}
+				assert.Equal(t, tt.wantCalls, calls)
+				assert.Equal(t, tt.wantAddr, addr)
+			})
+		})
+	}
+}
 
 func TestCmdListPlugins(t *testing.T) {
 	// Create a test server that returns an empty array (no plugins)

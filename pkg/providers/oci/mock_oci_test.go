@@ -118,6 +118,61 @@ func TestOCIFallbackFromHostFile_WithMockey(t *testing.T) {
 	})
 }
 
+func TestOCIFallbackFailureCases_WithMockey(t *testing.T) {
+	dir := t.TempDir()
+	invalidFile := filepath.Join(dir, "invalid-instance-id")
+	unknownRegionFile := filepath.Join(dir, "unknown-region-instance-id")
+	const unknownRegionOCID = "ocid1.instance.oc1.zzz.example"
+	require.NoError(t, os.WriteFile(invalidFile, []byte("ocid1.instance.oc1.iad.bad_id"), 0o600))
+	require.NoError(t, os.WriteFile(unknownRegionFile, []byte(unknownRegionOCID), 0o600))
+	paths := []string{invalidFile, unknownRegionFile}
+	setInstanceIDFallbackPaths(t, paths)
+	require.Equal(t, unknownRegionOCID, readInstanceOCIDFallback(paths))
+
+	regionErr := errors.New("region metadata failed")
+	privateIPErr := errors.New("private IP metadata failed")
+	mockey.PatchConvey("OCI detector preserves metadata errors when fallback region is unknown", t, func() {
+		mockey.Mock(imds.FetchCanonicalRegionName).Return("", regionErr).Build()
+		mockey.Mock(imds.FetchPrimaryVNICPrivateIPv4).Return("", privateIPErr).Build()
+
+		detector := New()
+		regionDetector, ok := detector.(providers.RegionDetector)
+		require.True(t, ok)
+		region, err := regionDetector.Region(context.Background())
+		require.Empty(t, region)
+		require.Same(t, regionErr, err)
+
+		privateIP, err := detector.PrivateIPv4(context.Background())
+		require.Empty(t, privateIP)
+		require.Same(t, privateIPErr, err)
+	})
+
+	for _, tt := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty field", raw: "ocid1.instance.oc1..example"},
+		{name: "illegal character", raw: "ocid1.instance.oc1.iad.bad_id"},
+	} {
+		t.Run("parse "+tt.name, func(t *testing.T) {
+			id, ok := parseInstanceOCID(tt.raw)
+			require.Empty(t, id)
+			require.False(t, ok)
+		})
+	}
+	for _, tt := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "malformed", raw: "not-an-ocid"},
+		{name: "unknown region", raw: unknownRegionOCID},
+	} {
+		t.Run("region "+tt.name, func(t *testing.T) {
+			require.Empty(t, regionFromInstanceOCID(tt.raw))
+		})
+	}
+}
+
 func TestParseInstanceOCIDAndRegion(t *testing.T) {
 	tests := []struct {
 		name       string

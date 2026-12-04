@@ -4,13 +4,88 @@
 package sessionv2
 
 import (
+	"context"
 	"encoding/hex"
+	"errors"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
+
+type unimplementedSessionServer struct {
+	UnimplementedSessionServiceServer
+}
+
+type failingSessionClientConn struct {
+	t      *testing.T
+	err    error
+	desc   *grpc.StreamDesc
+	method string
+}
+
+func (c *failingSessionClientConn) Invoke(context.Context, string, any, any, ...grpc.CallOption) error {
+	c.t.Fatal("unexpected unary Invoke")
+	return nil
+}
+
+func (c *failingSessionClientConn) NewStream(_ context.Context, desc *grpc.StreamDesc, method string, _ ...grpc.CallOption) (grpc.ClientStream, error) {
+	c.desc = desc
+	c.method = method
+	return nil, c.err
+}
+
+func TestSessionServiceConnectStreamError(t *testing.T) {
+	wantErr := errors.New("stream creation failed")
+	conn := &failingSessionClientConn{t: t, err: wantErr}
+	stream, err := NewSessionServiceClient(conn).Connect(context.Background())
+	require.Nil(t, stream)
+	require.ErrorIs(t, err, wantErr)
+	require.Equal(t, SessionService_Connect_FullMethodName, conn.method)
+	require.NotNil(t, conn.desc)
+	require.Equal(t, "Connect", conn.desc.StreamName)
+	require.True(t, conn.desc.ClientStreams)
+	require.True(t, conn.desc.ServerStreams)
+
+	var server SessionServiceServer = unimplementedSessionServer{}
+	server.mustEmbedUnimplementedSessionServiceServer()
+}
+
+func TestSessionServiceUnimplementedConnect(t *testing.T) {
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer()
+	RegisterSessionServiceServer(server, unimplementedSessionServer{})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = listener.Close()
+	})
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := NewSessionServiceClient(conn).Connect(ctx)
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+	require.Contains(t, err.Error(), "method Connect not implemented")
+}
 
 func TestWireContract(t *testing.T) {
 	require.Equal(t, "gpud.session.v2", string(File_session_proto.Package()))

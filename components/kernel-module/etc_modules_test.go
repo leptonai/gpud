@@ -1,6 +1,8 @@
 package kernelmodule
 
 import (
+	"bufio"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -29,4 +31,12 @@ func TestParseEtcModules(t *testing.T) {
 	assert.Equal(t, "3c509 irq=15", modules[0], "unexpected first module")
 	assert.Equal(t, "nf_nat_ftp", modules[1], "unexpected second module")
 	assert.Equal(t, "w83781d", modules[2], "unexpected third module")
+}
+
+func TestParseEtcModulesOverlongLine(t *testing.T) {
+	input := "valid_module\n" + strings.Repeat("a", bufio.MaxScanTokenSize+1) + "\n"
+	modules, err := parseEtcModules([]byte(input))
+
+	assert.Error(t, err)
+	assert.Nil(t, modules)
 }

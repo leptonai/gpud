@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -886,6 +887,69 @@ type mockEventBucket struct {
 	emptyGet    bool
 	latestEvent *eventstore.Event
 	getEvents   eventstore.Events
+}
+
+type scriptedLatestBucket struct {
+	mockEventBucket
+	calls int
+}
+
+func (b *scriptedLatestBucket) Latest(context.Context) (*eventstore.Event, error) {
+	b.calls++
+	switch b.calls {
+	case 1:
+		return nil, errors.New("latest event unavailable")
+	case 2:
+		return &eventstore.Event{Time: time.Now().UTC().Add(-time.Hour)}, nil
+	default:
+		return &eventstore.Event{Time: time.Now().UTC().Add(-25 * time.Hour)}, nil
+	}
+}
+
+func TestPCIStartEventGating(t *testing.T) {
+	mockey.PatchConvey("background checks respect latest event", t, func() {
+		fastTicker := time.NewTicker(time.Millisecond)
+		defer fastTicker.Stop()
+		mockey.Mock(time.NewTicker).To(func(_ time.Duration) *time.Ticker {
+			return fastTicker
+		}).Build()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		bucket := &scriptedLatestBucket{}
+		listed := make(chan int, 1)
+		c := &component{
+			ctx:            ctx,
+			cancel:         cancel,
+			currentVirtEnv: host.VirtualizationEnvironment{Type: "baremetal"},
+			eventBucket:    bucket,
+			getPCIDevicesFunc: func(context.Context) (pci.Devices, error) {
+				fastTicker.Stop()
+				cancel()
+				listed <- bucket.calls
+				return nil, nil
+			},
+			findACSEnabledDeviceUUIDsFunc: func([]pci.Device) []string { return nil },
+		}
+
+		require.NoError(t, c.Start())
+		select {
+		case calls := <-listed:
+			assert.Equal(t, 3, calls, "device listing must follow the old event")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for the background device check")
+		}
+
+		var result *checkResult
+		require.Eventually(t, func() bool {
+			c.lastMu.RLock()
+			defer c.lastMu.RUnlock()
+			result = c.lastCheckResult
+			return result != nil
+		}, 5*time.Second, time.Millisecond, "background check did not complete")
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, result.health)
+		assert.Equal(t, "non-KVM host env, no acs enabled device found (no need to disable)", result.reason)
+	})
 }
 
 func (m *mockEventBucket) Name() string {

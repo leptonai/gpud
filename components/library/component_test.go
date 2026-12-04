@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -80,6 +81,45 @@ func TestCheck(t *testing.T) {
 	result = comp.Check()
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
 	assert.Equal(t, "all libraries exist", result.Summary())
+}
+
+func TestCheckHealthStateDetails(t *testing.T) {
+	comp := createTestComponent()
+	defer comp.cancel()
+	comp.libraries = map[string][]string{"lib1.so": {}}
+	const resolvedPath = "/usr/lib/lib1.so"
+	comp.findLibrary = func(_ string, _ ...file.OpOption) (string, error) {
+		return resolvedPath, nil
+	}
+
+	result := comp.Check()
+	assert.Equal(t, Name, result.ComponentName())
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
+	states := comp.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, Name, states[0].Component)
+	assert.Equal(t, Name, states[0].Name)
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, states[0].Health)
+	assert.Equal(t, "all libraries exist", states[0].Reason)
+	data, ok := states[0].ExtraInfo["data"]
+	require.True(t, ok)
+	var decoded struct {
+		ResolvedLibraries []string `json:"resolved_libraries"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(data), &decoded))
+	assert.Equal(t, []string{resolvedPath}, decoded.ResolvedLibraries)
+
+	lookupErr := errors.New("library lookup failed")
+	comp.findLibrary = func(_ string, _ ...file.OpOption) (string, error) {
+		return "", lookupErr
+	}
+	result = comp.Check()
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.HealthStateType())
+	states = comp.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
+	assert.Equal(t, lookupErr.Error(), states[0].Error)
+	assert.NotContains(t, states[0].ExtraInfo, "data")
 }
 
 func TestEvents(t *testing.T) {

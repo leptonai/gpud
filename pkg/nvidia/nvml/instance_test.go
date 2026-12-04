@@ -123,6 +123,7 @@ func TestNewNoOp(t *testing.T) {
 	assert.False(t, inst.FabricManagerSupported())
 	assert.False(t, inst.FabricStateSupported())
 	assert.Empty(t, inst.GetMemoryErrorManagementCapabilities())
+	assert.Equal(t, nvidiaproduct.Capabilities{}, inst.Capabilities())
 	assert.NoError(t, inst.Shutdown())
 	assert.NoError(t, inst.InitError())
 }
@@ -144,6 +145,7 @@ func TestNewErrored(t *testing.T) {
 	assert.False(t, inst.FabricManagerSupported())
 	assert.False(t, inst.FabricStateSupported())
 	assert.Empty(t, inst.GetMemoryErrorManagementCapabilities())
+	assert.Equal(t, nvidiaproduct.Capabilities{}, inst.Capabilities())
 	assert.NoError(t, inst.Shutdown())
 	assert.Error(t, inst.InitError())
 	assert.Equal(t, expectedErr, inst.InitError())

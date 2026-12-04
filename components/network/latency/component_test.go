@@ -140,8 +140,11 @@ func TestComponentStartAndCheckOnce(t *testing.T) {
 	err := comp.Start()
 	assert.NoError(t, err)
 
+	assert.True(t, comp.IsSupported())
+
 	// Test check once with success
-	_ = comp.Check()
+	result := comp.Check()
+	assert.Equal(t, Name, result.ComponentName())
 
 	// Check states
 	states := comp.LastHealthStates()

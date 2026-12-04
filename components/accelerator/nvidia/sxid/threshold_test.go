@@ -28,3 +28,13 @@ func TestDefaultThresholds(t *testing.T) {
 	updated.Overrides[11004] = ThresholdOverride{RebootThreshold: 2}
 	assert.Equal(t, 7, GetDefaultThresholds().Overrides[11004].RebootThreshold)
 }
+
+func TestRebootThresholdForSXIDOverflow(t *testing.T) {
+	thresholds := Thresholds{
+		Overrides: map[int]ThresholdOverride{
+			0: {RebootThreshold: 9},
+		},
+	}
+
+	assert.Equal(t, 5, rebootThresholdForSXID(uint64(maxIntValue)+1, 5, thresholds))
+}

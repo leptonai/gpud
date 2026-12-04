@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -76,6 +77,33 @@ func TestGroupConfig_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGroupConfig_ValidateDirectoryErrors(t *testing.T) {
+	t.Run("dangling symlink prevents directory creation", func(t *testing.T) {
+		volume := t.TempDir()
+		path := filepath.Join(volume, "test-dir")
+		require.NoError(t, os.Symlink("missing-target", path))
+
+		config := Config{VolumePath: volume, DirName: "test-dir", FileContents: "test-content"}
+		err := config.ValidateAndMkdir(context.Background())
+		require.Error(t, err)
+		assert.True(t, os.IsExist(err), "expected an already-exists error, got %v", err)
+		info, err := os.Lstat(path)
+		require.NoError(t, err)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink)
+	})
+
+	t.Run("symlink loop prevents directory stat", func(t *testing.T) {
+		volume := t.TempDir()
+		path := filepath.Join(volume, "test-dir")
+		require.NoError(t, os.Symlink("test-dir", path))
+
+		config := Config{VolumePath: volume, DirName: "test-dir", FileContents: "test-content"}
+		err := config.ValidateAndMkdir(context.Background())
+		assert.ErrorIs(t, err, syscall.ELOOP)
+		assert.NotErrorIs(t, err, ErrVolumePathNotExists)
+	})
 }
 
 func TestGroupConfig_ValidateStatError(t *testing.T) {

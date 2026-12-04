@@ -198,6 +198,30 @@ func TestRecoveryProbeCancellationSkipsIO(t *testing.T) {
 	require.Empty(t, entries)
 }
 
+func TestRecoveryProbeCancellationAfterFileValidation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	path := recoveryPath{mount: recoveryMount{path: dir}, dir: ".check"}
+
+	calls := 0
+	identity := mockey.Mock(checkRecoveryFileMount).To(func(*os.File, string) error {
+		calls++
+		if calls == 2 {
+			cancel()
+		}
+		return nil
+	}).Build()
+	defer identity.UnPatch()
+
+	err := probeRecoveryPath(ctx, path)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, calls)
+	entries, err := os.ReadDir(filepath.Join(dir, ".check"))
+	require.NoError(t, err)
+	require.Empty(t, entries, "canceled probe must remove its temporary file")
+}
+
 func TestRecoveryRunnerOwnsRequestAfterTimeout(t *testing.T) {
 	started, unblock := make(chan struct{}), make(chan struct{})
 	observed := make(chan RecoveryRequest, 1)
@@ -315,6 +339,31 @@ func TestRecoveryRunnerCancellationWinsOverSuccess(t *testing.T) {
 	require.ErrorIs(t, runner.Run(ctx, RecoveryRequest{}), context.Canceled)
 }
 
+type cancelOnSecondErrContext struct {
+	context.Context
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (c *cancelOnSecondErrContext) Err() error {
+	c.calls++
+	if c.calls == 2 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestRecoveryRunnerCancellationAfterCompletionSelected(t *testing.T) {
+	base, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &cancelOnSecondErrContext{Context: base, cancel: cancel}
+	runner := &RecoveryRunner{probe: func(context.Context, RecoveryRequest) error { return nil }}
+
+	// Done remains open until Run checks Err after receiving the probe result.
+	require.ErrorIs(t, runner.Run(ctx, RecoveryRequest{}), context.Canceled)
+	require.False(t, runner.IsRunning())
+}
+
 func TestRecoveryInventoryDetectsLocalOvermounts(t *testing.T) {
 	original := "50 1 0:50 / /parent/nfs rw - nfs4 server:/export rw\n"
 	before, err := parseRecoveryMounts(strings.NewReader(original))
@@ -339,4 +388,16 @@ func TestRecoveryRejectsReplacementBeforeCreatingDirectory(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	require.Empty(t, entries, "do not create a checker directory on a replacement filesystem")
+}
+
+func TestRecoveryRejectsMissingIdentityBeforeCreatingDirectory(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux mount identity")
+	}
+	dir := t.TempDir()
+	err := probeRecoveryPath(t.Context(), recoveryPath{mount: recoveryMount{path: dir, identity: ""}, dir: ".check"})
+	require.ErrorContains(t, err, "missing NFS mount identity")
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries, "do not create a checker directory without a mount identity")
 }
