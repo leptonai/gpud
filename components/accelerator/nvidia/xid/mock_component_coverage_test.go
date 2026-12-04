@@ -132,10 +132,21 @@ func TestStartContinuesAfterStateRefreshError(t *testing.T) {
 				}
 			})
 
+			sendEvent := func(event eventstore.Event) {
+				t.Helper()
+				select {
+				case c.extraEventCh <- pendingEvent{event: &event}:
+				case <-done:
+					t.Fatalf("event loop stopped before accepting %q", event.Name)
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out sending event %q", event.Name)
+				}
+			}
+
 			now := time.Now().UTC()
 			if tc.triggerWithEvent {
 				first := eventstore.Event{Time: now, Name: "refresh-trigger", Message: "first event"}
-				c.extraEventCh <- pendingEvent{event: &first}
+				sendEvent(first)
 				select {
 				case inserted := <-bucket.inserts:
 					require.Equal(t, first.Name, inserted.Name)
@@ -150,7 +161,7 @@ func TestStartContinuesAfterStateRefreshError(t *testing.T) {
 			}
 
 			sentinel := eventstore.Event{Time: now, Name: "after-refresh-error", Message: "later event"}
-			c.extraEventCh <- pendingEvent{event: &sentinel}
+			sendEvent(sentinel)
 			select {
 			case inserted := <-bucket.inserts:
 				require.Equal(t, sentinel.Name, inserted.Name)

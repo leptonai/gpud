@@ -1379,21 +1379,21 @@ func Test_EventType_SubCodeMerging_DoesNotAffectMatch(t *testing.T) {
 
 func TestHealthStateInvalidAndUnknownXIDDetails(t *testing.T) {
 	testCases := []struct {
-		name                 string
-		xid                  uint64
+		name                string
+		xid                 uint64
 		wantFallbackMessage string
 		wantUnchangedEvent  bool
 		wantUnknownType     bool
 	}{
 		{
-			name:                 "xid exceeds int range",
-			xid:                  ^uint64(0),
+			name:                "xid exceeds int range",
+			xid:                 ^uint64(0),
 			wantFallbackMessage: "XID 18446744073709551615 detected on GPU GPU-test",
 			wantUnchangedEvent:  true,
 		},
 		{
-			name:             "uncatalogued xid with empty event type",
-			xid:              99999,
+			name:            "uncatalogued xid with empty event type",
+			xid:             99999,
 			wantUnknownType: true,
 		},
 	}
