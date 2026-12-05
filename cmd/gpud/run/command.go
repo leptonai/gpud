@@ -84,6 +84,10 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("gpud run on %q not supported", runtime.GOOS)
+	}
+
 	logLevel := cliContext.String("log-level")
 	logFile := cliContext.String("log-file")
 	zapLvl, err := log.ParseLogLevel(logLevel)
@@ -139,12 +143,6 @@ func Command(cliContext *cli.Context) error {
 	refreshSessionToken := cliContext.Bool("refresh-session-token")
 	controlPlaneLoginSucceeded := false
 
-	if cliContext.Bool("require-nvidia-driver") && (cliContext.IsSet("token") || controlPlaneLoginRegistrationToken != "") {
-		if err := ensureNVIDIADriver(); err != nil {
-			return err
-		}
-	}
-
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
 
@@ -183,6 +181,12 @@ func Command(cliContext *cli.Context) error {
 	// startup has actually returned, including any pending state writes.
 	defer func() { _ = listener.Close() }()
 
+	if cliContext.Bool("require-nvidia-driver") && (cliContext.IsSet("token") || controlPlaneLoginRegistrationToken != "") {
+		if err := ensureNVIDIADriver(); err != nil {
+			return err
+		}
+	}
+
 	// Note: login.Login() ALWAYS writes to the persistent state file (via dataDir),
 	// regardless of --db-in-memory flag. The login package doesn't know about in-memory mode.
 	// Only gpud run (via server.New) respects --db-in-memory and creates an in-memory database.
@@ -194,6 +198,7 @@ func Command(cliContext *cli.Context) error {
 		defer loginCancel()
 
 		loginCfg := login.LoginConfig{
+			StartingServer:      true,
 			Token:               controlPlaneLoginRegistrationToken,
 			Endpoint:            controlPlaneEndpoint,
 			MachineID:           machineIDForOverride,
@@ -220,11 +225,6 @@ func Command(cliContext *cli.Context) error {
 		}
 	} else {
 		log.Logger.Infow("no gpud run --token provided, skipping login")
-	}
-
-	if runtime.GOOS != "linux" {
-		fmt.Printf("gpud run on %q not supported\n", runtime.GOOS)
-		os.Exit(1)
 	}
 
 	if zapLvl.Level() > zap.DebugLevel { // e.g., info, warn, error

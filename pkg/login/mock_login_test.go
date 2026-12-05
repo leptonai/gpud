@@ -1330,6 +1330,10 @@ func TestLogin_SuccessWithServerRunning(t *testing.T) {
 		err := Login(ctx, cfg)
 		require.NoError(t, err)
 		assert.True(t, writeTokenCalled, "expected WriteToken to be called")
+		writeTokenCalled = false
+		cfg.StartingServer = true
+		require.NoError(t, Login(ctx, cfg))
+		assert.False(t, writeTokenCalled, "startup reads credentials from state")
 	})
 }
 

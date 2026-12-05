@@ -56,6 +56,10 @@ type LoginConfig struct {
 	// inject a valid registration token on every start.
 	RefreshSessionToken bool
 
+	// StartingServer skips the live token handoff. The caller already owns the
+	// listening socket and will load these credentials from persistent state.
+	StartingServer bool
+
 	DataDir string
 
 	// GPUCount is the number of GPUs to be reported to the control plane.
@@ -412,7 +416,7 @@ func Login(ctx context.Context, cfg LoginConfig) error {
 	// for GPUd >= v0.5, we assume "gpud login" first
 	// and then "gpud up"
 	// we still need this in case "gpud up" and then "gpud login" afterwards
-	if serverRunning() {
+	if !cfg.StartingServer && serverRunning() {
 		log.Logger.Debugw("server is running, writing token to fifo file")
 		if err := server.WriteToken(loginResp.Token, fifoFile); err != nil {
 			log.Logger.Debugw("failed to write token -- login before first gpud run/up", "error", err)

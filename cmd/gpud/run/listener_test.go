@@ -37,15 +37,17 @@ func TestCommandOccupiedListenerSkipsLogin(t *testing.T) {
 			require.NoError(t, os.WriteFile(statePath, state, 0600))
 			ctx := newTestCLIContext(t, cliFlagValues{
 				stringFlags: map[string]string{"log-level": "error", "data-dir": dataDir, "listen-address": listener.Addr().String(), "token": "test-token"},
-				boolFlags:   map[string]bool{"refresh-session-token": refresh},
+				boolFlags:   map[string]bool{"refresh-session-token": refresh, "require-nvidia-driver": true},
 			})
 			mockey.PatchConvey("busy listener prevents credential changes", t, func() {
+				driverGate := mockey.Mock(ensureNVIDIADriver).Return(errors.New("unexpected NVML probe")).Build()
 				loginCalls := 0
 				mockey.Mock(login.Login).To(func(context.Context, login.LoginConfig) error {
 					loginCalls++
 					return errors.New("unexpected login")
 				}).Build()
 				require.ErrorContains(t, Command(ctx), "failed to acquire listener before login")
+				require.Zero(t, driverGate.Times())
 				require.Zero(t, loginCalls)
 				actual, err := os.ReadFile(statePath)
 				require.NoError(t, err)
@@ -78,6 +80,7 @@ func TestCommandReleasesListenerOnStartupFailure(t *testing.T) {
 				mockey.Mock(login.Login).To(func(ctx context.Context, cfg login.LoginConfig) error {
 					loginCalled = true
 					require.True(t, cfg.RefreshSessionToken)
+					require.True(t, cfg.StartingServer)
 					competitor, bindErr := net.Listen("tcp", address)
 					if competitor != nil {
 						_ = competitor.Close()

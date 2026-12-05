@@ -526,13 +526,15 @@ func (s *Server) stop() {
 		s.session.Stop()
 	}
 	if s.fifo != nil {
+		owned, statErr := s.fifo.Stat()
+		current, pathErr := stdos.Lstat(s.fifoPath)
+		if statErr == nil && pathErr == nil && stdos.SameFile(owned, current) {
+			if err := stdos.Remove(s.fifoPath); err != nil && !stdos.IsNotExist(err) {
+				log.Logger.Warnw("failed to remove fifo", "error", err)
+			}
+		}
 		if err := s.fifo.Close(); err != nil {
 			log.Logger.Warnw("failed to close fifo", "error", err)
-		}
-	}
-	if s.fifoPath != "" {
-		if err := stdos.Remove(s.fifoPath); err != nil {
-			log.Logger.Warnw("failed to remove fifo", "error", err)
 		}
 	}
 	s.tokenMu.Unlock()
@@ -683,73 +685,76 @@ func (s *Server) updateToken(ctx context.Context, metricsStore pkgmetrics.Store,
 	machineID := s.machineID
 	s.machineIDMu.RUnlock()
 
-	var userToken string
 	pipePath := s.fifoPath
 	if dbToken, err := pkgmetadata.ReadToken(ctx, s.dbRO); err == nil {
-		userToken = dbToken
-
 		token.mu.Lock()
-		token.userToken = userToken
+		token.userToken = dbToken
 		token.mu.Unlock()
+		if dbToken != "" {
+			s.replaceSession(ctx, machineID, dbToken, metricsStore)
+		}
 	}
 
-	if userToken != "" {
-		s.replaceSession(ctx, machineID, userToken, metricsStore)
-	}
-
-	if err := s.prepareTokenFIFO(pipePath); err != nil {
-		log.Logger.Errorf("error creating pipe: %v", err)
+	pipe, err := s.openTokenFIFO(pipePath)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Logger.Errorf("error opening token pipe: %v", err)
+		}
 		return
 	}
-
+	buffer := make([]byte, 1024)
 	for ctx.Err() == nil {
-		pipe, err := stdos.OpenFile(pipePath, stdos.O_RDONLY, stdos.ModeNamedPipe)
+		n, err := pipe.Read(buffer)
 		if err != nil {
-			log.Logger.Errorf("error opening named pipe: %v", err)
+			if !errors.Is(err, stdos.ErrClosed) {
+				log.Logger.Errorf("error reading token pipe: %v", err)
+			}
 			return
 		}
-		buffer := make([]byte, 1024)
-		pipeToken := ""
-		if n, err := pipe.Read(buffer); err != nil {
-			log.Logger.Errorf("error reading pipe: %v", err)
-		} else {
-			pipeToken = string(buffer[:n])
-		}
-
-		if err := pipe.Close(); err != nil {
-			log.Logger.Errorf("error closing pipe: %v", err)
-		}
+		pipeToken := string(buffer[:n])
 		if pipeToken != "" {
-			// WHY: userToken may still hold the startup DB token; after a FIFO
-			// read error, recreating the session with that stale value would
-			// hide the actual failed token handoff.
-			userToken = pipeToken
 			token.mu.Lock()
-			token.userToken = userToken
+			token.userToken = pipeToken
 			token.mu.Unlock()
-			s.replaceSession(ctx, machineID, userToken, metricsStore)
+			s.replaceSession(ctx, machineID, pipeToken, metricsStore)
 		}
-
-		time.Sleep(time.Second)
 	}
 }
 
 // Stop retires the FIFO before releasing the listener. A late-starting token
 // worker must never remove or recreate the next server's FIFO.
-func (s *Server) prepareTokenFIFO(path string) error {
+func (s *Server) openTokenFIFO(path string) (*stdos.File, error) {
 	s.tokenMu.Lock()
 	defer s.tokenMu.Unlock()
 	if s.stopped {
-		return context.Canceled
+		return nil, context.Canceled
 	}
-	if _, err := stdos.Stat(path); err == nil {
+	if info, err := stdos.Lstat(path); err == nil {
+		if info.Mode()&stdos.ModeNamedPipe == 0 {
+			return nil, errors.New("token path is not a FIFO")
+		}
 		if err := stdos.Remove(path); err != nil {
-			return err
+			return nil, err
 		}
 	} else if !stdos.IsNotExist(err) {
-		return err
+		return nil, err
 	}
-	return syscall.Mkfifo(path, 0666)
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		return nil, err
+	}
+	// On Linux O_RDWR avoids waiting for a writer at open and avoids EOF
+	// between writers. O_NONBLOCK lets Go's poller interrupt Read on Close.
+	pipe, err := stdos.OpenFile(path, stdos.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := pipe.Stat()
+	if err != nil || info.Mode()&stdos.ModeNamedPipe == 0 {
+		_ = pipe.Close()
+		return nil, errors.New("could not verify open token pipe")
+	}
+	s.fifo = pipe
+	return pipe, nil
 }
 
 func (s *Server) replaceSession(ctx context.Context, machineID, userToken string, metricsStore pkgmetrics.Store) {
@@ -807,21 +812,26 @@ func (s *Server) readMachineProof(ctx context.Context) string {
 }
 
 func WriteToken(token string, fifoFile string) error {
+	var info stdos.FileInfo
 	var err error
 	for i := 0; i < 10; i++ {
-		if _, err = stdos.Stat(fifoFile); stdos.IsNotExist(err) {
+		if info, err = stdos.Lstat(fifoFile); stdos.IsNotExist(err) {
 			time.Sleep(1 * time.Second)
 			continue
 		} else if err != nil {
 			return fmt.Errorf("failed to stat fifo file: %w", err)
 		}
+		break
 	}
 	if err != nil {
 		return errors.New("server not ready")
 	}
+	if info.Mode()&stdos.ModeNamedPipe == 0 {
+		return errors.New("token path is not a FIFO")
+	}
 
 	var f *stdos.File
-	if f, err = stdos.OpenFile(fifoFile, stdos.O_WRONLY, 0600); err != nil {
+	if f, err = stdos.OpenFile(fifoFile, stdos.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0); err != nil {
 		return fmt.Errorf("failed to open fifo file: %w", err)
 	}
 	defer func() {
@@ -830,6 +840,16 @@ func WriteToken(token string, fifoFile string) error {
 		}
 	}()
 
+	info, err = f.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat open token pipe: %w", err)
+	}
+	if info.Mode()&stdos.ModeNamedPipe == 0 {
+		return errors.New("token path is not a FIFO")
+	}
+	if err := f.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		return fmt.Errorf("failed to set token write deadline: %w", err)
+	}
 	_, err = f.Write([]byte(token))
 	if err != nil {
 		return fmt.Errorf("failed to write token: %w", err)

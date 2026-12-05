@@ -347,7 +347,7 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo-test",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 			session:           &pkgsession.Session{},
 		}
@@ -362,21 +362,11 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 		mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 			return "", errors.New("no db token")
 		}).Build()
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return nil, os.ErrNotExist
-		}).Build()
 		mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 			return nil
 		}).Build()
 
-		openCalls := 0
-		mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-			openCalls++
-			if openCalls == 1 {
-				return r, nil
-			}
-			return nil, errors.New("open failed")
-		}).Build()
+		mockey.Mock(os.OpenFile).Return(r, nil).Build()
 
 		var sessionStopCalled atomic.Bool
 		mockey.Mock((*pkgsession.Session).Stop).To(func(_ *pkgsession.Session) {
@@ -388,8 +378,6 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 			newSessionCalls.Add(1)
 			return nil, errors.New("session create failed")
 		}).Build()
-
-		mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
 
 		s.updateToken(context.Background(), nil, userToken)
 
@@ -407,7 +395,7 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo-test",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 		}
 		userToken := &UserToken{}
@@ -419,29 +407,17 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 		mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 			return "db-token", nil
 		}).Build()
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return nil, os.ErrNotExist
-		}).Build()
 		mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 			return nil
 		}).Build()
 
-		openCalls := 0
-		mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-			openCalls++
-			if openCalls == 1 {
-				return w, nil
-			}
-			return nil, errors.New("open failed")
-		}).Build()
+		mockey.Mock(os.OpenFile).Return(w, nil).Build()
 
 		var tokens []string
 		mockey.Mock(pkgsession.NewSession).To(func(_ context.Context, _, _, token string, _ ...pkgsession.OpOption) (*pkgsession.Session, error) {
 			tokens = append(tokens, token)
 			return nil, errors.New("session create failed")
 		}).Build()
-
-		mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
 
 		s.updateToken(context.Background(), nil, userToken)
 
@@ -450,14 +426,14 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 	})
 }
 
-func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) {
+func TestUpdateToken_PipeReadAndCreateErrors_WithMockey(t *testing.T) {
 	t.Run("pipe read error", func(t *testing.T) {
 		mockey.PatchConvey("updateToken handles pipe read error path", t, func() {
 			s := &Server{
 				machineID:         "machine-1",
 				epLocalGPUdServer: "https://local",
 				epControlPlane:    "https://control",
-				fifoPath:          "/tmp/gpud-fifo-test",
+				fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 				gpudInstance:      &components.GPUdInstance{},
 			}
 			userToken := &UserToken{}
@@ -468,23 +444,11 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 			mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 				return "", errors.New("no db token")
 			}).Build()
-			mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-				return nil, os.ErrNotExist
-			}).Build()
 			mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 				return nil
 			}).Build()
 
-			openCalls := 0
-			mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-				openCalls++
-				if openCalls == 1 {
-					return w, nil
-				}
-				return nil, errors.New("open failed")
-			}).Build()
-
-			mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
+			mockey.Mock(os.OpenFile).Return(w, nil).Build()
 
 			s.updateToken(context.Background(), nil, userToken)
 
@@ -494,10 +458,10 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 		})
 	})
 
-	t.Run("stat error", func(t *testing.T) {
-		mockey.PatchConvey("updateToken returns when stat returns non-not-exist error", t, func() {
+	t.Run("create error", func(t *testing.T) {
+		mockey.PatchConvey("updateToken returns when the FIFO cannot be created", t, func() {
 			s := &Server{
-				fifoPath:     "/tmp/gpud-fifo-test",
+				fifoPath:     filepath.Join(t.TempDir(), "token.fifo"),
 				gpudInstance: &components.GPUdInstance{},
 			}
 			userToken := &UserToken{}
@@ -505,8 +469,8 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 			mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 				return "", errors.New("no db token")
 			}).Build()
-			mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-				return nil, errors.New("stat failed")
+			mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
+				return errors.New("mkfifo failed")
 			}).Build()
 
 			s.updateToken(context.Background(), nil, userToken)
@@ -601,7 +565,7 @@ func TestGenerateSelfSignedCert_ErrorBranches_WithMockey(t *testing.T) {
 
 func TestWriteToken_StatErrorBranch_WithMockey(t *testing.T) {
 	mockey.PatchConvey("WriteToken returns stat error for non-not-exist failure", t, func() {
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
+		mockey.Mock(os.Lstat).To(func(_ string) (os.FileInfo, error) {
 			return nil, errors.New("stat failed")
 		}).Build()
 

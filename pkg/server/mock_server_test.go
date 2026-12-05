@@ -73,15 +73,6 @@ func (m *mockNVMLInstance) Shutdown() error {
 }
 func (m *mockNVMLInstance) InitError() error { return nil }
 
-type mockFileInfo struct{}
-
-func (m mockFileInfo) Name() string       { return "mock" }
-func (m mockFileInfo) Size() int64        { return 0 }
-func (m mockFileInfo) Mode() os.FileMode  { return 0 }
-func (m mockFileInfo) ModTime() time.Time { return time.Time{} }
-func (m mockFileInfo) IsDir() bool        { return false }
-func (m mockFileInfo) Sys() any           { return nil }
-
 // TestWaitUntilMachineID_AlreadySet tests WaitUntilMachineID when machine ID is already set.
 func TestWaitUntilMachineID_AlreadySet(t *testing.T) {
 	mockey.PatchConvey("WaitUntilMachineID with already set ID", t, func() {
@@ -1391,7 +1382,7 @@ func TestUpdateToken_ReadTokenAndMkfifoOpenError(t *testing.T) {
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 		}
 		userToken := &UserToken{}
@@ -1431,7 +1422,7 @@ func TestUpdateToken_ReadTokenAndMkfifoOpenError(t *testing.T) {
 func TestUpdateToken_RemoveError(t *testing.T) {
 	mockey.PatchConvey("updateToken returns when fifo removal fails", t, func() {
 		s := &Server{
-			fifoPath: "/tmp/gpud-fifo",
+			fifoPath: filepath.Join(t.TempDir(), "token.fifo"),
 		}
 		userToken := &UserToken{}
 
@@ -1439,9 +1430,7 @@ func TestUpdateToken_RemoveError(t *testing.T) {
 			return "", errors.New("read failed")
 		}).Build()
 
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return mockFileInfo{}, nil
-		}).Build()
+		require.NoError(t, syscall.Mkfifo(s.fifoPath, 0600))
 		mockey.Mock(os.Remove).To(func(_ string) error {
 			return errors.New("remove failed")
 		}).Build()

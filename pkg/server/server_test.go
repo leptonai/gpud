@@ -184,23 +184,35 @@ func TestCreateURL(t *testing.T) {
 }
 
 func TestWriteToken(t *testing.T) {
-	// Create a temporary file to use as a FIFO (we won't actually make it a FIFO for testing)
-	tempFile, err := os.CreateTemp("", "gpud-token-test")
-	require.NoError(t, err, "Should create temp file without error")
-	defer func() {
-		_ = os.Remove(tempFile.Name())
-	}()
-	require.NoError(t, tempFile.Close())
+	path := filepath.Join(t.TempDir(), "token.fifo")
+	s := &Server{fifoPath: path}
+	pipe, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	defer s.Stop()
+	info, err := pipe.Stat()
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	require.NoError(t, WriteToken("test-token", path))
+	buffer := make([]byte, 128)
+	n, err := pipe.Read(buffer)
+	require.NoError(t, err)
+	require.Equal(t, "test-token", string(buffer[:n]))
+}
 
-	// Test writing a token
-	token := "test-token-123"
-	err = WriteToken(token, tempFile.Name())
-	require.NoError(t, err, "Should write token without error")
-
-	// Verify the token was written
-	data, err := os.ReadFile(tempFile.Name())
-	require.NoError(t, err, "Should read file without error")
-	assert.Equal(t, token, string(data), "Written token should match expected value")
+func TestTokenHandoffRequiresLiveFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.fifo")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	require.ErrorIs(t, WriteToken("test-token", path), syscall.ENXIO)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.WriteFile(path, []byte("existing data"), 0600))
+	s := &Server{fifoPath: path}
+	_, err := s.openTokenFIFO(path)
+	require.ErrorContains(t, err, "not a FIFO")
+	require.ErrorContains(t, WriteToken("test-token", path), "not a FIFO")
+	s.Stop()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "existing data", string(data))
 }
 
 func TestServerStop(t *testing.T) {
@@ -980,13 +992,39 @@ func TestStartListenerAfterStop(t *testing.T) {
 func TestStoppedServerCannotReplaceSuccessorFIFO(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gpud.fifo")
 	s := &Server{fifoPath: path}
-	require.NoError(t, s.prepareTokenFIFO(path))
+	pipe, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	readErr := make(chan error, 1)
+	go func() { _, err := pipe.Read(make([]byte, 1)); readErr <- err }()
 	s.Stop()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("token reader did not stop")
+	}
 	require.NoError(t, syscall.Mkfifo(path, 0600))
 	before, err := os.Stat(path)
 	require.NoError(t, err)
 
-	require.ErrorIs(t, s.prepareTokenFIFO(path), context.Canceled)
+	_, err = s.openTokenFIFO(path)
+	require.ErrorIs(t, err, context.Canceled)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+func TestStopPreservesReplacedFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gpud.fifo")
+	s := &Server{fifoPath: path}
+	_, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	t.Cleanup(s.Stop)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	s.Stop()
 	after, err := os.Stat(path)
 	require.NoError(t, err)
 	require.True(t, os.SameFile(before, after))
