@@ -157,9 +157,13 @@ func (c *component) Check() components.CheckResult {
 	log.Logger.Infow("checking nvidia gpu remapped rows")
 
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         c.getTimeNowFunc(),
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -168,17 +172,20 @@ func (c *component) Check() components.CheckResult {
 	if c.nvmlInstance == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !c.nvmlInstance.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := c.nvmlInstance.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -191,6 +198,7 @@ func (c *component) Check() components.CheckResult {
 	if c.nvmlInstance.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
@@ -200,6 +208,7 @@ func (c *component) Check() components.CheckResult {
 	if !cr.MemoryErrorManagementCapabilities.RowRemapping {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = fmt.Sprintf("%q does not support row remapping", cr.ProductName)
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 
@@ -216,6 +225,9 @@ func (c *component) Check() components.CheckResult {
 	rowQueryFailed, repairQueryFailed := false, false
 
 	devs := c.nvmlInstance.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 	uuids := make([]string, 0, len(devs))
 	for uuid := range devs {
 		uuids = append(uuids, uuid)
@@ -226,20 +238,31 @@ func (c *component) Check() components.CheckResult {
 		// Query repair state before row remapping so a row-query failure does
 		// not hide an independent pending repair or unrepairable-memory flag.
 		if queryMemoryRepair {
-			issues = append(issues, c.checkMemoryRepair(cr, uuid, dev, &repairQueryFailed)...)
+			repairIssues := c.checkMemoryRepair(cr, uuid, dev, &repairQueryFailed)
+			issues = append(issues, repairIssues...)
+			if len(repairIssues) > 0 {
+				cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			}
 		}
 
 		remappedRows, err := c.getRemappedRowsFunc(uuid, dev)
 		if err != nil {
 			rowQueryFailed = true
-			cr.err = errors.Join(cr.err, err)
+			cr.err = errors.Join(cr.err, fmt.Errorf("%s: %w", uuid, err))
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			cr.reason = "error getting remapped rows"
+			issues = append(issues, fmt.Sprintf("%s: error getting remapped rows: %v", uuid, err))
 			log.Logger.Warnw(cr.reason, "uuid", uuid, "pciBusID", dev.PCIBusID(), "error", cr.err)
 			continue
 		}
 
-		metricUncorrectableErrors.With(prometheus.Labels{"uuid": uuid}).Set(float64(remappedRows.RemappedDueToCorrectableErrors))
+		if !remappedRows.Supported {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
+		}
+
+		metricUncorrectableErrors.With(prometheus.Labels{"uuid": uuid}).Set(float64(remappedRows.RemappedDueToUncorrectableErrors))
 
 		if remappedRows.RemappingPending {
 			metricRemappingPending.With(prometheus.Labels{"uuid": uuid}).Set(float64(1.0))
@@ -286,10 +309,12 @@ func (c *component) Check() components.CheckResult {
 		}
 
 		if remappedRows.QualifiesForRMA() {
-			issues = append(issues, fmt.Sprintf("%s qualifies for RMA (row remapping failed, remapped due to %d uncorrectable error(s))", dev.PCIBusID(), remappedRows.RemappedDueToUncorrectableErrors))
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			issues = append(issues, fmt.Sprintf("%s qualifies for RMA (row remapping failed, remapped due to %d uncorrectable error(s))", uuid, remappedRows.RemappedDueToUncorrectableErrors))
 		}
 		if remappedRows.RequiresReset() {
-			issues = append(issues, fmt.Sprintf("%s needs reset (detected pending row remapping)", dev.PCIBusID()))
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			issues = append(issues, fmt.Sprintf("%s needs reset (detected pending row remapping)", uuid))
 		}
 	}
 
@@ -310,6 +335,7 @@ func (c *component) Check() components.CheckResult {
 		}
 	}
 
+	sort.Strings(issues)
 	if len(issues) > 0 {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = strings.Join(issues, ", ")
@@ -332,6 +358,7 @@ func (c *component) checkMemoryRepair(cr *checkResult, uuid string, dev device.D
 		// Partial telemetry must not read as healthy: join the error so the
 		// check is Unhealthy, but still evaluate the flags that were read.
 		*queryFailed = true
+		cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 		cr.err = errors.Join(cr.err, err)
 		log.Logger.Warnw("error getting memory repair status", "uuid", uuid, "pciBusID", dev.PCIBusID(), "error", err)
 	}
@@ -391,6 +418,9 @@ func (cr *checkResult) suggestHardwareInspection(description string) {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
+	affectedGPUUUIDs []string
+	apiv1.Evaluation
+
 	// ProductName is the product name of the GPU.
 	ProductName string `json:"product_name"`
 	// MemoryErrorManagementCapabilities contains the memory error management capabilities of the GPU.
@@ -503,16 +533,18 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
+		Evaluation:       cr.Evaluation,
 		Time:             metav1.NewTime(cr.ts),
 		Component:        Name,
 		Name:             Name,
@@ -526,5 +558,6 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		b, _ := json.Marshal(cr)
 		state.ExtraInfo = map[string]string{"data": string(b)}
 	}
+	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
 	return apiv1.HealthStates{state}
 }

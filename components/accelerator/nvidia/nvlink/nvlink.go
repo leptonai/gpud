@@ -1,6 +1,7 @@
 package nvlink
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -71,6 +72,9 @@ func (s NVLinkStates) TotalCRCErrors() uint64 {
 //
 //nolint:revive // NVIDIA NVLink naming is kept for API compatibility.
 type NVLinkState struct {
+	Errors        map[string]string       `json:"errors,omitempty"`
+	Remote        *RemoteEndpoint         `json:"remote,omitempty"`
+	FieldCounters map[string]FieldCounter `json:"field_counters,omitempty"`
 	// Link is the nvlink link number.
 	Link int `json:"link"`
 
@@ -91,16 +95,16 @@ type NVLinkState struct {
 
 // GetNVLink queries the NVLink information for a device.
 func GetNVLink(uuid string, dev device.Device) (NVLink, error) {
-	return getNVLinkWithPolicy(uuid, dev, false)
+	return getNVLinkWithPolicy(uuid, dev, false, false)
 }
 
 // getRubinNVLink enables the extended link range and strict query handling only
 // for Rubin. Older families retain the 18-link range from the previous binding.
 func getRubinNVLink(uuid string, dev device.Device) (NVLink, error) {
-	return getNVLinkWithPolicy(uuid, dev, true)
+	return getNVLinkWithPolicy(uuid, dev, true, false)
 }
 
-func getNVLinkWithPolicy(uuid string, dev device.Device, rubin bool) (NVLink, error) {
+func getNVLinkWithPolicy(uuid string, dev device.Device, rubin, collectTopology bool) (NVLink, error) {
 	nvlink := NVLink{
 		UUID:      uuid,
 		BusID:     dev.PCIBusID(),
@@ -147,7 +151,7 @@ func getNVLinkWithPolicy(uuid string, dev device.Device, rubin bool) (NVLink, er
 			return nvlink, nvmlerrors.ErrGPURequiresReset
 		}
 		if ret != nvml.SUCCESS {
-			if !rubin {
+			if !rubin && !collectTopology {
 				continue
 			}
 			return nvlink, fmt.Errorf("failed to get nvlink state for link %d: %v", link, nvml.ErrorString(ret))
@@ -161,51 +165,50 @@ func getNVLinkWithPolicy(uuid string, dev device.Device, rubin bool) (NVLink, er
 		})
 		nvlinkState := &nvlink.States[len(nvlink.States)-1]
 
-		// e.g.,
-		// nvidia-smi nvlink -e
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__NvLink.html#group__NvLink_1gba53d5dbe3b6b25418964d77f6ff2337
-		var err error
-		nvlinkState.ReplayErrors, err = getNVLinkErrorCounter(dev, link, nvml.NVLINK_ERROR_DL_REPLAY)
-		if err != nil && rubin {
-			return nvlink, err
+		nvlinkState.Errors = map[string]string{"throughput_raw_tx_bytes": "not_collected", "throughput_raw_rx_bytes": "not_collected"}
+		if collectTopology {
+			var endpointErr, fieldErr error
+			nvlinkState.Remote, endpointErr = getRemoteEndpoint(dev, link)
+			nvlinkState.FieldCounters, fieldErr = getLinkFieldCounters(dev, link)
+			// NVIDIA removed nvmlDeviceGetNvLinkErrorCounter on Blackwell.
+			for _, name := range []string{"replay_errors", "recovery_errors", "crc_errors"} {
+				nvlinkState.Errors[name] = nvml.ErrorString(nvml.ERROR_NOT_SUPPORTED)
+			}
+			if err := errors.Join(endpointErr, fieldErr); err != nil {
+				return nvlink, fmt.Errorf("link %d topology: %w", link, err)
+			}
+			continue
 		}
-
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__NvLink.html#group__NvLink_1gba53d5dbe3b6b25418964d77f6ff2337
-		nvlinkState.RecoveryErrors, err = getNVLinkErrorCounter(dev, link, nvml.NVLINK_ERROR_DL_RECOVERY)
-		if err != nil && rubin {
-			return nvlink, err
+		var counterErr error
+		for _, sample := range []struct {
+			name    string
+			counter nvml.NvLinkErrorCounter
+			value   *uint64
+		}{
+			{"replay_errors", nvml.NVLINK_ERROR_DL_REPLAY, &nvlinkState.ReplayErrors},
+			{"recovery_errors", nvml.NVLINK_ERROR_DL_RECOVERY, &nvlinkState.RecoveryErrors},
+			{"crc_errors", nvml.NVLINK_ERROR_DL_CRC_FLIT, &nvlinkState.CRCErrors},
+		} {
+			value, ret := nvml.DeviceGetNvLinkErrorCounter(dev, link, sample.counter)
+			if ret == nvml.SUCCESS {
+				*sample.value = value
+				continue
+			}
+			nvlinkState.Errors[sample.name] = nvml.ErrorString(ret)
+			if rubin && !nvmlerrors.IsNotSupportError(ret) {
+				var err error = ret
+				if nvmlerrors.IsGPULostError(ret) {
+					err = nvmlerrors.ErrGPULost
+				} else if nvmlerrors.IsGPURequiresReset(ret) {
+					err = nvmlerrors.ErrGPURequiresReset
+				}
+				counterErr = errors.Join(counterErr, fmt.Errorf("failed to get nvlink error counter %d for link %d: %w", sample.counter, link, err))
+			}
 		}
-
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__NvLink.html#group__NvLink_1gba53d5dbe3b6b25418964d77f6ff2337
-		nvlinkState.CRCErrors, err = getNVLinkErrorCounter(dev, link, nvml.NVLINK_ERROR_DL_CRC_FLIT)
-		if err != nil && rubin {
-			return nvlink, err
+		if counterErr != nil {
+			return nvlink, counterErr
 		}
-
-		// TODO
-		// nvmlDeviceGetNvLinkRemotePciInfo_v2
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__NvLink.html#group__NvLink_1gee01cb84cd8a08f08ddaec36cd9e62ff
 	}
 
 	return nvlink, nil
-}
-
-func getNVLinkErrorCounter(dev device.Device, link int, counter nvml.NvLinkErrorCounter) (uint64, error) {
-	value, ret := nvml.DeviceGetNvLinkErrorCounter(dev, link, counter)
-	if ret == nvml.SUCCESS {
-		return value, nil
-	}
-	// Optional counters can be unsupported on a GPU generation. Other errors,
-	// including GPU loss on the last link, must fail the check just as a failed
-	// link-state query does. Preserve sentinels for the component's recovery policy.
-	if nvmlerrors.IsNotSupportError(ret) {
-		return 0, nil
-	}
-	var err error = ret
-	if nvmlerrors.IsGPULostError(ret) {
-		err = nvmlerrors.ErrGPULost
-	} else if nvmlerrors.IsGPURequiresReset(ret) {
-		err = nvmlerrors.ErrGPURequiresReset
-	}
-	return 0, fmt.Errorf("failed to get nvlink error counter %d for link %d: %w", counter, link, err)
 }

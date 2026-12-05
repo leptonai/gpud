@@ -11,10 +11,10 @@ import (
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/components"
 	nvidiainfiniband "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband"
+	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 	"github.com/leptonai/gpud/components/all"
 	nvidiacommon "github.com/leptonai/gpud/pkg/config/common"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
-	"github.com/leptonai/gpud/pkg/log"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 )
@@ -90,20 +90,16 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 		providerInfo.RenderTable(os.Stdout)
 	}
 
+	var ibProfile infinibandtypes.ExpectedPortStates
 	if op.infinibandExpectedPortStates != nil {
-		// Development Rubin trays need not match the reference NVL72 NIC layout.
-		// Never replace an explicit inventory (including zero) with a SKU default.
-		nvidiainfiniband.SetDefaultExpectedPortStates(*op.infinibandExpectedPortStates)
+		ibProfile = *op.infinibandExpectedPortStates
 	} else if mi.GPUInfo != nil && mi.GPUInfo.Product != "" {
-		threshold, err := nvidiainfiniband.SupportsInfinibandPortRate(mi.GPUInfo.Product)
-		if err == nil {
-			log.Logger.Infow("setting default expected port states", "product", mi.GPUInfo.Product, "at_least_ports", threshold.AtLeastPorts, "at_least_rate", threshold.AtLeastRate)
-			nvidiainfiniband.SetDefaultExpectedPortStates(threshold)
-		}
+		ibProfile, _ = nvidiainfiniband.SupportsInfinibandPortRate(mi.GPUInfo.Product)
 	}
 
 	gpudInstance := &components.GPUdInstance{
-		RootCtx: ctx,
+		RootCtx:                      ctx,
+		InfinibandExpectedPortStates: &ibProfile,
 
 		MachineID: mi.MachineID,
 

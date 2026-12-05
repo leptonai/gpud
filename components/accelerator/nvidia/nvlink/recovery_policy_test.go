@@ -32,7 +32,13 @@ func TestFabricRecoveryPolicyWithFailedLinks(t *testing.T) {
 				t.Helper()
 				cr := c.Check().(*checkResult)
 				require.Equal(t, health, cr.health)
-				require.Equal(t, []apiv1.RepairActionType{action}, cr.HealthStates()[0].SuggestedActions.RepairActions)
+				require.Equal(t, []apiv1.RepairActionType{action}, cr.suggestedActions.RepairActions)
+				state := cr.HealthStates()[0]
+				if (name == "NVIDIA GB200 NVL72" || name == "NVIDIA GB300") && health == apiv1.HealthStateTypeUnhealthy && action == apiv1.RepairActionTypeIgnoreNoActionRequired {
+					require.Equal(t, apiv1.FaultScopeNVLinkDomain, state.FaultScope)
+					action = apiv1.RepairActionTypeCheckSharedFabric
+				}
+				require.Equal(t, []apiv1.RepairActionType{action}, state.SuggestedActions.RepairActions)
 				require.Contains(t, cr.reason, "inactive nvlinks=GPU-0,GPU-1")
 				require.Contains(t, cr.reason, "peer nvlink p2p statuses=NS")
 			}

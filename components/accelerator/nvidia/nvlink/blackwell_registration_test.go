@@ -7,9 +7,11 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/product"
 )
@@ -55,4 +57,27 @@ func TestBlackwellCapabilitiesUseRegistrationGuard(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSingleVisibleBlackwellRackGPU(t *testing.T) {
+	const uuid = "GPU-single-visible"
+	dev := &fabricTestDevice{state: device.FabricState{State: nvml.GPU_FABRIC_STATE_COMPLETED, HealthSummary: nvml.GPU_FABRIC_HEALTH_SUMMARY_HEALTHY}}
+	devices := func() map[string]device.Device { return map[string]device.Device{uuid: dev} }
+	c := MockNVLinkComponent(context.Background(), devices, func(string, device.Device) (NVLink, error) {
+		return NVLink{UUID: uuid, Supported: true, States: NVLinkStates{{FeatureEnabled: false}}}, nil
+	}).(*component)
+	defer func() { require.NoError(t, c.Close()) }()
+	c.nvmlInstance = &productFabricInstance{namedFabricTestInstance{fabricTestInstance: fabricTestInstance{mockNVMLInstance{devicesFunc: devices}}, name: "NVIDIA GB300 NVL72"}}
+	cr := c.Check().(*checkResult)
+	require.True(t, cr.SystemExpectedNVLink)
+	require.Len(t, cr.FabricStates, 1)
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+	require.Equal(t, apiv1.RepairActionTypeCheckSharedFabric, cr.HealthStates()[0].SuggestedActions.RepairActions[0])
+	c.getNVLinkFunc = func(string, device.Device) (NVLink, error) { return NVLink{}, nvmlerrors.ErrGPULost }
+	c.Check()
+	for _, metric := range []*prometheus.GaugeVec{metricSupported, metricFeatureEnabled, metricReplayErrors, metricRecoveryErrors, metricCRCErrors} {
+		require.False(t, metric.DeleteLabelValues(uuid), "failed observations must remove previous measurements")
+	}
+	c.currState = *unhealthyRebootState(time.Now(), postRxDetectFailureMessage)
+	require.Equal(t, apiv1.RepairActionTypeRebootSystem, c.LastHealthStates()[0].SuggestedActions.RepairActions[0])
 }

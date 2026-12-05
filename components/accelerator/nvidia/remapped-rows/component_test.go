@@ -1400,8 +1400,8 @@ func TestCheckOnceWithMultipleGPUs(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health)
 
 	// Check for both GPU2 and GPU3 issues in the reason (now uses PCI bus ID)
-	assert.Contains(t, data.reason, "0000:02:00.0 needs reset")
-	assert.Contains(t, data.reason, "0000:03:00.0 qualifies for RMA")
+	assert.Contains(t, data.reason, "GPU2 needs reset")
+	assert.Contains(t, data.reason, "GPU3 qualifies for RMA")
 
 	// Check health states API
 	states := c.LastHealthStates()
@@ -1448,8 +1448,8 @@ func TestErrorHandlingInAccessors(t *testing.T) {
 				// Simulate error for remapped rows
 				return RemappedRows{}, errors.New("NVML error getting remapped rows")
 			},
-			// Preserve the existing health policy for earlier GPU families.
-			expectedHealth: apiv1.HealthStateTypeHealthy,
+			// Failed queries must never be overwritten by a successful final state.
+			expectedHealth: apiv1.HealthStateTypeUnhealthy,
 		},
 	}
 
