@@ -646,7 +646,7 @@ func TestStartListener(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.startListener(nil, nil, &config.Config{Address: listener.Addr().String()})
+		s.startListener(&config.Config{Address: listener.Addr().String()})
 	}()
 
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Self-signed test certificate.
@@ -674,7 +674,7 @@ func TestNewWithListenerReleasesOnError(t *testing.T) {
 		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
-			defer listener.Close()
+			defer func() { _ = listener.Close() }()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			if canceled {
@@ -698,7 +698,7 @@ func TestNewWithListenerReleasesOnError(t *testing.T) {
 func TestNewRejectsOccupiedListener(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	cfg := &config.Config{Address: listener.Addr().String(), MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute}}
 	s, err := New(context.Background(), log.NewNopAuditLogger(), cfg, nil)
 	require.Nil(t, s)
@@ -974,5 +974,20 @@ func TestStartListenerAfterStop(t *testing.T) {
 	s.httpServer = &http.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
 	s.Stop()
 	// A shutdown racing with the serving goroutine must not exit the process.
-	s.startListener(nil, nil, &config.Config{Address: listener.Addr().String()})
+	s.startListener(&config.Config{Address: listener.Addr().String()})
+}
+
+func TestStoppedServerCannotReplaceSuccessorFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gpud.fifo")
+	s := &Server{fifoPath: path}
+	require.NoError(t, s.prepareTokenFIFO(path))
+	s.Stop()
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, s.prepareTokenFIFO(path), context.Canceled)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
 }

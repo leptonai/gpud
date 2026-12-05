@@ -179,9 +179,9 @@ func Command(cliContext *cli.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to acquire listener before login: %w", err)
 	}
-	defer listener.Close()
-	stopClosingListener := context.AfterFunc(rootCtx, func() { _ = listener.Close() })
-	defer stopClosingListener()
+	// Cancellation interrupts login through rootCtx. Keep ownership until
+	// startup has actually returned, including any pending state writes.
+	defer func() { _ = listener.Close() }()
 
 	// Note: login.Login() ALWAYS writes to the persistent state file (via dataDir),
 	// regardless of --db-in-memory flag. The login package doesn't know about in-memory mode.
@@ -438,9 +438,7 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 
-	if listenAddress != "" {
-		cfg.Address = listenAddress
-	}
+	cfg.Address = listenAddress
 	if pprof {
 		cfg.Pprof = true
 	}
@@ -492,7 +490,7 @@ func Command(cliContext *cli.Context) error {
 	// Persist overrides to metadata for subsequent sessions.
 	// Skip when using in-memory database as data won't persist across restarts.
 	if !cfg.DBInMemory && (controlPlaneEndpoint != "" || machineIDForOverride != "") {
-		mctx, mcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		mctx, mcancel := context.WithTimeout(rootCtx, 10*time.Second)
 		defer mcancel()
 
 		if err := persistMetadataOverrides(mctx, cfg.State, controlPlaneEndpoint, machineIDForOverride, shouldOverwriteMachineID, controlPlaneLoginSucceeded); err != nil {
@@ -513,6 +511,9 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 	defer server.Stop()
+	if err := rootCtx.Err(); err != nil {
+		return err
+	}
 	serverC <- server
 
 	if pkgsystemd.SystemctlExists() {

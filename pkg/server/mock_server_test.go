@@ -358,7 +358,7 @@ func TestNew_DataDirResolutionError(t *testing.T) {
 
 		ctx := context.Background()
 		cfg := &lepconfig.Config{
-			Address:                "localhost:8080",
+			Address:                "127.0.0.1:0",
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 		}
 
@@ -382,7 +382,7 @@ func TestNew_SQLiteOpenError(t *testing.T) {
 
 		ctx := context.Background()
 		cfg := &lepconfig.Config{
-			Address:                "localhost:8080",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 		}
@@ -1364,11 +1364,6 @@ func TestStartListener_ListenErrorExits(t *testing.T) {
 			exitCalled = true
 		}).Build()
 
-		stopCalled := false
-		mockey.Mock((*Server).Stop).To(func(_ *Server) {
-			stopCalled = true
-		}).Build()
-
 		syncerStopped := false
 		mockey.Mock((*pkgmetricssyncer.Syncer).Stop).To(func(_ *pkgmetricssyncer.Syncer) {
 			syncerStopped = true
@@ -1379,11 +1374,12 @@ func TestStartListener_ListenErrorExits(t *testing.T) {
 		}).Build()
 
 		s.httpServer = &http.Server{Handler: router, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
-		s.startListener(nvml, syncer, cfg)
+		s.nvmlInstance = nvml
+		s.metricsSyncer = syncer
+		s.startListener(cfg)
 
 		assert.True(t, exitCalled, "expected os.Exit to be invoked")
 		assert.Equal(t, 1, exitCode)
-		assert.True(t, stopCalled, "expected Server.Stop to be invoked on exit")
 		assert.True(t, nvml.shutdownCalled, "expected nvml shutdown to be invoked")
 		assert.True(t, syncerStopped, "expected metrics syncer to be stopped")
 	})

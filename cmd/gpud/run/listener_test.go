@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func TestCommandOccupiedListenerSkipsLogin(t *testing.T) {
 		t.Run(fmt.Sprintf("refresh=%t", refresh), func(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
-			defer listener.Close()
+			defer func() { _ = listener.Close() }()
 			dataDir := t.TempDir()
 			statePath := config.StateFilePath(dataDir)
 			state := []byte("existing credentials must remain untouched")
@@ -81,12 +82,21 @@ func TestCommandReleasesListenerOnStartupFailure(t *testing.T) {
 					if competitor != nil {
 						_ = competitor.Close()
 					}
-					require.Error(t, bindErr, "listener must remain held during login")
+					require.ErrorIs(t, bindErr, syscall.EADDRINUSE, "listener must remain held during login")
 					switch stage {
 					case "login":
 						return failure
 					case "cancellation":
 						cancelStartup()
+						// Simulate a login that is still unwinding after cancellation.
+						require.Never(t, func() bool {
+							next, err := net.Listen("tcp", address)
+							if err != nil {
+								return !errors.Is(err, syscall.EADDRINUSE)
+							}
+							_ = next.Close()
+							return true
+						}, 100*time.Millisecond, 10*time.Millisecond)
 						return ctx.Err()
 					default:
 						return nil

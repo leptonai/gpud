@@ -31,8 +31,6 @@ import (
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 	pkgmetricsstore "github.com/leptonai/gpud/pkg/metrics/store"
-	pkgmetricssyncer "github.com/leptonai/gpud/pkg/metrics/syncer"
-	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	pkgsession "github.com/leptonai/gpud/pkg/session"
 )
@@ -110,7 +108,7 @@ func TestNew_WithoutPluginSpecs_WithMockey(t *testing.T) {
 				// constructor test; plugin loading uses the real filesystem/parser.
 				var startListenerCalled atomic.Bool
 				mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {}).Build()
-				mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config) {
+				mockey.Mock((*Server).startListener).To(func(_ *Server, _ *lepconfig.Config) {
 					startListenerCalled.Store(true)
 				}).Build()
 
@@ -177,7 +175,7 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {
 			updateTokenCalled.Store(true)
 		}).Build()
-		mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config) {
+		mockey.Mock((*Server).startListener).To(func(_ *Server, _ *lepconfig.Config) {
 			startListenerCalled.Store(true)
 		}).Build()
 		mockey.Mock(updateFromVersionFile).To(func(_ context.Context, _ int, _ string) {
@@ -224,6 +222,9 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
 		require.NoError(t, err)
 		require.NotNil(t, s)
+
+		assert.Equal(t, "https://"+s.listener.Addr().String(), s.epLocalGPUdServer)
+		assert.Equal(t, "127.0.0.1:0", cfg.Address)
 
 		// New returns after the first firmware collection, so the mock GPU's
 		// VBIOS is already cached for the first gossip.
