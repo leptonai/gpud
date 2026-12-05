@@ -62,7 +62,7 @@ type component struct {
 
 	rebootEventStore pkghost.RebootEventStore
 	eventBucket      eventstore.Bucket
-	stopKernel       func()
+	kmsgSyncer       *kmsg.Syncer
 	pstoreStore      pstore.Store
 
 	countProcessesByStatusFunc           func(ctx context.Context) (map[string][]process.ProcessStatus, error)
@@ -162,15 +162,7 @@ func newComponent(gpudInstance *components.GPUdInstance, pstoreDir string) (comp
 		}
 
 		if os.Geteuid() == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.stopKernel, err = c.observeKernel(gpudInstance.KernelStream().Subscribe, Match, eventstore.DedupPolicy{})
-			} else {
-				var syncer *kmsg.Syncer
-				syncer, err = kmsg.NewSyncer(cctx, Match, c.eventBucket)
-				if err == nil {
-					c.stopKernel = syncer.Close
-				}
-			}
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, Match, c.eventBucket)
 			if err != nil {
 				ccancel()
 				return nil, err
@@ -320,8 +312,8 @@ func (c *component) Close() error {
 
 	c.cancel()
 
-	if c.stopKernel != nil {
-		c.stopKernel()
+	if c.kmsgSyncer != nil {
+		c.kmsgSyncer.Close()
 	}
 	if c.eventBucket != nil {
 		c.eventBucket.Close()

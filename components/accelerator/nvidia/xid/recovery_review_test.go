@@ -13,6 +13,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 	"github.com/leptonai/gpud/pkg/nvsentinel"
@@ -133,7 +134,7 @@ func TestRecoveryNeverDiagnosesHardwareFromRepeatedGuidance(t *testing.T) {
 	for _, to := range []string{"0x1 (PF FLR)", "0x4 (Drain and Reset)", "0x2 (OS Reboot)", "0x6 (Bus Reset)", "0x7 (System Reboot)"} {
 		events = append(eventstore.Events{recoveryEvent(t, "0000:01:00", to), {Name: "reboot"}}, events...)
 	}
-	state := evolveHealthyStateWithThresholds(events, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}})
+	state := evolveHealthyStateWithThresholds(events, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}}, false)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
 	require.NotNil(t, state.SuggestedActions)
 	assert.Equal(t, apiv1.RepairActionTypeRebootSystem, state.SuggestedActions.RepairActions[0])
@@ -225,15 +226,15 @@ func TestRecoveryProducersPersistPolicy(t *testing.T) {
 		} {
 			t.Run(producer+"/"+tc.to, func(t *testing.T) {
 				c, _ := newTestComponentWithNVSentinel(t, nil)
-				ch := make(chan apiv1.KernelMessage, 1)
+				ch := make(chan kmsg.Message, 1)
 				if producer == "nvsentinel" {
 					ch = nil
 				}
-				go c.startKernelTest(ch, time.Hour)
+				go c.start(ch, time.Hour)
 				now := time.Now().UTC()
 				line := recoveryLine("0000:01:00", tc.to)
 				if producer == "kmsg" {
-					ch <- apiv1.KernelMessage{Timestamp: metav1.NewTime(now), Message: line}
+					ch <- kmsg.Message{Timestamp: metav1.NewTime(now), Message: line}
 				} else {
 					ev := newNVSentinelXidEvent("154", "GPU-recovery")
 					ev.Message = line

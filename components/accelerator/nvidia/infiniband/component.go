@@ -91,11 +91,11 @@ type component struct {
 
 	ibPortsStore infinibandstore.Store
 	eventBucket  eventstore.Bucket
-	stopKernel   func()
+	kmsgSyncer   *kmsg.Syncer
 
 	getTimeNowFunc      func() time.Time
 	getThresholdsFunc   func() types.ExpectedPortStates
-	getClassDevicesFunc func(context.Context) (infinibandclass.Devices, error)
+	getClassDevicesFunc func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error)
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -103,6 +103,10 @@ type component struct {
 	// Track when thresholds last recovered for sticky window logic
 	thresholdRecoveryTimeMu sync.RWMutex
 	thresholdRecoveryTime   *time.Time
+
+	// ignoreFiles tracks the files that failed to read (e.g. EINVAL)
+	// to avoid reading them again and causing kernel log spam
+	ignoreFiles map[string]struct{}
 
 	// nvsSource is the optional NVSentinel event source. When set, the
 	// component prefers NVSentinel NIC driver data points and suppresses
@@ -139,7 +143,19 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 			return time.Now().UTC()
 		},
 		getThresholdsFunc: GetDefaultExpectedPortStates,
-
+		getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+			opts := []infinibandclass.OpOption{
+				infinibandclass.WithIgnoreFiles(ignoreFiles),
+			}
+			// Exclude devices that have restricted PFs and cause ACCESS_REG errors.
+			// ref. https://github.com/prometheus/node_exporter/issues/3434
+			// ref. https://github.com/leptonai/gpud/issues/1164
+			if len(gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices) > 0 {
+				opts = append(opts, infinibandclass.WithExcludedDevices(gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices))
+			}
+			return infinibandclass.LoadDevices(gpudInstance.NVIDIAToolOverwrites.InfinibandClassRootDir, opts...)
+		},
+		ignoreFiles: make(map[string]struct{}),
 		nicPCICache: make(map[string]string),
 	}
 
@@ -152,12 +168,8 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if gpudInstance.ExperimentalHealthValidation {
-		c.getClassDevicesFunc = infinibandclass.New(gpudInstance.NVIDIAToolOverwrites.InfinibandClassRootDir, gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices...).Read
-	} else {
-		ignoreFiles := make(map[string]struct{})
-		c.getClassDevicesFunc = func(context.Context) (infinibandclass.Devices, error) {
-			return infinibandclass.LoadDevices(gpudInstance.NVIDIAToolOverwrites.InfinibandClassRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles), infinibandclass.WithExcludedDevices(gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices))
-		}
+		reader := infinibandclass.New(gpudInstance.NVIDIAToolOverwrites.InfinibandClassRootDir, gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices...)
+		c.getClassDevicesFunc = func(map[string]struct{}) (infinibandclass.Devices, error) { return reader.Read(cctx) }
 	}
 
 	if gpudInstance.EventStore != nil {
@@ -183,15 +195,13 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 				matchFunc = c.matchPreferNVSentinel
 			}
 
-			if gpudInstance.ExperimentalHealthValidation {
-				c.stopKernel, err = c.observeKernel(gpudInstance.KernelStream().Subscribe, matchFunc, eventstore.DedupPolicy{Window: defaultKmsgEventDedupWindow, EventWindow: c.kmsgEventDedupWindow})
-			} else {
-				var syncer *kmsg.Syncer
-				syncer, err = kmsg.NewSyncer(cctx, matchFunc, c.eventBucket, kmsg.WithCacheKeyTruncateSeconds(int(defaultKmsgEventDedupWindow.Seconds())), kmsg.WithEventDedupWindowFunc(c.kmsgEventDedupWindow))
-				if err == nil {
-					c.stopKernel = syncer.Close
-				}
-			}
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(
+				cctx,
+				matchFunc,
+				c.eventBucket,
+				kmsg.WithCacheKeyTruncateSeconds(int(defaultKmsgEventDedupWindow.Seconds())),
+				kmsg.WithEventDedupWindowFunc(c.kmsgEventDedupWindow),
+			)
 			if err != nil {
 				ccancel()
 				return nil, err
@@ -289,8 +299,8 @@ func (c *component) Close() error {
 		c.nvsUnsubscribe()
 	}
 
-	if c.stopKernel != nil {
-		c.stopKernel()
+	if c.kmsgSyncer != nil {
+		c.kmsgSyncer.Close()
 	}
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
@@ -381,7 +391,7 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	var err error
-	cr.ClassDevices, err = c.getClassDevicesFunc(c.ctx)
+	cr.ClassDevices, err = c.getClassDevicesFunc(c.ignoreFiles)
 	if err != nil {
 		log.Logger.Warnw("error loading infiniband class devices", "devices", len(cr.ClassDevices), "error", err)
 		cr.health = apiv1.HealthStateTypeUnhealthy

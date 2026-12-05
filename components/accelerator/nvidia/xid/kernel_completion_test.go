@@ -32,9 +32,11 @@ func TestKernelSensorClosesAfterSourceFailure(t *testing.T) {
 			return nil
 		}).Build()
 		c, _ := newTestComponentWithNVSentinel(t, nvsentineltest.NewFakeSource())
-		messages, stop, err := c.observeKernel(componentkmsg.New(t.Context()).Subscribe)
+		w, err := componentkmsg.NewWatcher(t.Context(), componentkmsg.New(t.Context()).Subscribe)
 		require.NoError(t, err)
-		defer stop()
+		t.Cleanup(func() { require.NoError(t, w.Close()) })
+		messages, err := w.Watch()
+		require.NoError(t, err)
 		select {
 		case message, open := <-messages:
 			require.True(t, open)
@@ -48,8 +50,8 @@ func TestKernelSensorClosesAfterSourceFailure(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("component channel stayed open after the native reader exited")
 		}
-		stop()
-		stop()
+		require.NoError(t, w.Close())
+		require.NoError(t, w.Close())
 		assert.EqualValues(t, 1, closes.Load())
 		loopDone := make(chan struct{})
 		go func() {

@@ -222,6 +222,22 @@ flags it controls (for example `findmnt --target ... --json --df`, or
 `df -T -B1 -P`). They depend on the same chart defaults as `rebootCommands`
 (`hostPID: true`, `securityContext.privileged: true`, `runAsUser: 0`).
 
+Login and gossip read remote mount names, types, and paths from `findmnt`'s
+mount table without querying remote filesystem usage. Remote size and used-byte
+fields use the disk component's last successful background sample, matched by
+command, mount point, source, and filesystem type. Samples expire after five
+minutes; cold starts, disabled NFS checks, or stale/missing samples leave these
+fields zero. This preserves shared-volume capacity reporting after a background
+sample is available without making login or gossip wait for remote I/O. Usage
+and reachability checks remain in the background disk component. If mount inventory cannot be read, GPUd logs a
+warning and retains the local disk inventory. The optional kubelet backing-device
+lookup requests only mount metadata and runs with a deadline; failure leaves
+`containerRootDisk` unset. On Linux, root capacity is queried with
+`df -T -B1 -P -- /`, and ext4 scans use `-t ext4` to exclude other filesystem
+types before probing them. A scan with no ext4 filesystems is an empty result;
+other command failures remain errors. Configure all three command
+prefixes together to keep inventory and usage in the same mount namespace.
+
 Set any of these to `""` to keep GPUd's built-in in-namespace behavior, which is
 appropriate when GPUd runs directly on the host (e.g. as a systemd service) or in
 a non-privileged pod. As with reboot, if `gpud.commandOverride` is set the
@@ -307,6 +323,30 @@ server, as `helm install` and `helm upgrade` do. Client-only renders such as
 Setting any `gpud.containerd.*` value turns detection off. Renders on other
 clusters are unchanged.
 
+### Installing on GKE
+
+The DaemonSet uses the `system-node-critical` priority class. GKE admits pods
+with that class only in a namespace that has a ResourceQuota scoped to it, and
+GKE creates this quota in `kube-system` only. In any other namespace the
+DaemonSet creates no pods, and its events show:
+
+```text
+insufficient quota to match these scopes: [{PriorityClass In [system-node-critical system-cluster-critical]}]
+```
+
+Set `criticalPodsQuota.enabled` to let the chart create the quota in the
+release namespace:
+
+```bash
+helm upgrade --install my-gpud gpud/gpud \
+  --set criticalPodsQuota.enabled=true \
+  --create-namespace \
+  --namespace gpud
+```
+
+The quota only admits the priority class. It does not limit how many GPUd pods
+can run. The default is `false`, so installs on other clusters are unchanged.
+
 ### NVSentinel Integration
 
 By default the chart enables GPUd's NVSentinel sink: GPUd serves the
@@ -376,12 +416,16 @@ gpud:
       value: "true"
 ```
 
-### Session Token from a Secret
+### Enrollment Token from a Secret
 
 When `nodeLabelExporter.enabled=true`, the chart's init container can read the
-session token from a node label. To read it from an existing Kubernetes Secret
-instead, set `gpud.tokenSecret`; the token is injected as the `TOKEN` env via
-`secretKeyRef` and takes priority over any token label:
+enrollment token from a node label. To read it from an existing Kubernetes Secret
+instead, set `gpud.tokenSecret`; the enrollment token is injected as `GPUD_TOKEN` via
+`secretKeyRef` and takes priority over any token label. The startup wrapper passes
+it through the environment, keeping it out of logs and process arguments. GPUd
+clears this variable before login or startup so child processes cannot inherit it.
+Use the chart and GPUd image from the same release; when a token is configured,
+the wrapper rejects images whose help does not advertise `GPUD_TOKEN` support:
 
 ```yaml
 gpud:
@@ -399,7 +443,7 @@ gpud:
     create: true
     name: gpud-token
     key: TOKEN
-    value: "<YOUR_GPUD_SESSION_TOKEN>"
+    value: "<YOUR_GPUD_ENROLLMENT_TOKEN>"
 ```
 
 The token is stored in Helm values and release state when `value` is used.
@@ -418,9 +462,7 @@ gpud:
     create: true
     name: gpud-token
     key: TOKEN
-    value: "<YOUR_GPUD_SESSION_TOKEN>"
-  # The node also exposes /dev/mem on this platform.
-  mountHostDevMem: true
+    value: "<YOUR_GPUD_ENROLLMENT_TOKEN>"
   # reboot / disk (findmnt,lsblk,df) / containerd command overrides and the
   # containerd socket+config mounts are chart defaults (nsenter wrappers).
 
@@ -481,3 +523,33 @@ The command removes all the Kubernetes components associated with the chart and 
 ## Configuration
 
 For a full list of configurable parameters, see the [values.yaml](values.yaml) file.
+
+### Recovering a machine proof on ephemeral nodes
+
+For an existing Machine, a login endpoint can authorize a replacement proof
+using a pod-bound Kubernetes service account token. The endpoint must accept
+the `gpud-machine-proof-recovery` audience. The chart projects a ten-minute
+token into each GPUd pod. GPUd reads it on a login with an existing Machine ID
+and an empty local proof. If the Machine ID survived but its proof did not, GPUd retries
+login even with `refreshSessionToken: false`. A successful recovery response
+must identify that Machine and supply a session token and a replacement proof.
+The endpoint must validate the token and the pod's Node binding.
+
+```yaml
+gpud:
+  endpoint: manager.example.org
+  podIdentityRecovery:
+    enabled: true
+  refreshSessionToken: true
+nodeLabelExporter:
+  enabled: true
+  labelKeys:
+    machineId: example.org/machine-id
+```
+
+To report a provider instance ID, set `nodeLabelExporter.labelKeys.providerInstanceId`
+to the corresponding Node label. Configure the usual enrollment credential
+separately. When pod identity recovery is enabled, the startup wrapper uses
+the chart's configured endpoint and ignores
+the endpoint label. GPUd sends a projected token only to that endpoint and stops
+at redirects. The token projection is disabled by default.

@@ -52,7 +52,9 @@ func TestComponentReadClass(t *testing.T) {
 		getThresholdsFunc: func() types.ExpectedPortStates {
 			return threshold
 		},
-		getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+		getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+			return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+		},
 	}
 
 	// Test case 1: Basic healthy scenario with sufficient ports and rate
@@ -335,7 +337,9 @@ func TestComponentReadClass_FlapDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Initial state - all ports active
@@ -396,7 +400,9 @@ func TestComponentReadClass_FlapDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Simulate rapid flapping on multiple ports
@@ -446,7 +452,9 @@ func TestComponentReadClass_FlapDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Port flaps with increasing error counters
@@ -514,7 +522,9 @@ func TestComponentReadClass_DropDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Set multiple ports down to trigger unhealthy state
@@ -566,7 +576,9 @@ func TestComponentReadClass_DropDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Simulate rapidly increasing error counters (packet drops)
@@ -612,7 +624,9 @@ func TestComponentReadClass_DropDetection(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Ports go down
@@ -688,7 +702,9 @@ func TestComponentReadClass_CombinedFlapAndDrop(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Set some ports persistently down (drop scenario)
@@ -780,7 +796,9 @@ func TestComponentReadClass_ErrorCounterRates(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Simulate rapid increase in receive errors (1000 errors per 30 seconds)
@@ -818,7 +836,9 @@ func TestComponentReadClass_ErrorCounterRates(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Multiple error counters increasing
@@ -866,7 +886,9 @@ func TestComponentReadClass_ErrorCounterRates(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Burst of errors
@@ -928,7 +950,9 @@ func TestComponentReadClass_EdgeCases(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Set high counter values
@@ -976,7 +1000,9 @@ func TestComponentReadClass_EdgeCases(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(subClassRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(subClassRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// All InfiniBand ports go down simultaneously (excluding Ethernet bond)
@@ -1028,7 +1054,9 @@ func TestComponentReadClass_EdgeCases(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Degrade rate on multiple ports while keeping them active
@@ -1073,7 +1101,9 @@ func TestComponentReadClass_EdgeCases(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Change physical state while keeping logical state active
@@ -1189,7 +1219,11 @@ func TestComponentReadClass_12PortsMeetingThresholdsWithEvents(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				// The test data has 8 InfiniBand ports (mlx5_0, mlx5_1, mlx5_4-9)
+				// We'll modify some to be down but still meet the threshold
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Initial state - all 8 IB ports are active by default in test data
@@ -1285,7 +1319,9 @@ func TestComponentReadClass_12PortsMeetingThresholdsWithEvents(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Set multiple ports down to breach threshold
@@ -1395,7 +1431,12 @@ func TestComponentReadClass_RealisticScenarioWith12IBPorts(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(classRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				// Mock the realistic scenario based on ibstat output
+				// Note: The test data directory might not have all these devices,
+				// so we'll configure the available ones to match the pattern
+				return infinibandclass.LoadDevices(classRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Configure ports to match the realistic scenario
@@ -1490,7 +1531,9 @@ func TestComponentReadClass_RealisticScenarioWith12IBPorts(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(subClassRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(subClassRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Configure same port states as before
@@ -1593,7 +1636,9 @@ func TestComponentReadClass_RealisticScenarioWith12IBPorts(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(subClassRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(subClassRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// Only 4 healthy ports
@@ -1682,7 +1727,9 @@ func TestComponentReadClass_RealisticScenarioWith12IBPorts(t *testing.T) {
 			getThresholdsFunc: func() types.ExpectedPortStates {
 				return threshold
 			},
-			getClassDevicesFunc: infinibandclass.New(subClassRootDir).Read,
+			getClassDevicesFunc: func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error) {
+				return infinibandclass.LoadDevices(subClassRootDir, infinibandclass.WithIgnoreFiles(ignoreFiles))
+			},
 		}
 
 		// All ports healthy

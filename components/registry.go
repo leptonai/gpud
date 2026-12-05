@@ -19,9 +19,6 @@ import (
 )
 
 var (
-	// ErrAlreadyStarted prevents duplicate component event loops.
-	ErrAlreadyStarted = errors.New("component already started")
-
 	// ErrAlreadyRegistered is the error returned when a component is already registered.
 	ErrAlreadyRegistered = errors.New("component already registered")
 )

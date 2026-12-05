@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -65,14 +64,12 @@ type component struct {
 	getTimeNowFunc   func() time.Time
 	getThresholdFunc func() Thresholds
 
-	rebootEventStore pkghost.RebootEventStore
-	eventBucket      eventstore.Bucket
-	kernelMessages   <-chan kernelRecord
-	stopKernel       func()
-	kmsgWatcher      kmsg.Watcher
-	started          atomic.Bool
+	rebootEventStore             pkghost.RebootEventStore
+	eventBucket                  eventstore.Bucket
+	kmsgWatcher                  kmsg.Watcher
+	experimentalHealthValidation bool
 
-	readAllKmsg  func(context.Context) ([]kernelRecord, error)
+	readAllKmsg  func(context.Context) ([]kmsg.Message, error)
 	extraEventCh chan pendingEvent
 
 	lastMu          sync.RWMutex
@@ -95,9 +92,10 @@ type component struct {
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	c := &component{
-		ctx:          cctx,
-		cancel:       ccancel,
-		nvmlInstance: gpudInstance.NVMLInstance,
+		experimentalHealthValidation: gpudInstance.ExperimentalHealthValidation,
+		ctx:                          cctx,
+		cancel:                       ccancel,
+		nvmlInstance:                 gpudInstance.NVMLInstance,
 
 		getTimeNowFunc: func() time.Time {
 			return time.Now().UTC()
@@ -122,7 +120,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 
 		if os.Geteuid() == 0 {
 			if gpudInstance.ExperimentalHealthValidation {
-				c.kernelMessages, c.stopKernel, err = c.observeKernel(gpudInstance.KernelStream().Subscribe)
+				c.kmsgWatcher, err = componentkmsg.NewWatcher(cctx, gpudInstance.KernelStream().Subscribe, kmsg.WithExactDedupMatch(isSensorRecoveryMessage))
 			} else {
 				c.kmsgWatcher, err = kmsg.NewWatcher(kmsg.WithExactDedupMatch(isRecoveryMessage))
 			}
@@ -134,7 +132,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = readLegacyKernelMessages
+		c.readAllKmsg = func(ctx context.Context) ([]kmsg.Message, error) {
+			return kmsg.ReadAllWithOptions(ctx, kmsg.WithExactDedupMatch(isRecoveryMessage))
+		}
 		if gpudInstance.ExperimentalHealthValidation {
 			c.readAllKmsg = readKernelMessages
 		}
@@ -171,9 +171,6 @@ func (c *component) IsSupported() bool {
 }
 
 func (c *component) Start() error {
-	if !c.started.CompareAndSwap(false, true) {
-		return components.ErrAlreadyStarted
-	}
 	for {
 		err := c.updateCurrentState()
 		if err == nil {
@@ -198,15 +195,16 @@ func (c *component) Start() error {
 	// health monitor may be the only kmsg reader on a node; without this,
 	// NVSentinel events would queue in extraEventCh and never be stored.
 	// A nil kmsgCh is never ready in start's select, which is fine.
-	if c.kmsgWatcher != nil {
-		ch, err := componentkmsg.WatchLegacy(c.ctx, c.kmsgWatcher)
-		if err != nil {
-			return err
+	if c.kmsgWatcher != nil || c.nvsSource != nil {
+		var kmsgCh <-chan kmsg.Message
+		if c.kmsgWatcher != nil {
+			ch, err := c.kmsgWatcher.Watch()
+			if err != nil {
+				return err
+			}
+			kmsgCh = ch
 		}
-		c.kernelMessages = c.convertLegacyKernel(ch)
-	}
-	if c.kernelMessages != nil || c.nvsSource != nil {
-		go c.start(c.kernelMessages, DefaultStateUpdatePeriod)
+		go c.start(kmsgCh, DefaultStateUpdatePeriod)
 	}
 
 	return nil
@@ -246,14 +244,11 @@ func (c *component) Close() error {
 	}
 
 	if c.kmsgWatcher != nil {
-		if err := c.kmsgWatcher.Close(); err != nil {
-			log.Logger.Errorw("failed to close kmsg watcher", "error", err)
+		cerr := c.kmsgWatcher.Close()
+		if cerr != nil {
+			log.Logger.Errorw("failed to close kmsg watcher", "error", cerr)
 		}
 	}
-	if c.stopKernel != nil {
-		c.stopKernel()
-	}
-
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
 	}
@@ -322,28 +317,23 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	for _, kmsg := range kmsgs {
-		xidErr := kmsg.xid
+		xidErr, err := c.matchKernelMessage(kmsg)
+		if err != nil {
+			cr.err, cr.reason, cr.health = err, "failed to parse Xid", apiv1.HealthStateTypeUnhealthy
+			return cr
+		}
 		if xidErr == nil {
 			continue
 		}
 
-		// row remapping pending/failure (Xid 63/64)
-		// can also be detected by NVML API (vs. kmsg scanning)
-		// thus we discard Xid 63/64 in favor of row remapping checks
-		// especially, NVIDIA row remapping pending can happen >3 times
-		// which warrants system reboots, before reaching its row remapping
-		// failures threshold which requires hardware inspection
-		// in other words, we do not want to blindly suggest hw inspection
-		// from Xid 63/64, while row remmaping pending may self-resolve
-		// after >3 times of system reboots
-		// this is why we here discard Xid 63/64 in favor of row remapping checks
-		if c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping && (xidErr.Xid == 63 || xidErr.Xid == 64) {
+		// Delegate only events covered by this GPU's row-remapping telemetry.
+		if c.rowRemappingOwnsXid(uint64(xidErr.Xid)) {
 			log.Logger.Warnw("discarding Xid 63/64 in favor of remapped-rows component", "xid", xidErr.Xid, "deviceUUID", xidErr.DeviceUUID)
 			continue
 		}
 
 		cr.FoundErrors = append(cr.FoundErrors, FoundError{
-			Kmsg:  kmsg.KernelMessage,
+			Kmsg:  kmsg,
 			Error: *xidErr,
 		})
 	}
@@ -372,11 +362,9 @@ func (c *component) Check() components.CheckResult {
 		}
 		raw, _ := json.Marshal(payload)
 		event := eventstore.Event{Time: foundErr.Kmsg.Timestamp.Time, Name: EventNameErrorXid, ExtraInfo: map[string]string{EventKeyErrorXidData: string(raw)}}
-		if foundErr.Xid == 154 {
+		if foundErr.Xid == 154 && foundErr.Kmsg.BootID != "" {
 			event.ExtraInfo[eventKeyKmsgSequence] = strconv.Itoa(foundErr.Kmsg.SequenceNumber)
-			if foundErr.Kmsg.BootID != "" {
-				event.ExtraInfo[eventKeyKmsgBootID] = foundErr.Kmsg.BootID
-			}
+			event.ExtraInfo[eventKeyKmsgBootID] = foundErr.Kmsg.BootID
 		}
 		if foundErr.Detail != nil {
 			if foundErr.Xid != 154 && (foundErr.Detail.EventType == apiv1.EventTypeCritical || foundErr.Detail.EventType == apiv1.EventTypeFatal) {
@@ -386,7 +374,7 @@ func (c *component) Check() components.CheckResult {
 		}
 		scanEvents = append(scanEvents, event)
 	}
-	state := evolveHealthyState(mergeEvents(nil, scanEvents), c.devices, GetDefaultRebootThreshold())
+	state := evolveHealthyStateWithThresholds(mergeEvents(nil, scanEvents), c.devices, GetDefaultRebootThreshold(), GetDefaultThresholds(), c.experimentalHealthValidation)
 	cr.health = state.Health
 	if nonRecoveryUnhealthy {
 		cr.health = apiv1.HealthStateTypeUnhealthy
@@ -419,7 +407,7 @@ type checkResult struct {
 
 // FoundError represents a found XID error and its corresponding kmsg.
 type FoundError struct {
-	Kmsg apiv1.KernelMessage
+	Kmsg kmsg.Message
 	Error
 }
 
@@ -524,7 +512,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	return apiv1.HealthStates{state}
 }
 
-func (c *component) start(kmsgCh <-chan kernelRecord, updatePeriod time.Duration) {
+func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration) {
 	ticker := time.NewTicker(updatePeriod)
 	defer ticker.Stop()
 	for {
@@ -574,23 +562,18 @@ func (c *component) start(kmsgCh <-chan kernelRecord, updatePeriod time.Duration
 				kmsgCh = nil
 				continue
 			}
-			xidErr := message.xid
+			xidErr, err := c.matchKernelMessage(message)
+			if err != nil {
+				log.Logger.Warnw("failed to parse Xid", "error", err)
+				continue
+			}
 			if xidErr == nil {
 				log.Logger.Debugw("not xid event, skip", "kmsg", message)
 				continue
 			}
 
-			// row remapping pending/failure (Xid 63/64)
-			// can also be detected by NVML API (vs. kmsg scanning)
-			// thus we discard Xid 63/64 in favor of row remapping checks
-			// especially, NVIDIA row remapping pending can happen >3 times
-			// which warrants system reboots, before reaching its row remapping
-			// failures threshold which requires hardware inspection
-			// in other words, we do not want to blindly suggest hw inspection
-			// from Xid 63/64, while row remmaping pending may self-resolve
-			// after >3 times of system reboots
-			// this is why we here discard Xid 63/64 in favor of row remapping checks
-			if c.nvmlInstance != nil && c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping && (xidErr.Xid == 63 || xidErr.Xid == 64) {
+			// Apply the same ownership as synchronous checks and event replay.
+			if c.rowRemappingOwnsXid(uint64(xidErr.Xid)) {
 				log.Logger.Warnw("discarding Xid 63/64 in favor of remapped-rows component", "xid", xidErr.Xid, "deviceUUID", xidErr.DeviceUUID)
 				continue
 			}
@@ -656,9 +639,23 @@ func (c *component) start(kmsgCh <-chan kernelRecord, updatePeriod time.Duration
 					event.ExtraInfo[eventKeyKmsgBootID] = message.BootID
 				}
 			}
-			// Preserve the shim's unit-specific severity. The historical
-			// subcode table merges different units with the same subcode and
-			// status, so recomputing it there can incorrectly escalate an event.
+			// IMPORTANT: Set event.Type from Match() result to preserve precise unit-based severity.
+			//
+			// Background: Match() calls lookupNVLinkRule() which correctly matches rules by
+			// (Xid, Unit, ErrorStatus, IntrinfoPattern) for precise severity determination.
+			//
+			// Problem: getDetailWithSubCodeAndStatus() (used by addEventDetails) returns pre-built
+			// details from buildNVLinkSubCodeDetails() which merges rules with the same
+			// (Xid, SubCode, ErrorStatus) using maxEventType(). This causes different units
+			// to merge incorrectly. For example:
+			//   - XID 145 RLW_REMAP, ErrorStatus 0x00000001 → "Non-fatal"
+			//   - XID 145 RLW_SRC_TRACK, ErrorStatus 0x00000001 → "Fatal"
+			//   Both have SubCode=0, so they merge to "Fatal" (maxEventType escalates).
+			//
+			// Fix: By setting event.Type here, addEventDetails() will preserve it (see
+			// health_state.go:228-229) instead of overwriting with the incorrectly merged value.
+			//
+			// See also: health_state.go addEventDetails() comment at lines 224-229.
 			if xidErr.Detail != nil && xidErr.Detail.EventType != "" {
 				event.Type = string(xidErr.Detail.EventType)
 			}
@@ -729,7 +726,7 @@ func (c *component) updateCurrentState() error {
 	events = c.eventsForHealth(events)
 
 	c.mu.Lock()
-	c.currState = evolveHealthyStateWithThresholds(events, c.devices, rebootThreshold, thresholds)
+	c.currState = evolveHealthyStateWithThresholds(events, c.devices, rebootThreshold, thresholds, c.experimentalHealthValidation)
 	if rebootErr != "" {
 		c.currState.Error = fmt.Sprintf("%s\n%s", rebootErr, c.currState.Error)
 	}
@@ -738,9 +735,18 @@ func (c *component) updateCurrentState() error {
 	return nil
 }
 
-// eventsForHealth applies the same ownership as live kmsg ingestion to persisted
-// and NVSentinel events. An upgrade must not keep escalating old Xid 63/64 events
-// after remapped-rows has become responsible for that GPU's recovery policy.
+// rowRemappingOwnsXid limits delegation to failures covered by row telemetry.
+func (c *component) rowRemappingOwnsXid(code uint64) bool {
+	if c.nvmlInstance == nil || !c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping {
+		return false
+	}
+	// Keep memory recovery owned by the memory component for every family.
+	// Rubin bank/channel recovery needs hardware qualification before Xid 64
+	// alone can introduce a new reboot or hardware-inspection escalation policy.
+	return code == 63 || code == 64
+}
+
+// eventsForHealth applies the same ownership as live ingestion to stored events.
 // Stored events remain available for diagnostics.
 func (c *component) eventsForHealth(events eventstore.Events) eventstore.Events {
 	if c.nvmlInstance == nil || !c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping {
@@ -755,7 +761,7 @@ func (c *component) eventsForHealth(events eventstore.Events) eventstore.Events 
 				// Older stores encode only the numeric Xid.
 				detail.Xid, _ = strconv.ParseUint(raw, 10, 64)
 			}
-			if detail.Xid == 63 || detail.Xid == 64 {
+			if c.rowRemappingOwnsXid(detail.Xid) {
 				continue
 			}
 		}

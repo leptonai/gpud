@@ -63,15 +63,19 @@ func init() {
 // evolveHealthyState resolves the state of the XID error component.
 // note: assume events are sorted by time in descending order
 func evolveHealthyState(events eventstore.Events, devices map[string]device.Device, rebootThreshold int) (ret apiv1.HealthState) {
-	return evolveHealthyStateWithThresholds(events, devices, rebootThreshold, GetDefaultThresholds())
+	return evolveHealthyStateWithThresholds(events, devices, rebootThreshold, GetDefaultThresholds(), false)
 }
 
-func evolveHealthyStateWithThresholds(events eventstore.Events, devices map[string]device.Device, defaultRebootThreshold int, thresholds Thresholds) (ret apiv1.HealthState) {
+func evolveHealthyStateWithThresholds(events eventstore.Events, devices map[string]device.Device, defaultRebootThreshold int, thresholds Thresholds, experimentalHealthValidation bool) (ret apiv1.HealthState) {
 	defer func() {
 		log.Logger.Debugf("EvolveHealthyState: %v", ret)
 	}()
 	var recovery recoveryAccumulator
+	if experimentalHealthValidation {
+		recovery.kernelReports = make(map[string][]kernelRecoveryEntry)
+	}
 	defer func() {
+		recovery.resolveKernelReports()
 		ret = mergeRecoveryHealth(ret, recovery.health(devices))
 	}()
 	var lastSuggestedAction *apiv1.SuggestedActions
@@ -88,7 +92,7 @@ func evolveHealthyStateWithThresholds(events eventstore.Events, devices map[stri
 				continue
 			}
 			if currXidErr.Xid == 154 && currXidErr.RecoveryAction != nil {
-				recovery.update(currXidErr, resolvedEvent, devices)
+				recovery.observe(currXidErr, resolvedEvent, devices)
 				continue
 			}
 
@@ -296,7 +300,7 @@ func addEventDetails(ev eventstore.Event, xidErr *xidErrorEventDetail, devices m
 		}
 
 		// Only set ev.Type from detail if not already set.
-		// The event may already have the correct Type from the Xid shim, which uses
+		// The event may already have the correct Type from Match() which uses
 		// lookupNVLinkRule for precise unit-based matching. The detail from
 		// getDetailWithSubCodeAndStatus may have incorrect severity due to
 		// merging of different units with the same SubCode/ErrorStatus.

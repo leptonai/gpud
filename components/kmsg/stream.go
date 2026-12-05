@@ -4,8 +4,6 @@ package kmsg
 import (
 	"context"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -43,8 +41,8 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if path := strings.TrimSpace(os.Getenv("KMSG_FILE_PATH")); path != "" && path != "/dev/kmsg" {
-		return nil, fmt.Errorf("health-validation reads /dev/kmsg; KMSG_FILE_PATH=%q is unsupported", path)
+	if err := checkKernelPath(); err != nil {
+		return nil, err
 	}
 	s.mu.Lock()
 	if s.cycle == nil {
@@ -56,7 +54,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 		// The library's window only advances when immutable kernel identities
 		// change. Avoid matching unchanged records again between component polls.
 		var last recordID
-		sensor, err := kmsgsensor.New(func(ctx context.Context) ([]kmsgsource.Message, error) {
+		sensor, err := newSensor(func(ctx context.Context) ([]kmsgsource.Message, error) {
 			records, err := source.Read(ctx)
 			if err == nil && len(records) > 0 {
 				tail := records[len(records)-1]
@@ -67,7 +65,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 				last = id
 			}
 			return records, err
-		}, map[string]string{"gpud.kernel_record": `(?s).*`})
+		})
 		if err != nil {
 			_ = source.Close()
 			s.mu.Unlock()

@@ -1,46 +1,39 @@
 package xid
 
 import (
-	"errors"
 	"fmt"
 	"strconv"
 
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
 	xidsignals "github.com/dsx-ai-factory/health-validation/collect/signals/xid"
 
-	apiv1 "github.com/leptonai/gpud/api/v1"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
-// kernelRecord retains the raw message for event storage and content deduplication.
-type kernelRecord struct {
-	apiv1.KernelMessage
-	xid *Error
+// matchKernelMessage uses the selected parser for snapshots and streamed events.
+func (c *component) matchKernelMessage(message rawkmsg.Message) (*Error, error) {
+	if !c.experimentalHealthValidation {
+		return Match(message.Message), nil
+	}
+	if !xidsignals.Match(message.Message) {
+		return fallenOffBusError(message.Message), nil
+	}
+	event, err := xidsignals.Parse(message.Message)
+	if err != nil {
+		return nil, fmt.Errorf("xid record %s/%d: %w", message.BootID, message.SequenceNumber, err)
+	}
+	parsed := xidFromEvent(event)
+	if parsed != nil && parsed.RecoveryAction != nil {
+		parsed.RecoveryAction.Raw = message.Message
+	}
+	return parsed, nil
 }
 
-// kernelRecords interprets shared raw observations using the library's Xid parser.
-// Parse failures stay local to this component and preserve the original record.
-func kernelRecords(batch *observation.ObservationBatch) ([]kernelRecord, error) {
-	messages, resultErr := componentkmsg.Messages(batch)
-	records := make([]kernelRecord, 0, len(messages))
-	for _, message := range messages {
-		record := kernelRecord{KernelMessage: message}
-		if xidsignals.Match(message.Message) {
-			event, err := xidsignals.Parse(message.Message)
-			if err != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("xid record %s/%d: %w", message.BootID, message.SequenceNumber, err))
-			} else {
-				record.xid = xidFromEvent(event)
-			}
-		} else {
-			record.xid = fallenOffBusError(message.Message)
-		}
-		if record.xid != nil && record.xid.Xid == 154 {
-			record.xid.RecoveryAction.Raw = message.Message
-		}
-		records = append(records, record)
+func isSensorRecoveryMessage(message rawkmsg.Message) bool {
+	if !xidsignals.Match(message.Message) {
+		return false
 	}
-	return records, resultErr
+	event, err := xidsignals.Parse(message.Message)
+	return err == nil && event.Code == 154
 }
 
 func xidFromEvent(event xidsignals.Event) *Error {
@@ -105,13 +98,4 @@ func fallenOffBusError(line string) *Error {
 		return nil
 	}
 	return &Error{Xid: code, DeviceUUID: device, Detail: detail}
-}
-
-// dedupKey preserves distinct recovery transitions while coalescing ordinary faults.
-// The kernel identity suppresses replay without collapsing request -> None -> request.
-func (r kernelRecord) dedupKey() string {
-	if r.xid != nil && r.xid.Xid == 154 {
-		return fmt.Sprintf("%s/%d/%d/%s", r.BootID, r.Timestamp.UnixNano(), r.SequenceNumber, r.Message)
-	}
-	return r.Message
 }

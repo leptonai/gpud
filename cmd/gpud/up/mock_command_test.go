@@ -176,7 +176,7 @@ func TestCommand_SystemdInitError(t *testing.T) {
 		}).Build()
 		mockey.Mock(pkdsystemd.SystemctlExists).To(func() bool { return true }).Build()
 		mockey.Mock(systemd.DefaultBinExists).To(func() bool { return true }).Build()
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return errors.New("failed to create env file")
 		}).Build()
 
@@ -201,7 +201,7 @@ func TestCommand_EnableSystemdUnitError(t *testing.T) {
 		}).Build()
 		mockey.Mock(pkdsystemd.SystemctlExists).To(func() bool { return true }).Build()
 		mockey.Mock(systemd.DefaultBinExists).To(func() bool { return true }).Build()
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -235,7 +235,7 @@ func TestCommand_RestartSystemdUnitError(t *testing.T) {
 		}).Build()
 		mockey.Mock(pkdsystemd.SystemctlExists).To(func() bool { return true }).Build()
 		mockey.Mock(systemd.DefaultBinExists).To(func() bool { return true }).Build()
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -270,7 +270,7 @@ func TestCommand_SuccessWithoutToken(t *testing.T) {
 		}).Build()
 		mockey.Mock(pkdsystemd.SystemctlExists).To(func() bool { return true }).Build()
 		mockey.Mock(systemd.DefaultBinExists).To(func() bool { return true }).Build()
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -326,7 +326,7 @@ func TestCommand_SuccessWithToken(t *testing.T) {
 		}).Build()
 		mockey.Mock(pkdsystemd.SystemctlExists).To(func() bool { return true }).Build()
 		mockey.Mock(systemd.DefaultBinExists).To(func() bool { return true }).Build()
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -456,11 +456,11 @@ func TestRecordLoginSuccessState_Success(t *testing.T) {
 // TestSystemdInit_CreateEnvFileError tests systemdInit when creating env file fails.
 func TestSystemdInit_CreateEnvFileError(t *testing.T) {
 	mockey.PatchConvey("systemdInit create env file error", t, func() {
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return errors.New("failed to create env file")
 		}).Build()
 
-		err := systemdInit("http://localhost", "/tmp", false, false)
+		err := systemdInit("http://localhost", "/tmp", systemd.EnvOptions{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create env file")
 	})
@@ -469,7 +469,7 @@ func TestSystemdInit_CreateEnvFileError(t *testing.T) {
 // TestSystemdInit_WriteFileError tests systemdInit when writing unit file fails.
 func TestSystemdInit_WriteFileError(t *testing.T) {
 	mockey.PatchConvey("systemdInit write file error", t, func() {
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -479,7 +479,7 @@ func TestSystemdInit_WriteFileError(t *testing.T) {
 			return errors.New("failed to write file")
 		}).Build()
 
-		err := systemdInit("http://localhost", "/tmp", false, false)
+		err := systemdInit("http://localhost", "/tmp", systemd.EnvOptions{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to write file")
 	})
@@ -488,7 +488,7 @@ func TestSystemdInit_WriteFileError(t *testing.T) {
 // TestSystemdInit_Success tests successful systemdInit.
 func TestSystemdInit_Success(t *testing.T) {
 	mockey.PatchConvey("systemdInit success", t, func() {
-		mockey.Mock(systemd.CreateDefaultEnvFile).To(func(endpoint, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+		mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(endpoint, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 			return nil
 		}).Build()
 		mockey.Mock(systemd.GPUdServiceUnitFileContents).To(func() string {
@@ -498,7 +498,7 @@ func TestSystemdInit_Success(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := systemdInit("http://localhost", "/tmp", false, false)
+		err := systemdInit("http://localhost", "/tmp", systemd.EnvOptions{})
 		require.NoError(t, err)
 	})
 }
@@ -513,9 +513,9 @@ func TestCommandForwardsExperimentalHealthValidation(t *testing.T) {
 			mockey.Mock(systemd.DefaultBinExists).Return(true).Build()
 			reached := errors.New("captured runtime options")
 			calls := 0
-			mockey.Mock(systemd.CreateDefaultEnvFile).To(func(_, _ string, _ bool, enabled bool, _ ...string) error {
+			mockey.Mock(systemd.CreateDefaultEnvFileWithOptions).To(func(_, _ string, opts systemd.EnvOptions, _ ...string) error {
 				calls++
-				require.Equal(t, len(args) == 1 && args[0] == "--experimental-health-validation", enabled)
+				require.Equal(t, len(args) == 1 && args[0] == "--experimental-health-validation", opts.ExperimentalHealthValidation)
 				return reached
 			}).Build()
 			require.ErrorIs(t, Command(newCLIContext(t, args)), reached)

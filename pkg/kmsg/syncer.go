@@ -11,6 +11,7 @@ import (
 
 // Syncer syncs kernel message matched by MatchFunc to eventstore bucket
 type Syncer struct {
+	sourceDone           chan struct{}
 	ctx                  context.Context
 	watcher              Watcher
 	matchFunc            MatchFunc
@@ -32,15 +33,19 @@ func newSyncer(ctx context.Context, watcher Watcher, matchFunc MatchFunc, eventB
 	op.applyOpts(opts)
 
 	if watcher == nil {
+		open := op.newWatcher
+		if open == nil {
+			open = NewWatcher
+		}
 		var err error
 		if op.eventDedupWindowFunc != nil {
 			// The syncer owns dedup policy only when event-level overrides are
 			// configured. In that case, its watcher should stream raw kmsg lines
 			// without pre-filtering so the event-specific window can fully control
 			// the effective dedup behavior.
-			watcher, err = NewWatcher(withDisableDedup())
+			watcher, err = open(withDisableDedup())
 		} else {
-			watcher, err = NewWatcher(opts...)
+			watcher, err = open(opts...)
 		}
 		if err != nil {
 			return nil, err
@@ -66,11 +71,17 @@ func newSyncer(ctx context.Context, watcher Watcher, matchFunc MatchFunc, eventB
 	if err != nil {
 		return nil, err
 	}
+	if op.newWatcher != nil {
+		w.sourceDone = make(chan struct{})
+	}
 	go w.sync(ch)
 	return w, nil
 }
 
 func (w *Syncer) sync(ch <-chan Message) {
+	if w.sourceDone != nil {
+		defer close(w.sourceDone)
+	}
 	for {
 		select {
 		case <-w.ctx.Done():
@@ -149,4 +160,7 @@ func (w *Syncer) eventDedupWindow(event eventstore.Event) (time.Duration, bool) 
 
 func (w *Syncer) Close() {
 	_ = w.watcher.Close()
+	if w.sourceDone != nil {
+		<-w.sourceDone
+	}
 }

@@ -16,6 +16,7 @@ import (
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	nvidiaproduct "github.com/leptonai/gpud/pkg/nvidia/product"
@@ -274,9 +275,9 @@ func TestCheck_ReadKmsgError_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: kernelReaderForTest(func(ctx context.Context) ([]apiv1.KernelMessage, error) {
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
 				return nil, errors.New("failed to read kmsg: permission denied")
-			}),
+			},
 		}
 
 		result := comp.Check()
@@ -309,14 +310,14 @@ func TestCheck_WithXidErrors_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: kernelReaderForTest(func(ctx context.Context) ([]apiv1.KernelMessage, error) {
-				return []apiv1.KernelMessage{
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
+				return []kmsg.Message{
 					{
 						Timestamp: metav1.NewTime(time.Now()),
 						Message:   "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus.",
 					},
 				}, nil
-			}),
+			},
 		}
 
 		result := comp.Check()
@@ -352,8 +353,8 @@ func TestCheck_Xid63And64Skipped_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: kernelReaderForTest(func(ctx context.Context) ([]apiv1.KernelMessage, error) {
-				return []apiv1.KernelMessage{
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
+				return []kmsg.Message{
 					{
 						Timestamp: metav1.NewTime(time.Now()),
 						Message:   "NVRM: Xid (PCI:0000:01:00): 63, Row remapping pending",
@@ -367,7 +368,7 @@ func TestCheck_Xid63And64Skipped_WithMockey(t *testing.T) {
 						Message:   "NVRM: Xid (PCI:0000:03:00): 31, pid=1234",
 					},
 				}, nil
-			}),
+			},
 		}
 
 		result := comp.Check()
@@ -768,6 +769,9 @@ func (m *mockNVMLInstanceForMockey) FabricStateSupported() bool   { return false
 func (m *mockNVMLInstanceForMockey) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return nvidiaproduct.MemoryErrorManagementCapabilities{}
 }
+func (m *mockNVMLInstanceForMockey) Capabilities() nvidiaproduct.Capabilities {
+	return nvidiaproduct.Capabilities{}
+}
 func (m *mockNVMLInstanceForMockey) ProductName() string   { return "Test GPU" }
 func (m *mockNVMLInstanceForMockey) Architecture() string  { return "" }
 func (m *mockNVMLInstanceForMockey) Brand() string         { return "" }
@@ -794,6 +798,9 @@ func (m *customMockNVMLInstanceForMockey) FabricStateSupported() bool        { r
 func (m *customMockNVMLInstanceForMockey) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return m.memoryErrorCapabilities
 }
+func (m *customMockNVMLInstanceForMockey) Capabilities() nvidiaproduct.Capabilities {
+	return nvidiaproduct.Capabilities{MemoryManagement: m.memoryErrorCapabilities, FabricManager: true}
+}
 func (m *customMockNVMLInstanceForMockey) ProductName() string   { return m.productName }
 func (m *customMockNVMLInstanceForMockey) Architecture() string  { return "" }
 func (m *customMockNVMLInstanceForMockey) Brand() string         { return "" }
@@ -817,6 +824,9 @@ func (m *mockNVMLInstanceWithInitErrorForMockey) FabricManagerSupported() bool  
 func (m *mockNVMLInstanceWithInitErrorForMockey) FabricStateSupported() bool        { return false }
 func (m *mockNVMLInstanceWithInitErrorForMockey) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return nvidiaproduct.MemoryErrorManagementCapabilities{}
+}
+func (m *mockNVMLInstanceWithInitErrorForMockey) Capabilities() nvidiaproduct.Capabilities {
+	return nvidiaproduct.Capabilities{}
 }
 func (m *mockNVMLInstanceWithInitErrorForMockey) ProductName() string   { return "NVIDIA H100" }
 func (m *mockNVMLInstanceWithInitErrorForMockey) Architecture() string  { return "" }

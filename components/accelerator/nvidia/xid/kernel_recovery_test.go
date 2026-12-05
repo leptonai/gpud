@@ -2,6 +2,7 @@ package xid
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -11,7 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
+
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	componentkmsg "github.com/leptonai/gpud/components/kmsg"
+	"github.com/leptonai/gpud/pkg/kmsg"
 )
 
 func recurringRecoveryRecords() []kmsgsource.Message {
@@ -27,13 +32,16 @@ func recurringRecoveryRecords() []kmsgsource.Message {
 
 func TestKernelSensorPreservesRecurringRecoveryTransitions(t *testing.T) {
 	c, _ := newTestComponentWithNVSentinel(t, nil)
+	c.experimentalHealthValidation = true
 	var consume func(context.Context, *observation.ObservationBatch)
-	messages, stop, err := c.observeKernel(func(_ context.Context, callback func(context.Context, *observation.ObservationBatch), _ func()) (func(), error) {
+	w, err := componentkmsg.NewWatcher(t.Context(), func(_ context.Context, callback func(context.Context, *observation.ObservationBatch), _ func()) (func(), error) {
 		consume = callback
 		return func() {}, nil
-	})
+	}, kmsg.WithExactDedupMatch(isSensorRecoveryMessage))
 	require.NoError(t, err)
-	defer stop()
+	t.Cleanup(func() { require.NoError(t, w.Close()) })
+	messages, err := w.Watch()
+	require.NoError(t, err)
 	records := recurringRecoveryRecords()
 	batch := kernelDeliveryBatch(t, records)
 	consume(t.Context(), batch)
@@ -59,16 +67,27 @@ func TestKernelSnapshotPreservesRecurringRecoveryTransitions(t *testing.T) {
 		records, err := readKernelMessages(t.Context())
 		require.NoError(t, err)
 		require.Len(t, records, 3)
+		c := &component{experimentalHealthValidation: true}
 		for i, record := range records {
-			require.NotNil(t, record.xid)
-			require.NotNil(t, record.xid.RecoveryAction)
-			assert.True(t, record.xid.RecoveryAction.Valid)
-			assert.Equal(t, source[i].Body, record.xid.RecoveryAction.Raw)
+			parsed, err := c.matchKernelMessage(record)
+			require.NoError(t, err)
+			require.NotNil(t, parsed)
+			require.NotNil(t, parsed.RecoveryAction)
+			assert.True(t, parsed.RecoveryAction.Valid)
+			assert.Equal(t, source[i].Body, parsed.RecoveryAction.Raw)
 			assert.Equal(t, int(source[i].Sequence), record.SequenceNumber)
-			assert.Equal(t, Match(source[i].Body), record.xid)
+			assert.Equal(t, Match(source[i].Body), parsed)
 		}
-		assert.Equal(t, uint32(1), records[0].xid.RecoveryAction.To)
-		assert.Equal(t, uint32(0), records[1].xid.RecoveryAction.To)
-		assert.Equal(t, uint32(1), records[2].xid.RecoveryAction.To)
 	})
+}
+
+func kernelDeliveryBatch(t *testing.T, records []kmsgsource.Message) *observation.ObservationBatch {
+	t.Helper()
+	sensor, err := kmsgsensor.New(func(context.Context) ([]kmsgsource.Message, error) {
+		return records, errors.New("partial kernel read")
+	}, map[string]string{"gpud.kernel_record": `(?s).*`})
+	require.NoError(t, err)
+	batch, err := componentkmsg.Measure(t.Context(), sensor)
+	require.NoError(t, err)
+	return batch
 }

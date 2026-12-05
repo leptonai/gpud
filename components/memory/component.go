@@ -54,7 +54,7 @@ type component struct {
 	availableThresholdBytes uint64
 
 	eventBucket eventstore.Bucket
-	stopKernel  func()
+	kmsgSyncer  *kmsg.Syncer
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -90,15 +90,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.stopKernel, err = c.observeKernel(gpudInstance.KernelStream().Subscribe, createMatchFunc(), eventstore.DedupPolicy{})
-			} else {
-				var syncer *kmsg.Syncer
-				syncer, err = kmsg.NewSyncer(cctx, createMatchFunc(), c.eventBucket)
-				if err == nil {
-					c.stopKernel = syncer.Close
-				}
-			}
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, createMatchFunc(), c.eventBucket)
 			if err != nil {
 				ccancel()
 				return nil, err
@@ -162,8 +154,8 @@ func (c *component) Close() error {
 
 	c.cancel()
 
-	if c.stopKernel != nil {
-		c.stopKernel()
+	if c.kmsgSyncer != nil {
+		c.kmsgSyncer.Close()
 	}
 	if c.eventBucket != nil {
 		c.eventBucket.Close()

@@ -20,6 +20,7 @@ import (
 	"github.com/leptonai/gpud/pkg/disk"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkgfile "github.com/leptonai/gpud/pkg/file"
+	"github.com/leptonai/gpud/pkg/kmsg"
 	pkgnfschecker "github.com/leptonai/gpud/pkg/nfs-checker"
 )
 
@@ -102,11 +103,20 @@ func (m *mockEventBucket) Close() {
 	m.Called()
 }
 
-// MockKmsgSyncer implements a mock for kernel event subscription's Close method
+// MockKmsgSyncer implements a mock for kmsg.Syncer's Close method
+type MockKmsgSyncer struct {
+	mock.Mock
+	kmsg.Syncer // Embed Syncer if it has other methods needed, or define them
+}
+
+func (m *MockKmsgSyncer) Close() error {
+	args := m.Called()
+	return args.Error(0)
+}
 
 // createTestComponent creates a test component with the given mount points and targets
 func createTestComponent(ctx context.Context, mountPoints, mountTargets []string) *component {
-	gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+	gpudInstance := &components.GPUdInstance{
 		RootCtx:      ctx,
 		MountPoints:  mountPoints,
 		MountTargets: mountTargets,
@@ -673,7 +683,7 @@ func TestMetricsTracking(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	comp, err := New(&components.GPUdInstance{ExperimentalHealthValidation: true,
+	comp, err := New(&components.GPUdInstance{
 		RootCtx: context.Background(),
 	})
 	assert.NoError(t, err)
@@ -1309,6 +1319,8 @@ func TestNFSPartitionsErrorRetry(t *testing.T) {
 			return disk.Partitions{mockNFSPartition}, nil
 		}
 
+		require.Equal(t, apiv1.HealthStateTypeDegraded, c.Check().HealthStateType())
+		require.Equal(t, 1, callCount, "retry on the next health check, not within this check")
 		c.Check()
 
 		c.lastMu.RLock()
@@ -1762,7 +1774,7 @@ func TestNewComponentMoreCases(t *testing.T) {
 	mountPoints := []string{"/mnt/data1", "/mnt/data2"}
 	mountTargets := []string{"/mnt/target1", "/mnt/target2"}
 
-	gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+	gpudInstance := &components.GPUdInstance{
 		RootCtx:      ctx,
 		MountPoints:  mountPoints,
 		MountTargets: mountTargets,
@@ -1800,7 +1812,7 @@ func TestNew_EventStoreHandling(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("eventStoreIsNil", func(t *testing.T) {
-		gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+		gpudInstance := &components.GPUdInstance{
 			RootCtx:    ctx,
 			EventStore: nil, // Explicitly nil
 		}
@@ -1813,7 +1825,7 @@ func TestNew_EventStoreHandling(t *testing.T) {
 		diskComp, ok := comp.(*component)
 		require.True(t, ok)
 		assert.Nil(t, diskComp.eventBucket, "eventBucket should be nil if EventStore is nil")
-		assert.Nil(t, diskComp.stopKernel, "kmsgSyncer should be nil if EventStore is nil")
+		assert.Nil(t, diskComp.kmsgSyncer, "kmsgSyncer should be nil if EventStore is nil")
 	})
 
 	t.Run("eventStoreBucketSuccess", func(t *testing.T) {
@@ -1825,7 +1837,7 @@ func TestNew_EventStoreHandling(t *testing.T) {
 		// The bucket's Close method will be called when the component is closed
 		mockBucket.On("Close").Return()
 
-		gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+		gpudInstance := &components.GPUdInstance{
 			RootCtx:    ctx,
 			EventStore: mockEventStore,
 		}
@@ -1847,7 +1859,7 @@ func TestNew_EventStoreHandling(t *testing.T) {
 
 		// kmsgSyncer is only created on Linux when running as root
 		if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-			assert.Nil(t, diskComp.stopKernel, "kmsgSyncer should be nil when not on Linux as root")
+			assert.Nil(t, diskComp.kmsgSyncer, "kmsgSyncer should be nil when not on Linux as root")
 		}
 	})
 
@@ -1858,7 +1870,7 @@ func TestNew_EventStoreHandling(t *testing.T) {
 		// Set up the mock to return an error
 		mockEventStore.On("Bucket", Name).Return(nil, expectedErr)
 
-		gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+		gpudInstance := &components.GPUdInstance{
 			RootCtx:    ctx,
 			EventStore: mockEventStore,
 		}
@@ -1870,9 +1882,9 @@ func TestNew_EventStoreHandling(t *testing.T) {
 		mockEventStore.AssertCalled(t, "Bucket", Name)
 	})
 
-	// Note: Testing the kernel subscription success/failure path requires runtime.GOOS == "linux"
+	// Note: Testing kmsg.NewSyncer success/failure path requires runtime.GOOS == "linux"
 	// and os.Geteuid() == 0, which is hard to control portably in tests without
-	// modifying the source code for dependency injection of the kernel subscription itself or os.Geteuid.
+	// modifying the source code for dependency injection of kmsg.NewSyncer itself or os.Geteuid.
 	// The coverage for those lines might be 0 if tests are not run in such an environment.
 }
 
@@ -1963,7 +1975,7 @@ func TestComponentClose_EventHandling(t *testing.T) {
 			},
 			freeSpaceThresholdBytesDegraded: defaultFreeSpaceThresholdBytesDegraded,
 			eventBucket:                     mockBucket,
-			stopKernel:                      nil, // Changed from an inactive subscription to nil to avoid panic
+			kmsgSyncer:                      nil, // Changed from &kmsg.Syncer{} to nil to avoid panic
 		}
 
 		err := c.Close()
@@ -1990,7 +2002,7 @@ func TestComponentClose_EventHandling(t *testing.T) {
 			},
 			freeSpaceThresholdBytesDegraded: defaultFreeSpaceThresholdBytesDegraded,
 			eventBucket:                     nil,
-			stopKernel:                      nil, // Changed from an inactive subscription to nil to avoid panic
+			kmsgSyncer:                      nil, // Changed from &kmsg.Syncer{} to nil to avoid panic
 		}
 
 		err := c.Close()
@@ -2213,6 +2225,31 @@ func TestComponent_StatTimedOut_ConsecutiveFailures(t *testing.T) {
 	require.NotNil(t, cr)
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.health)
 	assert.Equal(t, "ok", cr.reason)
+}
+
+func TestNFSUsageRecoversAfterIdentityErrors(t *testing.T) {
+	c := createTestComponent(t.Context(), nil, nil)
+	t.Cleanup(func() { _ = c.Close() })
+	c.getGroupConfigsFunc = func() pkgnfschecker.Configs {
+		return pkgnfschecker.Configs{{VolumePath: "/tools"}}
+	}
+	c.getBlockDevicesFunc = func(context.Context) (disk.BlockDevices, error) {
+		return disk.BlockDevices{{Name: "disk", Type: "disk"}}, nil
+	}
+	c.getExt4PartitionsFunc = func(context.Context) (disk.Partitions, error) { return nil, nil }
+	part := disk.Partition{MountPoint: "/tools", Fstype: "nfs", Device: "server:/export", StatError: "filesystem identity changed"}
+	c.getNFSPartitionsFunc = func(context.Context) (disk.Partitions, error) { return disk.Partitions{part}, nil }
+	cr := runChecks(c, nfsStatTimeoutConsecutiveThreshold)
+	require.Equal(t, apiv1.HealthStateTypeDegraded, cr.health)
+	require.Contains(t, cr.reason, part.StatError)
+
+	part.StatError = ""
+	part.Mounted = true
+	part.Usage = &disk.Usage{TotalBytes: 100, FreeBytes: 75, UsedBytes: 25}
+	cr = runChecks(c, 1)
+	require.Equal(t, apiv1.HealthStateTypeHealthy, cr.health)
+	require.Equal(t, "ok", cr.reason)
+	require.Equal(t, disk.Partitions{part}, cr.NFSPartitions)
 }
 
 // TestComponent_StatTimedOut_False_HealthyState tests that the component health state remains healthy when StatTimedOut=false
@@ -2721,7 +2758,7 @@ func TestComponent_LookbackPeriodUsage(t *testing.T) {
 	customLookbackPeriod := 6 * time.Hour
 
 	// Create GPUd instance with mock event store
-	gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+	gpudInstance := &components.GPUdInstance{
 		RootCtx:          ctx,
 		EventStore:       mockEventStore,
 		RebootEventStore: mockRebootStore,
@@ -3042,7 +3079,7 @@ func TestComponentWithMountPointFiltering(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("filters provider-specific mount points", func(t *testing.T) {
-		gpudInstance := &components.GPUdInstance{ExperimentalHealthValidation: true,
+		gpudInstance := &components.GPUdInstance{
 			RootCtx: ctx,
 		}
 

@@ -23,6 +23,11 @@ import (
 )
 
 func Command(cliContext *cli.Context) (retErr error) {
+	token, err := common.ConsumeEnrollmentToken(cliContext)
+	if err != nil {
+		return err
+	}
+
 	logLevel := cliContext.String("log-level")
 	logFile := cliContext.String("log-file")
 	zapLvl, err := log.ParseLogLevel(logLevel)
@@ -43,7 +48,6 @@ func Command(cliContext *cli.Context) (retErr error) {
 	}
 
 	gpuCountStr := cliContext.String("gpu-count")
-	token := cliContext.String("token")
 
 	var nodeLabels map[string]string
 	if cliContext.IsSet("node-labels") {
@@ -132,7 +136,11 @@ func Command(cliContext *cli.Context) (retErr error) {
 	// The env file contains runtime options, including the experimental collector flag.
 	// Session credentials are stored in the persistent state file, not the systemd env file.
 
-	if err := systemdInit(endpoint, dataDir, dbInMemory, cliContext.Bool("experimental-health-validation"), cliContext.String("session-protocol")); err != nil {
+	opts := systemd.EnvOptions{
+		DBInMemory:                   dbInMemory,
+		ExperimentalHealthValidation: cliContext.Bool("experimental-health-validation"),
+	}
+	if err := systemdInit(endpoint, dataDir, opts, cliContext.String("session-protocol")); err != nil {
 		return err
 	}
 	log.Logger.Debugw("successfully started systemd init")
@@ -180,11 +188,11 @@ func recordLoginSuccessState(ctx context.Context, dataDir string) error {
 	return nil
 }
 
-func systemdInit(endpoint string, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+func systemdInit(endpoint string, dataDir string, opts systemd.EnvOptions, sessionProtocol ...string) error {
 	// Always create/overwrite env file (consistent with v0.8.0 behavior).
 	// IMPORTANT: The --token flag is NEVER written to the env file.
 	// Runtime options include the selected collector mode.
-	if err := systemd.CreateDefaultEnvFile(endpoint, dataDir, dbInMemory, experimentalHealthValidation, sessionProtocol...); err != nil {
+	if err := systemd.CreateDefaultEnvFileWithOptions(endpoint, dataDir, opts, sessionProtocol...); err != nil {
 		return err
 	}
 	systemdUnitFileData := systemd.GPUdServiceUnitFileContents()

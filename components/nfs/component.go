@@ -18,7 +18,6 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/disk"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
@@ -35,6 +34,10 @@ const Name = "nfs"
 const defaultLookbackPeriod = 3 * 24 * time.Hour
 
 var _ components.Component = &component{}
+
+type kmsgSyncerCloser interface {
+	Close()
+}
 
 type component struct {
 	ctx    context.Context
@@ -59,14 +62,17 @@ type component struct {
 	// detection path. Nil when no EventStore is configured (e.g., in unit
 	// tests that exercise only the prober path).
 	eventBucket eventstore.Bucket
-	// stopKernel releases the event observation subscription, created when
+	// kmsgSyncer streams kernel messages into eventBucket; only created when
 	// running as root on Linux.
-	stopKernel func()
+	kmsgSyncer kmsgSyncerCloser
 	// rebootEventStore excludes messages from earlier boots. A reboot resets
 	// client state, but its history does not justify a repair recommendation.
 	rebootEventStore pkghost.RebootEventStore
 	// lookbackPeriod controls how far back to query NFS kernel messages.
 	lookbackPeriod time.Duration
+
+	recoveryRunner pkgnfschecker.RecoveryRunner
+	recoverNFS     func(context.Context, pkgnfschecker.RecoveryRequest) error
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -74,20 +80,20 @@ type component struct {
 
 // New creates the NFS component.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
-	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), gpudInstance.KernelStream().Subscribe)
+	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), gpudInstance.NewKernelSyncer)
 }
 
 // newComponent is the testable constructor. It accepts the runtime OS, the
-// effective UID, and a kernel observation subscription so tests can exercise the
+// effective UID, and a kmsg syncer factory so tests can exercise the
 // EventStore wiring without privileged kernel access.
 func newComponent(
 	gpudInstance *components.GPUdInstance,
 	goos string,
 	euid int,
-	observeKernel componentkmsg.Observer,
+	newKmsgSyncerFunc func(ctx context.Context, matchFunc kmsg.MatchFunc, eventBucket eventstore.Bucket, opts ...kmsg.OpOption) (*kmsg.Syncer, error),
 ) (components.Component, error) {
-	if observeKernel == nil {
-		observeKernel = gpudInstance.KernelStream().Subscribe
+	if newKmsgSyncerFunc == nil {
+		newKmsgSyncerFunc = gpudInstance.NewKernelSyncer
 	}
 
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
@@ -146,19 +152,19 @@ func newComponent(
 
 		// Only sync kmsg on Linux as root — /dev/kmsg is privileged.
 		if goos == "linux" && euid == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.stopKernel, err = c.observeKernel(observeKernel, Match, eventstore.DedupPolicy{Window: 5 * time.Minute})
-			} else {
-				var syncer *kmsg.Syncer
-				syncer, err = kmsg.NewSyncer(cctx, Match, c.eventBucket, kmsg.WithCacheKeyTruncateSeconds(300))
-				if err == nil {
-					c.stopKernel = syncer.Close
-				}
-			}
+			syncer, err := newKmsgSyncerFunc(
+				cctx,
+				Match,
+				c.eventBucket,
+				// Coalesce repeated kmsg lines (e.g., bursty writeback stacks)
+				// within a 5-minute window to keep the event store bounded.
+				kmsg.WithCacheKeyTruncateSeconds(300),
+			)
 			if err != nil {
 				ccancel()
 				return nil, err
 			}
+			c.kmsgSyncer = syncer
 		}
 	}
 
@@ -234,8 +240,8 @@ func (c *component) Close() error {
 
 	c.cancel()
 
-	if c.stopKernel != nil {
-		c.stopKernel()
+	if c.kmsgSyncer != nil {
+		c.kmsgSyncer.Close()
 	}
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
@@ -257,10 +263,18 @@ func (c *component) Check() components.CheckResult {
 		c.lastMu.Unlock()
 	}()
 
-	// Check kernel messages before probing: open()/write() can block on an
+	// A kernel OK or manual reset must not bypass a worker still blocked in I/O.
+	if c.recoveryRunner.IsRunning() {
+		cr.health = apiv1.HealthStateTypeDegraded
+		cr.reason = "previous NFS recovery probe is still running"
+		return cr
+	}
+
+	// Check kernel messages before ordinary probing: open()/write() can block on an
 	// unavailable NFS mount. These signals do not prove a persistent client
 	// hang or local hardware failure. A client reboot cannot fix a server or
 	// network outage, so report Degraded without recommending node repair.
+	// Server warnings may be revalidated only by the bounded recovery worker.
 	if c.eventBucket != nil {
 		evs, err := c.eventBucket.Get(c.ctx, cr.ts.Add(-c.lookbackPeriod))
 		if err != nil {
@@ -288,6 +302,7 @@ func (c *component) Check() components.CheckResult {
 				if len(hangEvents) > 0 {
 					cr.health = apiv1.HealthStateTypeDegraded
 					cr.reason = hangReason
+					c.checkRecovery(cr, hangEvents, evs)
 					return cr
 				}
 				// With no qualifying messages after the latest reboot, use

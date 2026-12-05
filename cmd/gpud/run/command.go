@@ -78,6 +78,11 @@ func requireNVIDIADriver() error {
 var ensureNVIDIADriver = requireNVIDIADriver
 
 func Command(cliContext *cli.Context) error {
+	controlPlaneLoginRegistrationToken, err := common.ConsumeEnrollmentToken(cliContext)
+	if err != nil {
+		return err
+	}
+
 	logLevel := cliContext.String("log-level")
 	logFile := cliContext.String("log-file")
 	zapLvl, err := log.ParseLogLevel(logLevel)
@@ -128,11 +133,6 @@ func Command(cliContext *cli.Context) error {
 	// Optional overrides for control plane connectivity
 	controlPlaneEndpoint := cliContext.String("endpoint")
 
-	// Represents the machine registration login token.
-	// This is the token that GPUd sends to the control plane to register the machine.
-	// This is NOT the token that GPUd uses for session authentication.
-	controlPlaneLoginRegistrationToken := cliContext.String("token")
-
 	machineIDForOverride := cliContext.String("machine-id")
 	shouldOverwriteMachineID := cliContext.Bool("machine-id-overwrite")
 	refreshSessionToken := cliContext.Bool("refresh-session-token")
@@ -162,9 +162,11 @@ func Command(cliContext *cli.Context) error {
 			RefreshSessionToken: refreshSessionToken,
 			DataDir:             dataDir,
 
-			GPUCount:   gpuCountStr,
-			Region:     cliContext.String("region"),
-			Containerd: containerdConfig,
+			GPUCount:          gpuCountStr,
+			Region:            cliContext.String("region"),
+			InstanceID:        cliContext.String("instance-id"),
+			RecoveryTokenFile: cliContext.String("recovery-token-file"),
+			Containerd:        containerdConfig,
 		}
 
 		// on successful login, we persist the session token in the metadata for future re-use

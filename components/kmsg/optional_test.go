@@ -43,23 +43,22 @@ func TestComponentsSelectKernelCollector(t *testing.T) {
 				mockey.PatchConvey("only the selected source is opened", t, func() {
 					mockey.Mock(os.Geteuid).Return(0).Build()
 					legacyErr, sensorErr := errors.New("legacy collector"), errors.New("sensor collector")
-					syncer := mockey.Mock(legacy.NewSyncer).Return(nil, legacyErr).Build()
 					watcher := mockey.Mock(legacy.NewWatcher).Return(nil, legacyErr).Build()
 					sensor := mockey.Mock((*componentkmsg.Stream).Subscribe).Return(nil, sensorErr).Build()
 					c, err := newComponent(&components.GPUdInstance{RootCtx: t.Context(), EventStore: store, ExperimentalHealthValidation: enabled})
 					if name == "nfs" && runtime.GOOS != "linux" {
 						require.NoError(t, err)
 						require.NoError(t, c.Close())
-						require.Zero(t, syncer.Times()+watcher.Times()+sensor.Times())
+						require.Zero(t, watcher.Times()+sensor.Times())
 						return
 					}
 					if enabled {
 						require.ErrorIs(t, err, sensorErr)
 						require.Equal(t, 1, sensor.Times())
-						require.Zero(t, syncer.Times()+watcher.Times())
+						require.Zero(t, watcher.Times())
 					} else {
 						require.ErrorIs(t, err, legacyErr)
-						require.Equal(t, 1, syncer.Times()+watcher.Times())
+						require.Equal(t, 1, watcher.Times())
 						require.Zero(t, sensor.Times())
 					}
 				})

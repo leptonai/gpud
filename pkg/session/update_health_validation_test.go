@@ -19,9 +19,9 @@ func TestUpdatePreservesExperimentalHealthValidation(t *testing.T) {
 				mockey.Mock(systemd.IsActive).Return(true, nil).Build()
 				captured := errors.New("captured environment")
 				calls := 0
-				mockey.Mock(gpudsystemd.CreateDefaultEnvFile).To(func(_, _ string, _ bool, actual bool, _ ...string) error {
+				mockey.Mock(gpudsystemd.CreateDefaultEnvFileWithOptions).To(func(_, _ string, opts gpudsystemd.EnvOptions, _ ...string) error {
 					calls++
-					require.Equal(t, enabled, actual)
+					require.Equal(t, enabled, opts.ExperimentalHealthValidation)
 					return captured
 				}).Build()
 				s := &Session{enableAutoUpdate: true, experimentalHealthValidation: enabled}

@@ -16,7 +16,7 @@ func TestInfiniBandCollectorSelection(t *testing.T) {
 			comp, err := New(&components.GPUdInstance{RootCtx: t.Context(), ExperimentalHealthValidation: enabled, NVIDIAToolOverwrites: configcommon.ToolOverwrites{InfinibandClassRootDir: testClassDir}})
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, comp.Close()) })
-			devices, err := comp.(*component).getClassDevicesFunc(t.Context())
+			devices, err := comp.(*component).getClassDevicesFunc(nil)
 			require.NoError(t, err)
 			ethernet := 0
 			ib := 0

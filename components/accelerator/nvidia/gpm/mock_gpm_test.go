@@ -59,6 +59,10 @@ type customMockNVMLInstanceGPM struct {
 func (m *customMockNVMLInstanceGPM) Devices() map[string]device.Device { return m.devs }
 func (m *customMockNVMLInstanceGPM) FabricManagerSupported() bool      { return true }
 func (m *customMockNVMLInstanceGPM) FabricStateSupported() bool        { return false }
+func (m *customMockNVMLInstanceGPM) Capabilities() nvidiaproduct.Capabilities {
+	// This fixture does not model capability-gated behavior.
+	return nvidiaproduct.Capabilities{}
+}
 func (m *customMockNVMLInstanceGPM) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return nvidiaproduct.MemoryErrorManagementCapabilities{}
 }
@@ -150,6 +154,10 @@ type mockNVMLInstanceWithInitErrorGPM struct {
 func (m *mockNVMLInstanceWithInitErrorGPM) Devices() map[string]device.Device { return m.devs }
 func (m *mockNVMLInstanceWithInitErrorGPM) FabricManagerSupported() bool      { return true }
 func (m *mockNVMLInstanceWithInitErrorGPM) FabricStateSupported() bool        { return false }
+func (m *mockNVMLInstanceWithInitErrorGPM) Capabilities() nvidiaproduct.Capabilities {
+	// This fixture does not model capability-gated behavior.
+	return nvidiaproduct.Capabilities{}
+}
 func (m *mockNVMLInstanceWithInitErrorGPM) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return nvidiaproduct.MemoryErrorManagementCapabilities{}
 }
@@ -1422,7 +1430,12 @@ func TestGetGPMMetrics_MetricsCountMismatch(t *testing.T) {
 		mockey.Mock(nvml.GpmSampleAlloc).To(func() (nvml.GpmSample, nvml.Return) {
 			return mockSample, nvml.SUCCESS
 		}).Build()
-		// The NVML array capacity exceeds the selected metric count.
+		// The condition in code checks:
+		// if len(gpmMetric.Metrics) == len(metricIDs) { return error }
+		// gpmMetric.Metrics is a [210]GpmMetric array, len is always 210
+		// So for 210 metric IDs, this condition would be true
+		// But we can't pass 210 (max is 98), so this error path may not be reachable
+		// We still test the normal case where len(gpmMetric.Metrics) = 210 != len(metricIDs)
 		mockey.Mock(nvml.GpmMetricsGet).To(func(metricsGet *nvml.GpmMetricsGetType) nvml.Return {
 			metricsGet.Metrics[0].Value = 80.0
 			return nvml.SUCCESS

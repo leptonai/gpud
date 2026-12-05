@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	apiv1 "github.com/leptonai/gpud/api/v1"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
 func TestKernelSensorFixture(t *testing.T) {
@@ -120,7 +120,7 @@ func newKernelTestSensor(read func(context.Context) ([]kmsgsource.Message, error
 func kernelTestRecord(sequence int64, body string) kmsgsource.Message {
 	return kmsgsource.Message{BootID: "boot-a", Sequence: sequence, Timestamp: time.Unix(1700000000, 0), Priority: 6, Body: body}
 }
-func kernelTestMessages(ctx context.Context, sensor collect.Sensor) ([]apiv1.KernelMessage, error) {
+func kernelTestMessages(ctx context.Context, sensor collect.Sensor) ([]rawkmsg.Message, error) {
 	batch, err := Measure(ctx, sensor)
 	if err != nil {
 		return nil, err

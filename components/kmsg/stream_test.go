@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	apiv1 "github.com/leptonai/gpud/api/v1"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
 type kernelFixture struct {
@@ -39,17 +39,17 @@ func (s *kernelFixture) instance(t *testing.T) *Stream {
 	require.NoError(t, err)
 	return &Stream{ctx: t.Context(), cycle: &sensorCycle{sensor: sensor, close: func() error { s.closes.Add(1); return nil }}}
 }
-func receiveKernel(t *testing.T, ch <-chan apiv1.KernelMessage) apiv1.KernelMessage {
+func receiveKernel(t *testing.T, ch <-chan rawkmsg.Message) rawkmsg.Message {
 	t.Helper()
 	select {
 	case record := <-ch:
 		return record
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for component observation")
-		return apiv1.KernelMessage{}
+		return rawkmsg.Message{}
 	}
 }
-func kernelConsumer(t *testing.T, ch chan<- apiv1.KernelMessage) func(context.Context, *observation.ObservationBatch) {
+func kernelConsumer(t *testing.T, ch chan<- rawkmsg.Message) func(context.Context, *observation.ObservationBatch) {
 	return func(ctx context.Context, batch *observation.ObservationBatch) {
 		records, err := Messages(batch)
 		assert.NoError(t, err)
@@ -67,7 +67,7 @@ func TestSubscribeIndependentComponents(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
 	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(0, "same"), kernelTestRecord(1, "same")}}
 	g := source.instance(t)
-	slow, fast := make(chan apiv1.KernelMessage, 1), make(chan apiv1.KernelMessage, 8)
+	slow, fast := make(chan rawkmsg.Message, 1), make(chan rawkmsg.Message, 8)
 	stopSlow, err := g.Subscribe(t.Context(), kernelConsumer(t, slow), nil)
 	require.NoError(t, err)
 	t.Cleanup(stopSlow)
@@ -91,7 +91,7 @@ func TestSubscribeIndependentComponents(t *testing.T) {
 		t.Fatal("stop blocked on component delivery")
 	}
 	assert.Zero(t, source.closes.Load())
-	late := make(chan apiv1.KernelMessage, 8)
+	late := make(chan rawkmsg.Message, 8)
 	stopLate, err := g.Subscribe(t.Context(), kernelConsumer(t, late), nil)
 	require.NoError(t, err)
 	t.Cleanup(stopLate)
@@ -113,7 +113,7 @@ func TestSubscribeSharesPartialFailures(t *testing.T) {
 	g := source.instance(t)
 	// Block the first callback until both subscriptions have acquired the source.
 	release := make(chan struct{})
-	received := make(chan apiv1.KernelMessage, 2)
+	received := make(chan rawkmsg.Message, 2)
 	consume := func(ctx context.Context, batch *observation.ObservationBatch) {
 		select {
 		case <-release:
@@ -203,7 +203,7 @@ func TestSubscribeContinuesAfterOverrun(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
 	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(4, "retained")}, err: syscall.EPIPE}
 	g := source.instance(t)
-	first, second := make(chan apiv1.KernelMessage, 8), make(chan apiv1.KernelMessage, 8)
+	first, second := make(chan rawkmsg.Message, 8), make(chan rawkmsg.Message, 8)
 	stop1, err := g.Subscribe(t.Context(), kernelConsumer(t, first), nil)
 	require.NoError(t, err)
 	t.Cleanup(stop1)

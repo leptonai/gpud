@@ -13,6 +13,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
 func TestKernelRecoverySequenceSurvivesScanAndStorage(t *testing.T) {
@@ -22,10 +23,10 @@ func TestKernelRecoverySequenceSurvivesScanAndStorage(t *testing.T) {
 				c, _ := newTestComponentWithNVSentinel(t, nil)
 				c.nvmlInstance = createMockNVMLInstance()
 				at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-				messages := make([]apiv1.KernelMessage, len(actions))
+				messages := make([]rawkmsg.Message, len(actions))
 				from := 0
 				for i, to := range actions {
-					messages[i] = apiv1.KernelMessage{
+					messages[i] = rawkmsg.Message{
 						BootID: "boot", SequenceNumber: i + 1, Timestamp: metav1.NewTime(at),
 						Message: fmt.Sprintf("NVRM: Xid (PCI:0000:01:00): 154, GPU recovery action changed from 0x%x (previous) to 0x%x (next)", from, to),
 					}
@@ -34,7 +35,8 @@ func TestKernelRecoverySequenceSurvivesScanAndStorage(t *testing.T) {
 				if reverse {
 					slices.Reverse(messages)
 				}
-				c.readAllKmsg = kernelReaderForTest(func(context.Context) ([]apiv1.KernelMessage, error) { return messages, nil })
+				c.experimentalHealthValidation = true
+				c.readAllKmsg = func(context.Context) ([]rawkmsg.Message, error) { return messages, nil }
 				expected := apiv1.HealthStateTypeHealthy
 				switch actions[len(actions)-1] {
 				case 2:
@@ -43,8 +45,8 @@ func TestKernelRecoverySequenceSurvivesScanAndStorage(t *testing.T) {
 					expected = apiv1.HealthStateTypeDegraded
 				}
 				assert.Equal(t, expected, c.Check().HealthStateType(), "scan must use kernel order")
-				ch := make(chan apiv1.KernelMessage, len(messages))
-				go c.startKernelTest(ch, time.Hour)
+				ch := make(chan rawkmsg.Message, len(messages))
+				go c.start(ch, time.Hour)
 				for _, message := range messages {
 					ch <- message
 				}
@@ -80,7 +82,7 @@ func TestRecoveryAmbiguousOrderCannotInferAChain(t *testing.T) {
 				if reverse {
 					slices.Reverse(events)
 				}
-				state := evolveHealthyState(events, nil, DefaultRebootThreshold)
+				state := evolveHealthyStateWithThresholds(events, nil, DefaultRebootThreshold, GetDefaultThresholds(), true)
 				assert.Contains(t, state.Reason, "Drain and Reset", "a matching From/To pair does not prove chronology")
 			})
 		}
@@ -94,7 +96,7 @@ func TestRecoverySequenceDoesNotCrossBoots(t *testing.T) {
 	request.ExtraInfo[eventKeyKmsgSequence], none.ExtraInfo[eventKeyKmsgSequence] = "1", "100"
 	request.ExtraInfo["kmsg_boot_id"], none.ExtraInfo["kmsg_boot_id"] = "new-boot", "old-boot"
 	for _, events := range []eventstore.Events{{request, none}, {none, request}} {
-		state := evolveHealthyState(events, nil, DefaultRebootThreshold)
+		state := evolveHealthyStateWithThresholds(events, nil, DefaultRebootThreshold, GetDefaultThresholds(), true)
 		require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
 	}
 }
@@ -102,23 +104,25 @@ func TestRecoverySequenceDoesNotCrossBoots(t *testing.T) {
 func TestKernelRecoveryReplayBeforeBootIdentityWasStored(t *testing.T) {
 	first, _ := newTestComponentWithNVSentinel(t, nil)
 	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-	request := apiv1.KernelMessage{
+	request := rawkmsg.Message{
 		SequenceNumber: 1, Timestamp: metav1.NewTime(at),
 		Message: recoveryLine("0000:01:00", "0x2 (OS Reboot)"),
 	}
-	input := make(chan apiv1.KernelMessage, 1)
-	go first.startKernelTest(input, time.Hour)
+	input := make(chan rawkmsg.Message, 1)
+	go first.start(input, time.Hour)
 	input <- request
 	original := waitForRecoveryBatch(t, first, at.Add(-time.Second), 1)[0]
 	delete(original.ExtraInfo, eventKeyKmsgBootID)
 
 	upgraded, _ := newTestComponentWithNVSentinel(t, nil)
 	require.NoError(t, upgraded.eventBucket.Insert(t.Context(), original))
-	replay := make(chan apiv1.KernelMessage, 2)
-	go upgraded.startKernelTest(replay, time.Hour)
+	replay := make(chan rawkmsg.Message, 2)
+	upgraded.experimentalHealthValidation = true
+	go upgraded.start(replay, time.Hour)
+	request.BootID = "boot"
 	replay <- request
-	replay <- apiv1.KernelMessage{
-		SequenceNumber: 2, Timestamp: metav1.NewTime(at),
+	replay <- rawkmsg.Message{
+		BootID: "boot", SequenceNumber: 2, Timestamp: metav1.NewTime(at),
 		Message: recoveryLine("0000:01:00", "0x0 (None)"),
 	}
 	require.Eventually(t, func() bool {

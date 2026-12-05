@@ -2,10 +2,8 @@ package class
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io/fs"
-	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,13 +18,11 @@ import (
 )
 
 func TestReaderFixtureCompatibility(t *testing.T) {
-	devices, err := New("testdata/sys-class-infiniband-h100.0").Read(t.Context())
+	const root = "testdata/sys-class-infiniband-h100.0"
+	devices, err := New(root).Read(t.Context())
 	require.NoError(t, err)
-	// Captured from GPUd's old collector before replacing its sysfs parser.
-	expected, err := os.ReadFile("testdata/devices-h100.json")
+	previous, err := LoadDevices(root)
 	require.NoError(t, err)
-	var previous Devices
-	require.NoError(t, json.Unmarshal(expected, &previous))
 	for i := range previous {
 		ports := make([]Port, 0, len(previous[i].Ports))
 		for _, port := range previous[i].Ports {
@@ -36,11 +32,7 @@ func TestReaderFixtureCompatibility(t *testing.T) {
 		}
 		previous[i].Ports = ports
 	}
-	expected, err = json.Marshal(previous)
-	require.NoError(t, err)
-	actual, err := json.Marshal(devices)
-	require.NoError(t, err)
-	assert.JSONEq(t, string(expected), string(actual))
+	assert.Equal(t, previous, devices)
 }
 
 func portFiles() fstest.MapFS {
@@ -54,7 +46,7 @@ func portFiles() fstest.MapFS {
 }
 
 func readerFor(files fs.FS, excluded ...string) *Reader {
-	return &Reader{sensor: ibsensor.New(ibsource.New(files, excluded...))}
+	return &Reader{sensor: ibsensor.New(ibsource.New(files, ibsource.WithExcludedDevices(excluded...)))}
 }
 
 func TestReaderOptionalCounters(t *testing.T) {

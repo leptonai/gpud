@@ -25,14 +25,13 @@ func TestKernelSensorShimPreservesMultirecordOOM(t *testing.T) {
 	bucket, err := store.Bucket(Name)
 	require.NoError(t, err)
 	defer bucket.Close()
-	c := &component{ctx: t.Context(), eventBucket: bucket}
+
 	var consume func(context.Context, *observation.ObservationBatch)
-	stop, err := c.observeKernel(func(_ context.Context, callback func(context.Context, *observation.ObservationBatch), _ func()) (func(), error) {
+	syncer, err := componentkmsg.NewSyncer(t.Context(), bucket, func(_ context.Context, callback func(context.Context, *observation.ObservationBatch), _ func()) (func(), error) {
 		consume = callback
 		return func() {}, nil
-	}, createMatchFunc(), eventstore.DedupPolicy{})
+	}, createMatchFunc())
 	require.NoError(t, err)
-	defer stop()
 	var input []kmsgsource.Message
 	sensor, err := kmsgsensor.New(func(context.Context) ([]kmsgsource.Message, error) { return input, nil }, map[string]string{"gpud.kernel_record": `(?s).*`})
 	require.NoError(t, err)
@@ -49,6 +48,7 @@ func TestKernelSensorShimPreservesMultirecordOOM(t *testing.T) {
 		require.NoError(t, err)
 		consume(t.Context(), batch)
 	}
+	syncer.Close()
 	events, err := bucket.Get(t.Context(), time.Unix(0, 0))
 	require.NoError(t, err)
 	require.Len(t, events, 1)

@@ -8,7 +8,7 @@ import (
 	kmsgsignals "github.com/dsx-ai-factory/health-validation/collect/signals/kmsg"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	apiv1 "github.com/leptonai/gpud/api/v1"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
 type recordID struct {
@@ -18,13 +18,13 @@ type recordID struct {
 
 // Messages is the shared kernel-record shim for GPUd components.
 // It preserves encounter order and keeps partial data separate from failures.
-func Messages(batch *observation.ObservationBatch) ([]apiv1.KernelMessage, error) {
+func Messages(batch *observation.ObservationBatch) ([]rawkmsg.Message, error) {
 	if batch == nil {
 		return nil, fmt.Errorf("kmsg sensor returned no observation batch")
 	}
 	type entry struct {
 		id             recordID
-		message        apiv1.KernelMessage
+		message        rawkmsg.Message
 		body, priority bool
 	}
 	entries := make([]entry, 0, len(batch.Observations)/2)
@@ -50,7 +50,7 @@ func Messages(batch *observation.ObservationBatch) ([]apiv1.KernelMessage, error
 		if !found {
 			index = len(entries)
 			indexes[id] = index
-			entries = append(entries, entry{id: id, message: apiv1.KernelMessage{BootID: id.bootID, SequenceNumber: sequence, Timestamp: metav1.NewTime(reading.ObservedAt.AsTime())}})
+			entries = append(entries, entry{id: id, message: rawkmsg.Message{BootID: id.bootID, SequenceNumber: sequence, Timestamp: metav1.NewTime(reading.ObservedAt.AsTime())}})
 		}
 		record := &entries[index]
 		switch reading.SignalId {
@@ -70,7 +70,7 @@ func Messages(batch *observation.ObservationBatch) ([]apiv1.KernelMessage, error
 			return nil, fmt.Errorf("unexpected kmsg signal %q", reading.SignalId)
 		}
 	}
-	records := make([]apiv1.KernelMessage, 0, len(entries))
+	records := make([]rawkmsg.Message, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.body || !entry.priority {
 			resultErr = errors.Join(resultErr, fmt.Errorf("incomplete kmsg record %v", entry.id))

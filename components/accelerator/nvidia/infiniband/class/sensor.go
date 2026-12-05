@@ -42,7 +42,7 @@ func New(rootDir string, excludedDevices ...string) *Reader {
 		rootDir = DefaultRootDir
 	}
 	files := os.DirFS(rootDir)
-	return &Reader{sensor: ibsensor.New(ibsource.New(files, excludedDevices...))}
+	return &Reader{sensor: ibsensor.New(ibsource.New(files, ibsource.WithExcludedDevices(excludedDevices...)))}
 }
 
 // Read collects through the public sensor. Non-InfiniBand ports are omitted by

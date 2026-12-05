@@ -33,6 +33,10 @@ type customMockNVMLInstanceSXID struct {
 func (m *customMockNVMLInstanceSXID) Devices() map[string]device.Device { return m.devs }
 func (m *customMockNVMLInstanceSXID) FabricManagerSupported() bool      { return true }
 func (m *customMockNVMLInstanceSXID) FabricStateSupported() bool        { return false }
+func (m *customMockNVMLInstanceSXID) Capabilities() nvidiaproduct.Capabilities {
+	// This fixture does not model capability-gated behavior.
+	return nvidiaproduct.Capabilities{}
+}
 func (m *customMockNVMLInstanceSXID) GetMemoryErrorManagementCapabilities() nvidiaproduct.MemoryErrorManagementCapabilities {
 	return nvidiaproduct.MemoryErrorManagementCapabilities{}
 }
@@ -134,21 +138,6 @@ func (m *mockKmsgWatcherSXID) Close() error {
 		m.watchCh = nil
 	}
 	return m.closeErr
-}
-
-// kernelSubscriptionFixture implements kernel subscription for testing
-type kernelSubscriptionFixture struct {
-	watchCh    chan apiv1.KernelMessage
-	closeCalls int
-}
-
-func (m *kernelSubscriptionFixture) Close() error {
-	m.closeCalls++
-	if m.watchCh != nil {
-		close(m.watchCh)
-		m.watchCh = nil
-	}
-	return nil
 }
 
 // TestNew_WithMockey tests the New function using mockey for isolation.
@@ -442,7 +431,7 @@ func TestCheck_ReadKmsgError_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: func(ctx context.Context) ([]apiv1.KernelMessage, error) {
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
 				return nil, errors.New("failed to read kmsg: permission denied")
 			},
 		}
@@ -477,8 +466,8 @@ func TestCheck_WithSXidErrors_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: func(ctx context.Context) ([]apiv1.KernelMessage, error) {
-				return []apiv1.KernelMessage{
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
+				return []kmsg.Message{
 					{
 						Timestamp: metav1.NewTime(time.Now()),
 						Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal, Link 32 egress non-posted PRIV error (First)",
@@ -517,8 +506,8 @@ func TestCheck_NoSXidErrors_WithMockey(t *testing.T) {
 				return time.Now().UTC()
 			},
 			nvmlInstance: mockInst,
-			readAllKmsg: func(ctx context.Context) ([]apiv1.KernelMessage, error) {
-				return []apiv1.KernelMessage{
+			readAllKmsg: func(ctx context.Context) ([]kmsg.Message, error) {
+				return []kmsg.Message{
 					{
 						Timestamp: metav1.NewTime(time.Now()),
 						Message:   "some other kernel message that is not an SXID error",
@@ -616,17 +605,16 @@ func TestClose_WithMockey(t *testing.T) {
 		ctx := context.Background()
 		cctx, cancel := context.WithCancel(ctx)
 
-		mockWatcher := &kernelSubscriptionFixture{
-			watchCh: make(chan apiv1.KernelMessage),
+		mockWatcher := &mockKmsgWatcherSXID{
+			watchCh: make(chan kmsg.Message),
 		}
 		mockBucket := &mockEventBucketSXID{}
 
 		comp := &component{
-			ctx:            cctx,
-			cancel:         cancel,
-			kernelMessages: mockWatcher.watchCh,
-			stopKernel:     func() { _ = mockWatcher.Close() },
-			eventBucket:    mockBucket,
+			ctx:         cctx,
+			cancel:      cancel,
+			kmsgWatcher: mockWatcher,
+			eventBucket: mockBucket,
 		}
 
 		err := comp.Close()
@@ -668,10 +656,10 @@ func TestClose_NilComponents_WithMockey(t *testing.T) {
 		cctx, cancel := context.WithCancel(ctx)
 
 		comp := &component{
-			ctx:            cctx,
-			cancel:         cancel,
-			kernelMessages: nil,
-			eventBucket:    nil,
+			ctx:         cctx,
+			cancel:      cancel,
+			kmsgWatcher: nil,
+			eventBucket: nil,
 		}
 
 		err := comp.Close()
@@ -963,8 +951,8 @@ func TestStart_WithKmsgMessages_WithMockey(t *testing.T) {
 
 		mockBucket := &mockEventBucketSXID{}
 		mockReboot := &mockRebootEventStoreSXID{}
-		mockWatcher := &kernelSubscriptionFixture{
-			watchCh: make(chan apiv1.KernelMessage, 10),
+		mockWatcher := &mockKmsgWatcherSXID{
+			watchCh: make(chan kmsg.Message, 10),
 		}
 
 		comp := &component{
@@ -972,8 +960,7 @@ func TestStart_WithKmsgMessages_WithMockey(t *testing.T) {
 			cancel:           cancel,
 			eventBucket:      mockBucket,
 			rebootEventStore: mockReboot,
-			kernelMessages:   mockWatcher.watchCh,
-			stopKernel:       func() { _ = mockWatcher.Close() },
+			kmsgWatcher:      mockWatcher,
 			extraEventCh:     make(chan pendingEvent, 256),
 			getTimeNowFunc: func() time.Time {
 				return time.Now().UTC()
@@ -984,13 +971,13 @@ func TestStart_WithKmsgMessages_WithMockey(t *testing.T) {
 		go comp.start(mockWatcher.watchCh, 50*time.Millisecond)
 
 		// Send SXID message
-		mockWatcher.watchCh <- apiv1.KernelMessage{
+		mockWatcher.watchCh <- kmsg.Message{
 			Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal, Link 32 egress non-posted PRIV error (First)",
 			Timestamp: metav1.Time{Time: time.Now()},
 		}
 
 		// Send non-matching message
-		mockWatcher.watchCh <- apiv1.KernelMessage{
+		mockWatcher.watchCh <- kmsg.Message{
 			Message:   "some other non-matching message",
 			Timestamp: metav1.Time{Time: time.Now()},
 		}
@@ -1023,7 +1010,7 @@ func TestStart_WithExtraEvent_WithMockey(t *testing.T) {
 		}
 
 		// Start in background with a dummy channel
-		dummyCh := make(chan apiv1.KernelMessage)
+		dummyCh := make(chan kmsg.Message)
 		go comp.start(dummyCh, 50*time.Millisecond)
 
 		// Send an extra event
@@ -1062,7 +1049,7 @@ func TestStart_WithNilExtraEvent_WithMockey(t *testing.T) {
 		}
 
 		// Start in background with a dummy channel
-		dummyCh := make(chan apiv1.KernelMessage)
+		dummyCh := make(chan kmsg.Message)
 		go comp.start(dummyCh, 50*time.Millisecond)
 
 		// Send nil event - should be handled gracefully
@@ -1098,7 +1085,7 @@ func TestStart_InsertEventError_WithMockey(t *testing.T) {
 		}
 
 		// Start in background with a dummy channel
-		dummyCh := make(chan apiv1.KernelMessage)
+		dummyCh := make(chan kmsg.Message)
 		go comp.start(dummyCh, 50*time.Millisecond)
 
 		// Send an extra event - should fail to insert but not crash
@@ -1130,8 +1117,8 @@ func TestStart_DuplicateSXIDEvent_WithMockey(t *testing.T) {
 			findEvent: &existingEvent, // Event already exists
 		}
 		mockReboot := &mockRebootEventStoreSXID{}
-		mockWatcher := &kernelSubscriptionFixture{
-			watchCh: make(chan apiv1.KernelMessage, 10),
+		mockWatcher := &mockKmsgWatcherSXID{
+			watchCh: make(chan kmsg.Message, 10),
 		}
 
 		comp := &component{
@@ -1139,8 +1126,7 @@ func TestStart_DuplicateSXIDEvent_WithMockey(t *testing.T) {
 			cancel:           cancel,
 			eventBucket:      mockBucket,
 			rebootEventStore: mockReboot,
-			kernelMessages:   mockWatcher.watchCh,
-			stopKernel:       func() { _ = mockWatcher.Close() },
+			kmsgWatcher:      mockWatcher,
 			extraEventCh:     make(chan pendingEvent, 256),
 			getTimeNowFunc: func() time.Time {
 				return time.Now().UTC()
@@ -1151,7 +1137,7 @@ func TestStart_DuplicateSXIDEvent_WithMockey(t *testing.T) {
 		go comp.start(mockWatcher.watchCh, 50*time.Millisecond)
 
 		// Send SXID message - should be skipped as duplicate
-		mockWatcher.watchCh <- apiv1.KernelMessage{
+		mockWatcher.watchCh <- kmsg.Message{
 			Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal, Link 32 egress non-posted PRIV error (First)",
 			Timestamp: metav1.Time{Time: time.Now()},
 		}
@@ -1176,8 +1162,8 @@ func TestStart_FindEventError_WithMockey(t *testing.T) {
 			findErr: errors.New("find error"),
 		}
 		mockReboot := &mockRebootEventStoreSXID{}
-		mockWatcher := &kernelSubscriptionFixture{
-			watchCh: make(chan apiv1.KernelMessage, 10),
+		mockWatcher := &mockKmsgWatcherSXID{
+			watchCh: make(chan kmsg.Message, 10),
 		}
 
 		comp := &component{
@@ -1185,8 +1171,7 @@ func TestStart_FindEventError_WithMockey(t *testing.T) {
 			cancel:           cancel,
 			eventBucket:      mockBucket,
 			rebootEventStore: mockReboot,
-			kernelMessages:   mockWatcher.watchCh,
-			stopKernel:       func() { _ = mockWatcher.Close() },
+			kmsgWatcher:      mockWatcher,
 			extraEventCh:     make(chan pendingEvent, 256),
 			getTimeNowFunc: func() time.Time {
 				return time.Now().UTC()
@@ -1197,7 +1182,7 @@ func TestStart_FindEventError_WithMockey(t *testing.T) {
 		go comp.start(mockWatcher.watchCh, 50*time.Millisecond)
 
 		// Send SXID message - should fail to find but handle gracefully
-		mockWatcher.watchCh <- apiv1.KernelMessage{
+		mockWatcher.watchCh <- kmsg.Message{
 			Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal, Link 32 egress non-posted PRIV error (First)",
 			Timestamp: metav1.Time{Time: time.Now()},
 		}
@@ -1329,7 +1314,7 @@ func TestCheckResult_String_WithErrors_WithMockey(t *testing.T) {
 		cr := &checkResult{
 			FoundErrors: []FoundError{
 				{
-					Kmsg: apiv1.KernelMessage{
+					Kmsg: kmsg.Message{
 						Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal error",
 						Timestamp: metav1.Time{Time: time.Now()},
 					},
@@ -1363,7 +1348,7 @@ func TestCheckResult_String_WithNilDetail_WithMockey(t *testing.T) {
 		cr := &checkResult{
 			FoundErrors: []FoundError{
 				{
-					Kmsg: apiv1.KernelMessage{
+					Kmsg: kmsg.Message{
 						Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, error",
 						Timestamp: metav1.Time{Time: time.Now()},
 					},
@@ -1390,7 +1375,7 @@ func TestCheckResult_String_WithNilSuggestedActions_WithMockey(t *testing.T) {
 		cr := &checkResult{
 			FoundErrors: []FoundError{
 				{
-					Kmsg: apiv1.KernelMessage{
+					Kmsg: kmsg.Message{
 						Message:   "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, error",
 						Timestamp: metav1.Time{Time: time.Now()},
 					},

@@ -50,11 +50,21 @@ func DefaultBinExists() bool {
 // login.Login() always writes credentials to the persistent state file (via dataDir).
 // When --db-in-memory is enabled, gpud run reads credentials from the persistent file
 // and passes them to the server to seed into the in-memory database.
-func CreateDefaultEnvFile(endpoint string, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
-	return writeEnvFile(DefaultEnvFile, endpoint, dataDir, dbInMemory, experimentalHealthValidation, sessionProtocol...)
+func CreateDefaultEnvFile(endpoint string, dataDir string, dbInMemory bool, sessionProtocol ...string) error {
+	return CreateDefaultEnvFileWithOptions(endpoint, dataDir, EnvOptions{DBInMemory: dbInMemory}, sessionProtocol...)
 }
 
-func createDefaultEnvFileContent(endpoint string, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) string {
+// EnvOptions selects optional daemon flags in the generated systemd environment.
+type EnvOptions struct {
+	DBInMemory                   bool
+	ExperimentalHealthValidation bool
+}
+
+func CreateDefaultEnvFileWithOptions(endpoint, dataDir string, opts EnvOptions, sessionProtocol ...string) error {
+	return writeEnvFile(DefaultEnvFile, endpoint, dataDir, opts, sessionProtocol...)
+}
+
+func createDefaultEnvFileContent(endpoint string, dataDir string, opts EnvOptions, sessionProtocol ...string) string {
 	flags := "--log-level=info --log-file=/var/log/gpud.log"
 	if endpoint != "" {
 		flags += fmt.Sprintf(" --endpoint=%s", endpoint)
@@ -62,10 +72,10 @@ func createDefaultEnvFileContent(endpoint string, dataDir string, dbInMemory boo
 	if dataDir != "" {
 		flags += fmt.Sprintf(" --data-dir=%s", dataDir)
 	}
-	if dbInMemory {
+	if opts.DBInMemory {
 		flags += " --db-in-memory"
 	}
-	if experimentalHealthValidation {
+	if opts.ExperimentalHealthValidation {
 		flags += " --experimental-health-validation"
 	}
 	protocol := "auto"
@@ -79,12 +89,12 @@ FLAGS="%s"
 `, flags)
 }
 
-func writeEnvFile(file string, endpoint string, dataDir string, dbInMemory bool, experimentalHealthValidation bool, sessionProtocol ...string) error {
+func writeEnvFile(file string, endpoint string, dataDir string, opts EnvOptions, sessionProtocol ...string) error {
 	protocol, err := validateSessionProtocol(sessionProtocol)
 	if err != nil {
 		return err
 	}
-	return atomicfile.WriteFile(file, []byte(createDefaultEnvFileContent(endpoint, dataDir, dbInMemory, experimentalHealthValidation, protocol)), 0644)
+	return atomicfile.WriteFile(file, []byte(createDefaultEnvFileContent(endpoint, dataDir, opts, protocol)), 0644)
 }
 
 func validateSessionProtocol(values []string) (string, error) {

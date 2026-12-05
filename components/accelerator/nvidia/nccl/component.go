@@ -33,9 +33,9 @@ type component struct {
 	nvmlInstance nvidianvml.Instance
 
 	eventBucket eventstore.Bucket
-	stopKernel  func()
+	kmsgSyncer  *kmsg.Syncer
 
-	readAllKmsg func(context.Context) ([]apiv1.KernelMessage, error)
+	readAllKmsg func(context.Context) ([]kmsg.Message, error)
 
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
@@ -59,15 +59,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.stopKernel, err = c.observeKernel(gpudInstance.KernelStream().Subscribe, Match, eventstore.DedupPolicy{})
-			} else {
-				var syncer *kmsg.Syncer
-				syncer, err = kmsg.NewSyncer(cctx, Match, c.eventBucket)
-				if err == nil {
-					c.stopKernel = syncer.Close
-				}
-			}
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, Match, c.eventBucket)
 			if err != nil {
 				ccancel()
 				return nil, err
@@ -76,9 +68,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = componentkmsg.ReadLegacy
+		c.readAllKmsg = kmsg.ReadAll
 		if gpudInstance.ExperimentalHealthValidation {
-			c.readAllKmsg = readKernelMessages
+			c.readAllKmsg = componentkmsg.ReadMessages
 		}
 	}
 
@@ -134,8 +126,8 @@ func (c *component) Close() error {
 
 	c.cancel()
 
-	if c.stopKernel != nil {
-		c.stopKernel()
+	if c.kmsgSyncer != nil {
+		c.kmsgSyncer.Close()
 	}
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
@@ -219,7 +211,7 @@ func (c *component) Check() components.CheckResult {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
-	MatchedKmsgs []apiv1.KernelMessage `json:"matched_kmsgs"`
+	MatchedKmsgs []kmsg.Message `json:"matched_kmsgs"`
 
 	// timestamp of the last check
 	ts time.Time
