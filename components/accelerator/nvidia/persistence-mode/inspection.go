@@ -1,0 +1,98 @@
+package persistencemode
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"time"
+
+	"github.com/leptonai/gpud/pkg/log"
+	"github.com/leptonai/gpud/pkg/metadata"
+)
+
+const (
+	inspectionDelay = time.Hour
+	// Allow a missed poll or a short daemon restart. Longer gaps cannot
+	// establish that persistence remained disabled throughout.
+	maxObservationGap = 4 * checkInterval
+	inspectionKey     = Name + "/inspection"
+)
+
+type inspectionCheckpoint struct {
+	BootID      string                   `json:"boot_id"`
+	Last        time.Time                `json:"last"`
+	DisabledFor map[string]time.Duration `json:"disabled_for"`
+}
+
+type inspectionWindow struct {
+	inspectionCheckpoint
+	db    *sql.DB
+	dirty bool
+}
+
+func (w *inspectionWindow) restore(ctx context.Context, db *sql.DB, bootID string) {
+	w.BootID = bootID
+	if db == nil || bootID == "" {
+		return
+	}
+	w.db = db
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	raw, err := metadata.ReadMetadata(ctx, db, inspectionKey)
+	if err != nil {
+		log.Logger.Warnw("failed to read persistence mode observation window", "error", err)
+		return
+	}
+	if raw == "" {
+		return
+	}
+	var saved inspectionCheckpoint
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		log.Logger.Warnw("invalid persistence mode observation window", "error", err)
+	} else if saved.BootID == bootID {
+		w.inspectionCheckpoint = saved
+	}
+	w.dirty = true
+}
+
+// observe advances only UUIDs present in consecutive samples. A fresh map
+// drops GPUs that recovered, disappeared, or could not be checked.
+func (w *inspectionWindow) observe(ctx context.Context, now time.Time, disabled []string) bool {
+	if len(disabled) == 0 && len(w.DisabledFor) == 0 && !w.dirty {
+		return false
+	}
+	gap := now.Sub(w.Last)
+	next := make(map[string]time.Duration, len(disabled))
+	inspect := false
+	for _, uuid := range disabled {
+		var elapsed time.Duration
+		if prev, ok := w.DisabledFor[uuid]; ok && gap >= 0 && gap <= maxObservationGap && prev >= 0 && prev <= inspectionDelay {
+			elapsed = min(prev+gap, inspectionDelay)
+		}
+		next[uuid] = elapsed
+		inspect = inspect || elapsed >= inspectionDelay
+	}
+	w.Last, w.DisabledFor = now, next
+	if w.db != nil {
+		err := w.save(ctx)
+		w.dirty = err != nil
+		if err != nil {
+			log.Logger.Warnw("failed to save persistence mode observation window", "error", err)
+		}
+	}
+	return inspect
+}
+
+func (w *inspectionWindow) save(ctx context.Context) error {
+	value := ""
+	if len(w.DisabledFor) > 0 {
+		b, err := json.Marshal(w.inspectionCheckpoint)
+		if err != nil {
+			return err
+		}
+		value = string(b)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return metadata.SetMetadata(ctx, w.db, inspectionKey, value)
+}

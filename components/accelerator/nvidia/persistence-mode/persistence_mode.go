@@ -1,6 +1,7 @@
 package persistencemode
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,6 +82,8 @@ func GetPersistenceMode(uuid string, dev device.Device) (PersistenceMode, error)
 	return mode, nil
 }
 
+var errDaemonNotFound = errors.New("nvidia-persistenced process not found")
+
 // daemonPersistenceModes returns the GPU minor numbers that a live
 // nvidia-persistenced process currently holds open. NVIDIA's daemon
 // implementation opens a GPU device when persistence is enabled and closes
@@ -94,6 +97,7 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 	}
 	modes := make(map[int]bool)
 	foundDaemon := false
+	var cmdlineErr error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -103,7 +107,14 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 		}
 		pidRoot := filepath.Join(procRoot, entry.Name())
 		cmdline, err := os.ReadFile(filepath.Join(pidRoot, "cmdline"))
-		if err != nil || filepath.Base(strings.SplitN(string(cmdline), "\x00", 2)[0]) != "nvidia-persistenced" {
+		if err != nil {
+			// Processes can exit between ReadDir and ReadFile.
+			if !errors.Is(err, os.ErrNotExist) {
+				cmdlineErr = err
+			}
+			continue
+		}
+		if filepath.Base(strings.SplitN(string(cmdline), "\x00", 2)[0]) != "nvidia-persistenced" {
 			continue
 		}
 		foundDaemon = true
@@ -130,5 +141,8 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 	if foundDaemon {
 		return modes, nil
 	}
-	return nil, fmt.Errorf("nvidia-persistenced process not found")
+	if cmdlineErr != nil {
+		return nil, cmdlineErr
+	}
+	return nil, errDaemonNotFound
 }

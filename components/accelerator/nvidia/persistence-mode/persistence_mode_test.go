@@ -42,7 +42,13 @@ func TestDaemonPersistenceModesErrors(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "456"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "456", "cmdline"), []byte("unrelated\x00"), 0o644))
 	_, err = daemonPersistenceModes(procRoot)
+	require.ErrorIs(t, err, errDaemonNotFound)
+
+	// An unreadable process identity is distinct from a confirmed absence.
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "457", "cmdline"), 0o755))
+	_, err = daemonPersistenceModes(procRoot)
 	require.Error(t, err)
+	require.NotErrorIs(t, err, errDaemonNotFound)
 
 	partialRoot := t.TempDir()
 	partialPIDRoot := filepath.Join(partialRoot, "789")
