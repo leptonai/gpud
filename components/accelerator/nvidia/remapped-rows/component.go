@@ -165,12 +165,14 @@ func (c *component) Check() components.CheckResult {
 		c.lastMu.Unlock()
 	}()
 
-	if c.nvmlInstance == nil {
+	inst, release := nvidianvml.Acquire(c.nvmlInstance)
+	defer release()
+	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
 		return cr
 	}
-	if !c.nvmlInstance.NVMLExists() {
+	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
 		return cr
@@ -178,7 +180,7 @@ func (c *component) Check() components.CheckResult {
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
-	if err := c.nvmlInstance.InitError(); err != nil {
+	if err := inst.InitError(); err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -188,14 +190,14 @@ func (c *component) Check() components.CheckResult {
 		}
 		return cr
 	}
-	if c.nvmlInstance.ProductName() == "" {
+	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
 		return cr
 	}
 
-	cr.ProductName = c.nvmlInstance.ProductName()
-	cr.MemoryErrorManagementCapabilities = c.nvmlInstance.GetMemoryErrorManagementCapabilities()
+	cr.ProductName = inst.ProductName()
+	cr.MemoryErrorManagementCapabilities = inst.GetMemoryErrorManagementCapabilities()
 
 	if !cr.MemoryErrorManagementCapabilities.RowRemapping {
 		cr.health = apiv1.HealthStateTypeHealthy
@@ -212,10 +214,10 @@ func (c *component) Check() components.CheckResult {
 	// behavior until these states are qualified on them separately.
 	// Capabilities honor product-name overrides; the physical architecture does
 	// not, and would incorrectly enable Rubin repair checks for a simulated H100.
-	queryMemoryRepair := c.nvmlInstance.Capabilities().Rubin
+	queryMemoryRepair := inst.Capabilities().Rubin
 	rowQueryFailed, repairQueryFailed := false, false
 
-	devs := c.nvmlInstance.Devices()
+	devs := inst.Devices()
 	uuids := make([]string, 0, len(devs))
 	for uuid := range devs {
 		uuids = append(uuids, uuid)

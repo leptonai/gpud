@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	nvlibdevice "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
@@ -136,8 +137,11 @@ func refreshNVMLAndExit(ctx context.Context) {
 		}
 
 		log.Logger.Debugw("retrying NVML load")
-		_, err := nvmllib.New()
+		lib, err := nvmllib.New()
 		if err == nil {
+			if ret := lib.Shutdown(); ret != nvml.SUCCESS {
+				log.Logger.Warnw("failed to shut down NVML probe", "return", ret)
+			}
 			log.Logger.Infow("NVML loaded successfully, now exiting")
 			os.Exit(0)
 		}
@@ -171,6 +175,16 @@ func newInstance(refreshCtx context.Context, refreshNVML func(context.Context), 
 		return nil, err
 	}
 
+	// The raw library is initialized. Transfer its reference only to a fully
+	// constructed instance; metadata errors and the degraded instance own none.
+	transferred := false
+	defer func() {
+		if !transferred {
+			if ret := nvmlLib.Shutdown(); ret != nvml.SUCCESS {
+				log.Logger.Warnw("failed to release NVML after initialization error", "return", ret)
+			}
+		}
+	}()
 	log.Logger.Debugw("checking if nvml exists from info library")
 	nvmlExists, nvmlExistsMsg := nvmlLib.Info().HasNvml()
 	if !nvmlExists {
@@ -315,6 +329,7 @@ func newInstance(refreshCtx context.Context, refreshNVML func(context.Context), 
 		caps.ExplicitNVL72 = false
 	}
 
+	transferred = true
 	return &instance{
 		nvmlLib:              nvmlLib,
 		nvmlExists:           nvmlExists,
@@ -360,6 +375,9 @@ func hostLinkFromC2CMode(info nvml.C2cModeInfo_v1, ret nvml.Return) nvidiaproduc
 var _ Instance = &instance{}
 
 type instance struct {
+	useMu   sync.Mutex
+	users   int
+	closing bool
 	nvmlLib nvmllib.Library
 
 	nvmlExists    bool
@@ -430,7 +448,51 @@ func (inst *instance) Capabilities() nvidiaproduct.Capabilities {
 	return inst.caps
 }
 
+// Acquire holds the initialized library for an operation that uses native
+// handles and can overlap shutdown. Defer the returned release function.
+// After shutdown starts, callers see the same empty view as a CPU-only host.
+func Acquire(i Instance) (Instance, func()) {
+	inst, ok := i.(*instance)
+	if !ok {
+		return i, func() {}
+	}
+	inst.useMu.Lock()
+	defer inst.useMu.Unlock()
+	if inst.closing {
+		return NewNoOp(), func() {}
+	}
+	inst.users++
+	return inst, inst.release
+}
+
+func (inst *instance) release() {
+	inst.useMu.Lock()
+	inst.users--
+	last := inst.closing && inst.users == 0
+	inst.useMu.Unlock()
+	if last {
+		if err := inst.shutdownLibrary(); err != nil {
+			log.Logger.Warnw("failed to release NVML after last use", "error", err)
+		}
+	}
+}
+
 func (inst *instance) Shutdown() error {
+	inst.useMu.Lock()
+	if inst.closing {
+		inst.useMu.Unlock()
+		return nil
+	}
+	inst.closing = true
+	inUse := inst.users != 0
+	inst.useMu.Unlock()
+	if inUse {
+		return nil // The last outstanding operation performs native shutdown.
+	}
+	return inst.shutdownLibrary()
+}
+
+func (inst *instance) shutdownLibrary() error {
 	ret := inst.nvmlLib.Shutdown()
 	if ret != nvml.SUCCESS {
 		return fmt.Errorf("failed to shutdown nvml library: %s", ret)
