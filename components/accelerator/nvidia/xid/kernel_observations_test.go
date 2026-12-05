@@ -167,3 +167,16 @@ func TestSensorParsesAttributedMIGXid(t *testing.T) {
 	assert.Equal(t, apiv1.EventTypeFatal, parsed.Detail.EventType)
 	assert.Equal(t, 4, parsed.Detail.SubCode)
 }
+
+func TestRecoveryResetInstructions(t *testing.T) {
+	c := &component{experimentalHealthValidation: true}
+	for _, tc := range []struct{ to, want string }{
+		{"0x1 (PF FLR)", "nvidia-smi -r -i"},
+		{"0x6 (Bus Reset)", "nvidia-smi -r bus -i"},
+		{"0x7 (System Reboot)", "Reboot the system"},
+	} {
+		parsed, err := c.matchKernelMessage(rawkmsg.Message{Message: recoveryLine("0000:01:00", tc.to)})
+		require.NoError(t, err)
+		require.Contains(t, parsed.Detail.SuggestedActionsByGPUd.Description, tc.want)
+	}
+}

@@ -2,7 +2,9 @@ package xid
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,14 +56,32 @@ func (r *recoveryAccumulator) reboot() {
 	clear(r.kernelReports)
 }
 
-func xidDeviceKey(id string, devices map[string]device.Device) string {
-	if uuid := convertBusIDToUUID(id, devices); uuid != "" {
-		return uuid
+// NVML accepts a 32-bit PCI domain. Driver logs may omit domain zero or the function.
+var xidPCIAddress = regexp.MustCompile(`^(?:pci:)?(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}:[01][0-9a-f](?:[.][0-7])?)$`)
+
+func canonicalXidPCI(id string) string {
+	parts := xidPCIAddress.FindStringSubmatch(strings.ToLower(strings.TrimSpace(id)))
+	if parts == nil {
+		return ""
 	}
+	if parts[1] == "" {
+		return "0000:" + parts[2]
+	}
+	domain, _ := strconv.ParseUint(parts[1], 16, 32)
+	return fmt.Sprintf("%04x:%s", domain, parts[2])
+}
+
+func xidDeviceKey(id string, devices map[string]device.Device) string {
 	if strings.HasPrefix(id, "GPU-") {
 		return id
 	}
-	return strings.ToLower(normalizePCIBDF(strings.TrimSuffix(id, ".0")))
+	if uuid := convertBusIDToUUID(id, devices); uuid != "" {
+		return uuid
+	}
+	if address := canonicalXidPCI(id); address != "" {
+		return "pci:" + strings.TrimSuffix(address, ".0")
+	}
+	return strings.ToLower(normalizePCIBDF(id))
 }
 
 func (r *recoveryAccumulator) update(detail xidErrorEventDetail, eventType string, timestamp time.Time, devices map[string]device.Device) {

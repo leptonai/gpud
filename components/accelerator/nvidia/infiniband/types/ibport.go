@@ -13,7 +13,7 @@ type IBPort struct {
 	State string `json:"state,omitempty"`
 	// PhysicalState is the physical state of the IB port (e.g., "LinkUp", "Disabled", "Polling")
 	PhysicalState string `json:"physical_state,omitempty"`
-	// RateGBSec is the rate in GB/s (e.g., 400).
+	// RateGBSec is the rate in Gb/s (e.g., 400).
 	RateGBSec int `json:"rate_gb_sec,omitempty"`
 	// LinkLayer is the link layer of the IB port (e.g., "Infiniband", "Ethernet")
 	LinkLayer string `json:"link_layer,omitempty"`

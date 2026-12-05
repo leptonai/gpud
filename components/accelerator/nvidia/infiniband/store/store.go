@@ -36,7 +36,7 @@ const (
 	// (e.g., "LinkUp").
 	historyTableColumnPhysicalState = "physical_state"
 
-	// historyTableColumnRateGBSec represents the rate of the port in GB/s.
+	// historyTableColumnRateGBSec represents the rate of the port in Gb/s.
 	historyTableColumnRateGBSec = "rate_gb_sec"
 
 	// historyTableColumnTotalLinkDowned represents the total number of link downed events.

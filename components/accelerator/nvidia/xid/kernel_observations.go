@@ -6,6 +6,7 @@ import (
 
 	xidsignals "github.com/dsx-ai-factory/health-validation/collect/signals/xid"
 
+	apiv1 "github.com/leptonai/gpud/api/v1"
 	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
@@ -37,21 +38,19 @@ func isSensorRecoveryMessage(message rawkmsg.Message) bool {
 }
 
 func xidFromEvent(event xidsignals.Event) *Error {
-	var extended *ExtractedInfo
-	if detail := event.NVLink5; detail != nil {
-		// Missing or non-register tails use GPUd's base Xid policy, as before.
-		intr, intrErr := strconv.ParseUint(detail.IntrInfo, 0, 32)
-		status, statusErr := strconv.ParseUint(detail.ErrorStatus, 0, 32)
-		if intrErr == nil && statusErr == nil {
-			severity := "Nonfatal"
-			if detail.Fatal {
-				severity = "Fatal"
-			}
-			extended = &ExtractedInfo{SubCodeName: detail.SubComponent, Severity: severity, Intrinfo: uint32(intr), ErrorStatus: uint32(status), SubCode: calculateSubCode(uint32(intr))}
-		}
+	xid := int(event.Code)
+	if int64(xid) != event.Code {
+		return nil
 	}
-	parsed := errorFromFacts(event.Code, event.PCIAddress, extended)
-	if parsed != nil && parsed.Xid == 154 {
+	detail, ok := GetDetail(xid)
+	if !ok {
+		return nil
+	}
+	parsed := &Error{Xid: xid, DeviceUUID: "PCI:" + event.PCIAddress, Detail: detail}
+	if xid >= 144 && xid <= 150 {
+		parsed.Detail = sensorNVLinkDetail(detail, event.NVLink5)
+	}
+	if xid == 154 {
 		transition := &RecoveryActionTransition{Raw: event.Message}
 		if action := event.RecoveryAction; action != nil {
 			from, fromErr := strconv.ParseUint(action.FromCode, 0, 32)
@@ -67,23 +66,44 @@ func xidFromEvent(event xidsignals.Event) *Error {
 	return parsed
 }
 
-// errorFromFacts applies GPUd's catalog and recovery policy to parsed facts.
-func errorFromFacts(code int64, address string, extended *ExtractedInfo) *Error {
-	xid := int(code)
-	if int64(xid) != code {
-		return nil
+// The driver reports NVLink severity independently of the optional register dump.
+// Decode a catalog rule only when both register words are available.
+func sensorNVLinkDetail(base *Detail, link *xidsignals.NVLink5) *Detail {
+	detail := *base
+	detail.NVLinkRegistersUnavailable = true
+	if link == nil {
+		return &detail
 	}
-	detail, ok := GetDetail(xid)
-	if !ok {
-		return nil
+	detail.SubCodeDescription = link.SubComponent
+	intr, intrErr := strconv.ParseUint(link.IntrInfo, 0, 32)
+	status, statusErr := strconv.ParseUint(link.ErrorStatus, 0, 32)
+	if intrErr == nil && statusErr == nil {
+		severity := "Nonfatal"
+		if link.Fatal {
+			severity = "Fatal"
+		}
+		info := &ExtractedInfo{
+			Xid:         base.Code,
+			SubCodeName: link.SubComponent,
+			Severity:    severity,
+			Intrinfo:    uint32(intr),
+			ErrorStatus: uint32(status),
+			SubCode:     calculateSubCode(uint32(intr)),
+		}
+		decoded, _ := detailFromNVLinkInfo(info)
+		detail = *decoded
+	} else if !link.Fatal {
+		detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeIgnoreNoActionRequired)
 	}
-	if extended != nil {
-		extended.Xid = xid
-		if decoded, ok := detailFromNVLinkInfo(extended); ok {
-			detail = decoded
+	if link.Fatal {
+		detail.EventType = apiv1.EventTypeFatal
+		// A normally nonfatal register pattern can be promoted by the driver.
+		actions := detail.SuggestedActionsByGPUd
+		if actions == nil || len(actions.RepairActions) == 0 || actions.RepairActions[0] == apiv1.RepairActionTypeIgnoreNoActionRequired {
+			detail.SuggestedActionsByGPUd = base.SuggestedActionsByGPUd
 		}
 	}
-	return &Error{Xid: xid, DeviceUUID: "PCI:" + address, Detail: detail}
+	return &detail
 }
 
 // A fallen-off-bus line without an explicit Xid is interpreted as Xid 79 by

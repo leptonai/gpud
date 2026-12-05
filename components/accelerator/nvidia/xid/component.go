@@ -357,6 +357,8 @@ func (c *component) Check() components.CheckResult {
 			payload.Description = foundErr.Detail.Description
 			payload.SubCode = foundErr.Detail.SubCode
 			payload.ErrorStatus = foundErr.Detail.ErrorStatus
+			payload.SubCodeDescription = foundErr.Detail.SubCodeDescription
+			payload.NVLinkRegistersUnavailable = foundErr.Detail.NVLinkRegistersUnavailable
 			payload.SuggestedActionsByGPUd = foundErr.Detail.SuggestedActionsByGPUd
 		}
 		raw, _ := json.Marshal(payload)
@@ -619,6 +621,7 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				xidPayload.InvestigatoryHint = xidErr.Detail.InvestigatoryHint
 				xidPayload.Description = xidErr.Detail.Description
 				xidPayload.ErrorStatus = xidErr.Detail.ErrorStatus
+				xidPayload.NVLinkRegistersUnavailable = xidErr.Detail.NVLinkRegistersUnavailable
 				xidPayload.SuggestedActionsByGPUd = xidErr.Detail.SuggestedActionsByGPUd
 			}
 

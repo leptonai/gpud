@@ -162,9 +162,8 @@ func (xidErr *xidErrorEventDetail) buildMessage(devices map[string]device.Device
 
 	header := fmt.Sprintf("XID %d", xidErr.Xid)
 
-	// NVLink (144-150): always show dotted sub-code (even 0) and error status.
-	// only 144-150 has subcode information
-	if xidErr.Xid >= 144 && xidErr.Xid <= 150 {
+	// Preserve real zero register values and the historical format for older events.
+	if xidErr.Xid >= 144 && xidErr.Xid <= 150 && !xidErr.NVLinkRegistersUnavailable {
 		header = fmt.Sprintf("XID %d.%d (err status 0x%08x)", xidErr.Xid, xidErr.SubCode, xidErr.ErrorStatus)
 	}
 	if xidErr.Xid == 154 && xidErr.RecoveryAction != nil {
@@ -203,12 +202,20 @@ func (xidErr *xidErrorEventDetail) buildMessage(devices map[string]device.Device
 }
 
 func convertBusIDToUUID(busID string, devices map[string]device.Device) string {
-	busID = fmt.Sprintf("%s.", strings.TrimPrefix(busID, "PCI:"))
+	address := canonicalXidPCI(busID)
+	if address == "" {
+		return ""
+	}
 	var uuid string
-	for k, v := range devices {
-		if strings.HasPrefix(v.PCIBusID(), busID) {
+	for k, dev := range devices {
+		candidate := canonicalXidPCI(dev.PCIBusID())
+		if candidate == address || strings.HasPrefix(candidate, address+".") {
+			// An Xid may omit the PCI function. Only attribute it if the
+			// NVML inventory identifies a single GPU at this slot.
+			if uuid != "" {
+				return ""
+			}
 			uuid = k
-			break
 		}
 	}
 	return uuid
@@ -263,11 +270,28 @@ func addEventDetails(ev eventstore.Event, xidErr *xidErrorEventDetail, devices m
 		return ev
 	}
 
-	detail, ok := getDetailWithSubCodeAndStatus(xidCode, xidErr.SubCode, xidErr.ErrorStatus)
+	var detail *Detail
+	if xidErr.NVLinkRegistersUnavailable {
+		detail, ok = GetDetail(xidCode)
+	} else {
+		detail, ok = getDetailWithSubCodeAndStatus(xidCode, xidErr.SubCode, xidErr.ErrorStatus)
+	}
 	if xidCode == 154 && xidErr.RecoveryAction != nil {
 		// Producers store the classification. Use transition-specific details
 		// only to fill missing fields, as with the other XIDs below.
 		detail = recoveryDetail(xidErr.RecoveryAction)
+		// Older GPUd versions used identical reboot instructions for bus and
+		// system resets. Refresh only that wording when displaying those events.
+		const legacyReset = "Bus Reset or System Reboot required (R610): reboot the node before restarting GPU applications."
+		action := xidErr.RecoveryAction
+		if action.Valid && (action.To == 6 || action.To == 7) {
+			if xidErr.Description == legacyReset {
+				xidErr.Description = detail.Description
+			}
+			if a := xidErr.SuggestedActionsByGPUd; a != nil && a.Description == legacyReset {
+				a.Description = detail.Description
+			}
+		}
 		ok = true
 	}
 	if !ok {
@@ -369,6 +393,9 @@ type xidErrorEventDetail struct {
 
 	// ErrorStatus holds the NVLink error status word (second hex value) used to pick rule-specific severity/actions.
 	ErrorStatus uint32 `json:"error_status,omitempty"`
+
+	// NVLinkRegistersUnavailable marks sensor records without a decodable register pair.
+	NVLinkRegistersUnavailable bool `json:"nvlink_registers_unavailable,omitempty"`
 
 	// InvestigatoryHint is a short hint indicating the investigation focus (e.g., "peer", "software").
 	InvestigatoryHint string `json:"investigatory_hint,omitempty"`
