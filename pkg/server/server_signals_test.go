@@ -196,3 +196,20 @@ func TestDumpStacks(t *testing.T) {
 	dumpStacks(invalidPath)
 	// This should return silently without error, even though file creation fails
 }
+
+func TestHandleSignalsContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	signals := make(chan os.Signal)
+	serverC := make(chan ServerStopper)
+	done := HandleSignals(ctx, cancel, signals, serverC, func(context.Context) error {
+		t.Error("context cleanup should not send a systemd stopping notification")
+		return nil
+	})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("signal handler leaked after failed startup")
+	}
+}

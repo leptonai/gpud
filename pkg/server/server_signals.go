@@ -30,6 +30,13 @@ func HandleSignals(ctx context.Context, cancel context.CancelFunc, signals chan 
 		var srv ServerStopper
 		for {
 			select {
+			case <-ctx.Done():
+				if srv != nil {
+					srv.Stop()
+				}
+				close(done)
+				return
+
 			case s := <-serverC:
 				srv = s
 

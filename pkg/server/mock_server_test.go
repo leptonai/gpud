@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -70,15 +72,6 @@ func (m *mockNVMLInstance) Shutdown() error {
 	return nil
 }
 func (m *mockNVMLInstance) InitError() error { return nil }
-
-type mockFileInfo struct{}
-
-func (m mockFileInfo) Name() string       { return "mock" }
-func (m mockFileInfo) Size() int64        { return 0 }
-func (m mockFileInfo) Mode() os.FileMode  { return 0 }
-func (m mockFileInfo) ModTime() time.Time { return time.Time{} }
-func (m mockFileInfo) IsDir() bool        { return false }
-func (m mockFileInfo) Sys() any           { return nil }
 
 // TestWaitUntilMachineID_AlreadySet tests WaitUntilMachineID when machine ID is already set.
 func TestWaitUntilMachineID_AlreadySet(t *testing.T) {
@@ -356,7 +349,7 @@ func TestNew_DataDirResolutionError(t *testing.T) {
 
 		ctx := context.Background()
 		cfg := &lepconfig.Config{
-			Address:                "localhost:8080",
+			Address:                "127.0.0.1:0",
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 		}
 
@@ -380,7 +373,7 @@ func TestNew_SQLiteOpenError(t *testing.T) {
 
 		ctx := context.Background()
 		cfg := &lepconfig.Config{
-			Address:                "localhost:8080",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 		}
@@ -421,7 +414,7 @@ func TestNew_WithMockNVML(t *testing.T) {
 			Components:             []string{"none"},
 		}
 
-		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+		s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 		// Will fail due to mocked CreateURL, but should pass NVML initialization
 		require.Error(t, err)
 		require.Nil(t, s)
@@ -456,7 +449,7 @@ func TestNew_PluginSpecsFileNotFound(t *testing.T) {
 			PluginSpecsFile:        filepath.Join(tmpDir, "nonexistent-plugins.yaml"),
 		}
 
-		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+		s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 		// Should fail at mocked CreateURL, plugin file warning is logged but not an error
 		require.Error(t, err)
 		require.Nil(t, s)
@@ -1340,7 +1333,7 @@ func TestCreateURL_ProtocolVariants(t *testing.T) {
 }
 
 func TestStartListener_ListenErrorExits(t *testing.T) {
-	mockey.PatchConvey("startListener exits when ListenAndServeTLS fails", t, func() {
+	mockey.PatchConvey("startListener exits when ServeTLS fails", t, func() {
 		s := &Server{}
 		cfg := &lepconfig.Config{
 			Address: "127.0.0.1:0",
@@ -1362,25 +1355,22 @@ func TestStartListener_ListenErrorExits(t *testing.T) {
 			exitCalled = true
 		}).Build()
 
-		stopCalled := false
-		mockey.Mock((*Server).Stop).To(func(_ *Server) {
-			stopCalled = true
-		}).Build()
-
 		syncerStopped := false
 		mockey.Mock((*pkgmetricssyncer.Syncer).Stop).To(func(_ *pkgmetricssyncer.Syncer) {
 			syncerStopped = true
 		}).Build()
 
-		mockey.Mock((*http.Server).ListenAndServeTLS).To(func(_ *http.Server, _, _ string) error {
+		mockey.Mock((*http.Server).ServeTLS).To(func(_ *http.Server, _ net.Listener, _, _ string) error {
 			return errors.New("listen failed")
 		}).Build()
 
-		s.startListener(nvml, syncer, cfg, router, cert)
+		s.httpServer = &http.Server{Handler: router, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+		s.nvmlInstance = nvml
+		s.metricsSyncer = syncer
+		s.startListener(cfg)
 
 		assert.True(t, exitCalled, "expected os.Exit to be invoked")
 		assert.Equal(t, 1, exitCode)
-		assert.True(t, stopCalled, "expected Server.Stop to be invoked on exit")
 		assert.True(t, nvml.shutdownCalled, "expected nvml shutdown to be invoked")
 		assert.True(t, syncerStopped, "expected metrics syncer to be stopped")
 	})
@@ -1392,7 +1382,7 @@ func TestUpdateToken_ReadTokenAndMkfifoOpenError(t *testing.T) {
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 		}
 		userToken := &UserToken{}
@@ -1432,7 +1422,7 @@ func TestUpdateToken_ReadTokenAndMkfifoOpenError(t *testing.T) {
 func TestUpdateToken_RemoveError(t *testing.T) {
 	mockey.PatchConvey("updateToken returns when fifo removal fails", t, func() {
 		s := &Server{
-			fifoPath: "/tmp/gpud-fifo",
+			fifoPath: filepath.Join(t.TempDir(), "token.fifo"),
 		}
 		userToken := &UserToken{}
 
@@ -1440,9 +1430,7 @@ func TestUpdateToken_RemoveError(t *testing.T) {
 			return "", errors.New("read failed")
 		}).Build()
 
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return mockFileInfo{}, nil
-		}).Build()
+		require.NoError(t, syscall.Mkfifo(s.fifoPath, 0600))
 		mockey.Mock(os.Remove).To(func(_ string) error {
 			return errors.New("remove failed")
 		}).Build()

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +31,6 @@ import (
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 	pkgmetricsstore "github.com/leptonai/gpud/pkg/metrics/store"
-	pkgmetricssyncer "github.com/leptonai/gpud/pkg/metrics/syncer"
-	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	pkgsession "github.com/leptonai/gpud/pkg/session"
 )
@@ -111,14 +108,14 @@ func TestNew_WithoutPluginSpecs_WithMockey(t *testing.T) {
 				// constructor test; plugin loading uses the real filesystem/parser.
 				var startListenerCalled atomic.Bool
 				mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {}).Build()
-				mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config, _ *gin.Engine, _ tls.Certificate) {
+				mockey.Mock((*Server).startListener).To(func(_ *Server, _ *lepconfig.Config) {
 					startListenerCalled.Store(true)
 				}).Build()
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				cfg := &lepconfig.Config{
-					Address:                "127.0.0.1:8443",
+					Address:                "127.0.0.1:0",
 					DataDir:                tmpDir,
 					DBInMemory:             true,
 					MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
@@ -178,7 +175,7 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {
 			updateTokenCalled.Store(true)
 		}).Build()
-		mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config, _ *gin.Engine, _ tls.Certificate) {
+		mockey.Mock((*Server).startListener).To(func(_ *Server, _ *lepconfig.Config) {
 			startListenerCalled.Store(true)
 		}).Build()
 		mockey.Mock(updateFromVersionFile).To(func(_ context.Context, _ int, _ string) {
@@ -207,7 +204,7 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		defer cancel()
 
 		cfg := &lepconfig.Config{
-			Address:                "127.0.0.1:8443",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 			EventsRetentionPeriod:  metav1.Duration{Duration: time.Minute},
@@ -225,6 +222,9 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
 		require.NoError(t, err)
 		require.NotNil(t, s)
+
+		assert.Equal(t, "https://"+s.listener.Addr().String(), s.epLocalGPUdServer)
+		assert.Equal(t, "127.0.0.1:0", cfg.Address)
 
 		// New returns after the first firmware collection, so the mock GPU's
 		// VBIOS is already cached for the first gossip.
@@ -289,7 +289,7 @@ func TestNew_SeedMetadataErrorBranches_WithMockey(t *testing.T) {
 				defer cancel()
 
 				cfg := &lepconfig.Config{
-					Address:                "127.0.0.1:8443",
+					Address:                "127.0.0.1:0",
 					DataDir:                tmpDir,
 					MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 					Components:             []string{"none"},
@@ -324,7 +324,7 @@ func TestNew_MetricsStoreCreationError_WithMockey(t *testing.T) {
 		defer cancel()
 
 		cfg := &lepconfig.Config{
-			Address:                "127.0.0.1:8443",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 			Components:             []string{"none"},
@@ -347,7 +347,7 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo-test",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 			session:           &pkgsession.Session{},
 		}
@@ -362,21 +362,11 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 		mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 			return "", errors.New("no db token")
 		}).Build()
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return nil, os.ErrNotExist
-		}).Build()
 		mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 			return nil
 		}).Build()
 
-		openCalls := 0
-		mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-			openCalls++
-			if openCalls == 1 {
-				return r, nil
-			}
-			return nil, errors.New("open failed")
-		}).Build()
+		mockey.Mock(os.OpenFile).Return(r, nil).Build()
 
 		var sessionStopCalled atomic.Bool
 		mockey.Mock((*pkgsession.Session).Stop).To(func(_ *pkgsession.Session) {
@@ -388,8 +378,6 @@ func TestUpdateToken_PipeReadAndSessionRecreateBranches_WithMockey(t *testing.T)
 			newSessionCalls.Add(1)
 			return nil, errors.New("session create failed")
 		}).Build()
-
-		mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
 
 		s.updateToken(context.Background(), nil, userToken)
 
@@ -407,7 +395,7 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 			machineID:         "machine-1",
 			epLocalGPUdServer: "https://local",
 			epControlPlane:    "https://control",
-			fifoPath:          "/tmp/gpud-fifo-test",
+			fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 			gpudInstance:      &components.GPUdInstance{},
 		}
 		userToken := &UserToken{}
@@ -419,29 +407,17 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 		mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 			return "db-token", nil
 		}).Build()
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-			return nil, os.ErrNotExist
-		}).Build()
 		mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 			return nil
 		}).Build()
 
-		openCalls := 0
-		mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-			openCalls++
-			if openCalls == 1 {
-				return w, nil
-			}
-			return nil, errors.New("open failed")
-		}).Build()
+		mockey.Mock(os.OpenFile).Return(w, nil).Build()
 
 		var tokens []string
 		mockey.Mock(pkgsession.NewSession).To(func(_ context.Context, _, _, token string, _ ...pkgsession.OpOption) (*pkgsession.Session, error) {
 			tokens = append(tokens, token)
 			return nil, errors.New("session create failed")
 		}).Build()
-
-		mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
 
 		s.updateToken(context.Background(), nil, userToken)
 
@@ -450,14 +426,14 @@ func TestUpdateToken_PipeReadErrorDoesNotReuseInitialToken(t *testing.T) {
 	})
 }
 
-func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) {
+func TestUpdateToken_PipeReadAndCreateErrors_WithMockey(t *testing.T) {
 	t.Run("pipe read error", func(t *testing.T) {
 		mockey.PatchConvey("updateToken handles pipe read error path", t, func() {
 			s := &Server{
 				machineID:         "machine-1",
 				epLocalGPUdServer: "https://local",
 				epControlPlane:    "https://control",
-				fifoPath:          "/tmp/gpud-fifo-test",
+				fifoPath:          filepath.Join(t.TempDir(), "token.fifo"),
 				gpudInstance:      &components.GPUdInstance{},
 			}
 			userToken := &UserToken{}
@@ -468,23 +444,11 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 			mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 				return "", errors.New("no db token")
 			}).Build()
-			mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-				return nil, os.ErrNotExist
-			}).Build()
 			mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
 				return nil
 			}).Build()
 
-			openCalls := 0
-			mockey.Mock(os.OpenFile).To(func(_ string, _ int, _ os.FileMode) (*os.File, error) {
-				openCalls++
-				if openCalls == 1 {
-					return w, nil
-				}
-				return nil, errors.New("open failed")
-			}).Build()
-
-			mockey.Mock(time.Sleep).To(func(_ time.Duration) {}).Build()
+			mockey.Mock(os.OpenFile).Return(w, nil).Build()
 
 			s.updateToken(context.Background(), nil, userToken)
 
@@ -494,10 +458,10 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 		})
 	})
 
-	t.Run("stat error", func(t *testing.T) {
-		mockey.PatchConvey("updateToken returns when stat returns non-not-exist error", t, func() {
+	t.Run("create error", func(t *testing.T) {
+		mockey.PatchConvey("updateToken returns when the FIFO cannot be created", t, func() {
 			s := &Server{
-				fifoPath:     "/tmp/gpud-fifo-test",
+				fifoPath:     filepath.Join(t.TempDir(), "token.fifo"),
 				gpudInstance: &components.GPUdInstance{},
 			}
 			userToken := &UserToken{}
@@ -505,8 +469,8 @@ func TestUpdateToken_PipeReadErrorAndStatErrorBranches_WithMockey(t *testing.T) 
 			mockey.Mock(pkgmetadata.ReadToken).To(func(_ context.Context, _ *sql.DB) (string, error) {
 				return "", errors.New("no db token")
 			}).Build()
-			mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
-				return nil, errors.New("stat failed")
+			mockey.Mock(syscall.Mkfifo).To(func(_ string, _ uint32) error {
+				return errors.New("mkfifo failed")
 			}).Build()
 
 			s.updateToken(context.Background(), nil, userToken)
@@ -601,7 +565,7 @@ func TestGenerateSelfSignedCert_ErrorBranches_WithMockey(t *testing.T) {
 
 func TestWriteToken_StatErrorBranch_WithMockey(t *testing.T) {
 	mockey.PatchConvey("WriteToken returns stat error for non-not-exist failure", t, func() {
-		mockey.Mock(os.Stat).To(func(_ string) (os.FileInfo, error) {
+		mockey.Mock(os.Lstat).To(func(_ string) (os.FileInfo, error) {
 			return nil, errors.New("stat failed")
 		}).Build()
 

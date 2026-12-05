@@ -17,6 +17,8 @@ import (
 // by PCI bus ID, which matches the nvidia-smi index plus one under the default
 // enumeration order.
 func collectGPU(nvmlInstance nvidianvml.Instance) []instance {
+	nvmlInstance, release := nvidianvml.Acquire(nvmlInstance)
+	defer release()
 	if nvmlInstance == nil {
 		return nil
 	}

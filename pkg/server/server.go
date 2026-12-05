@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/url"
 	stdos "os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -61,6 +63,13 @@ const firmwareFirstCollectTimeout = 30 * time.Second
 
 // Server is the gpud main daemon
 type Server struct {
+	listener      net.Listener
+	httpServer    *http.Server
+	stopOnce      sync.Once
+	cancel        context.CancelFunc
+	metricsSyncer *pkgmetricssyncer.Syncer
+	nvmlInstance  nvidianvml.Instance
+
 	auditLogger log.AuditLogger
 
 	dbRW *sql.DB
@@ -92,6 +101,8 @@ type Server struct {
 
 	gpudInstance *components.GPUdInstance
 	session      *session.Session
+	tokenMu      sync.Mutex // protects session replacement and FIFO setup during shutdown
+	stopped      bool
 
 	enableAutoUpdate        bool
 	autoUpdateExitCode      int
@@ -120,9 +131,60 @@ func createURL(endpoint string) string {
 	return fmt.Sprintf("https://%s", host)
 }
 
-func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager) (_ *Server, retErr error) {
+// New acquires the listening socket before initializing the server.
+func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager) (*Server, error) {
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate config: %w", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", config.Address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire listener: %w", err)
+	}
+	return NewWithListener(ctx, auditLogger, config, packageManager, listener)
+}
+
+// NewWithListener serves HTTPS on an already acquired TCP listener. It takes
+// ownership of listener, closing it on initialization failure or Server.Stop.
+// Callers that log in before constructing the server must acquire the listener
+// before login and retain it until this call, including across credential refresh.
+func NewWithListener(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager, listener net.Listener) (_ *Server, retErr error) {
+	if listener == nil {
+		return nil, errors.New("listener is required")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Server{
+		listener:                listener,
+		cancel:                  cancel,
+		auditLogger:             auditLogger,
+		dbInMemory:              config.DBInMemory,
+		enableAutoUpdate:        config.EnableAutoUpdate,
+		autoUpdateExitCode:      config.AutoUpdateExitCode,
+		rebootCommands:          config.RebootCommands,
+		skipSessionUpdateConfig: config.SkipSessionUpdateConfig,
+		sessionProtocol:         config.SessionProtocol,
+
+		pluginSpecsFile:        config.PluginSpecsFile,
+		pluginSpecsFileManaged: config.PluginSpecsFileManaged,
+	}
+	defer func() {
+		if retErr != nil {
+			s.Stop()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("failed to validate config: %w", err)
+	}
+
+	// Preserve the configured hostname for local requests, but use the port
+	// the kernel assigned when binding an ephemeral address.
+	listenAddress := config.Address
+	if addr, ok := listener.Addr().(*net.TCPAddr); ok {
+		if host, port, err := net.SplitHostPort(config.Address); err == nil && (port == "0" || port == "") {
+			listenAddress = net.JoinHostPort(host, strconv.Itoa(addr.Port))
+		}
 	}
 
 	dataDir, err := lepconfig.ResolveDataDir(config.DataDir)
@@ -130,35 +192,36 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 		return nil, fmt.Errorf("failed to resolve data dir: %w", err)
 	}
 	config.DataDir = dataDir
+	s.dataDir = dataDir
 	if config.State == "" {
 		config.State = lepconfig.StateFilePath(config.DataDir)
 	}
 
-	var dbRW, dbRO *sql.DB
 	if config.DBInMemory {
 		// Use shared in-memory database for both read-write and read-only connections
 		// ref. https://github.com/mattn/go-sqlite3?tab=readme-ov-file#faq
-		dbRW, err = sqlite.Open(":memory:", sqlite.WithCache("shared"))
+		s.dbRW, err = sqlite.Open(":memory:", sqlite.WithCache("shared"))
 		if err != nil {
 			return nil, fmt.Errorf("failed to open in-memory database (for read-write): %w", err)
 		}
-		dbRO, err = sqlite.Open(":memory:", sqlite.WithCache("shared"), sqlite.WithReadOnly(true))
+		s.dbRO, err = sqlite.Open(":memory:", sqlite.WithCache("shared"), sqlite.WithReadOnly(true))
 		if err != nil {
 			return nil, fmt.Errorf("failed to open in-memory database (for read-only): %w", err)
 		}
 		log.Logger.Infow("using in-memory SQLite database", "connection", "file::memory:?cache=shared")
 	} else {
 		// File-based database (config.State is guaranteed to be set earlier)
-		dbRW, err = sqlite.Open(config.State)
+		s.dbRW, err = sqlite.Open(config.State)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open state file (for read-write): %w", err)
 		}
-		dbRO, err = sqlite.Open(config.State, sqlite.WithReadOnly(true))
+		s.dbRO, err = sqlite.Open(config.State, sqlite.WithReadOnly(true))
 		if err != nil {
 			return nil, fmt.Errorf("failed to open state file (for read-only): %w", err)
 		}
 	}
 
+	dbRW, dbRO := s.dbRW, s.dbRO
 	if err := pkgmetadata.CreateTableMetadata(ctx, dbRW); err != nil {
 		return nil, fmt.Errorf("failed to create metadata table: %w", err)
 	}
@@ -242,36 +305,13 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 		time.Minute,
 		config.MetricsRetentionPeriod.Duration,
 	)
+	s.metricsSyncer = syncer
 	syncer.Start()
 
 	promRecorder := pkgmetricsrecorder.NewPrometheusRecorder(ctx, 15*time.Minute, dbRO)
 	promRecorder.Start()
 
-	fifoPath := lepconfig.FifoFilePath(config.DataDir)
-	s := &Server{
-		auditLogger: auditLogger,
-
-		dbRW: dbRW,
-		dbRO: dbRO,
-
-		fifoPath:   fifoPath,
-		dataDir:    config.DataDir,
-		dbInMemory: config.DBInMemory,
-
-		enableAutoUpdate:        config.EnableAutoUpdate,
-		autoUpdateExitCode:      config.AutoUpdateExitCode,
-		rebootCommands:          config.RebootCommands,
-		skipSessionUpdateConfig: config.SkipSessionUpdateConfig,
-		sessionProtocol:         config.SessionProtocol,
-
-		pluginSpecsFile:        config.PluginSpecsFile,
-		pluginSpecsFileManaged: config.PluginSpecsFileManaged,
-	}
-	defer func() {
-		if retErr != nil {
-			s.Stop()
-		}
-	}()
+	s.fifoPath = lepconfig.FifoFilePath(dataDir)
 
 	s.machineID, err = pkgmetadata.ReadMachineID(ctx, dbRO)
 	if err != nil {
@@ -301,6 +341,8 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 	if err != nil {
 		return nil, fmt.Errorf("failed to create NVML instance: %w", err)
 	}
+
+	s.nvmlInstance = nvmlInstance
 
 	// Start early so the first collection overlaps component startup.
 	// It also runs without NVML: CPU-only hosts can report NIC and DOCA versions.
@@ -442,7 +484,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 	}
 	s.epControlPlane = createURL(epControlPlane)
 
-	s.epLocalGPUdServer, err = httputil.CreateURL("https", config.Address, "")
+	s.epLocalGPUdServer, err = httputil.CreateURL("https", listenAddress, "")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create local GPUd server endpoint: %w", err)
 	}
@@ -454,17 +496,60 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 		log.Logger.Warnw("starting session before the first firmware collection finished", "timeout", firmwareFirstCollectTimeout)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.httpServer = &http.Server{
+		Addr:      listenAddress,
+		Handler:   router,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+	}
 	userToken := &UserToken{}
 	go s.updateToken(ctx, metricsSQLiteStore, userToken)
-	go s.startListener(nvmlInstance, syncer, config, router, cert)
+	go s.startListener(config)
 	go updateFromVersionFile(ctx, config.AutoUpdateExitCode, config.VersionFile)
 
 	return s, nil
 }
 
 func (s *Server) Stop() {
+	s.stopOnce.Do(s.stop)
+}
+
+func (s *Server) stop() {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.tokenMu.Lock()
+	s.stopped = true
 	if s.session != nil {
 		s.session.Stop()
+	}
+	if s.fifo != nil {
+		owned, statErr := s.fifo.Stat()
+		current, pathErr := stdos.Lstat(s.fifoPath)
+		if statErr == nil && pathErr == nil && stdos.SameFile(owned, current) {
+			if err := stdos.Remove(s.fifoPath); err != nil && !stdos.IsNotExist(err) {
+				log.Logger.Warnw("failed to remove fifo", "error", err)
+			}
+		}
+		if err := s.fifo.Close(); err != nil {
+			log.Logger.Warnw("failed to close fifo", "error", err)
+		}
+	}
+	s.tokenMu.Unlock()
+
+	if s.gpudInstance != nil && s.gpudInstance.NVSentinel != nil {
+		log.Logger.Debugw("closing nvsentinel receiver")
+		if err := s.gpudInstance.NVSentinel.Close(); err != nil {
+			log.Logger.Warnw("failed to close nvsentinel receiver", "error", err)
+		}
+	}
+	if s.httpServer != nil {
+		_ = s.httpServer.Close()
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
 	}
 
 	if s.componentsRegistry != nil {
@@ -479,11 +564,13 @@ func (s *Server) Stop() {
 		}
 	}
 
-	if s.gpudInstance != nil && s.gpudInstance.NVSentinel != nil {
-		log.Logger.Debugw("closing nvsentinel receiver")
-		if err := s.gpudInstance.NVSentinel.Close(); err != nil {
-			log.Logger.Warnw("failed to close nvsentinel receiver", "error", err)
+	if s.nvmlInstance != nil {
+		if err := s.nvmlInstance.Shutdown(); err != nil {
+			log.Logger.Warnw("failed to shut down NVML instance", "error", err)
 		}
+	}
+	if s.metricsSyncer != nil {
+		s.metricsSyncer.Stop()
 	}
 
 	if s.gpudInstance != nil && s.gpudInstance.RebootEventStore != nil {
@@ -506,17 +593,6 @@ func (s *Server) Stop() {
 			log.Logger.Warnw("failed to close read-only db", "error", cerr)
 		} else {
 			log.Logger.Debugw("successfully closed read-only db")
-		}
-	}
-
-	if s.fifo != nil {
-		if err := s.fifo.Close(); err != nil {
-			log.Logger.Warnw("failed to close fifo", "error", err)
-		}
-	}
-	if s.fifoPath != "" {
-		if err := stdos.Remove(s.fifoPath); err != nil {
-			log.Logger.Warnw("failed to remove fifo", "error", err)
 		}
 	}
 }
@@ -609,125 +685,117 @@ func (s *Server) updateToken(ctx context.Context, metricsStore pkgmetrics.Store,
 	machineID := s.machineID
 	s.machineIDMu.RUnlock()
 
-	var userToken string
 	pipePath := s.fifoPath
 	if dbToken, err := pkgmetadata.ReadToken(ctx, s.dbRO); err == nil {
-		userToken = dbToken
-
 		token.mu.Lock()
-		token.userToken = userToken
+		token.userToken = dbToken
 		token.mu.Unlock()
-	}
-
-	if userToken != "" {
-		machineProof := s.readMachineProof(ctx)
-		var err error
-		s.session, err = session.NewSession(
-			ctx,
-			s.epLocalGPUdServer,
-			s.epControlPlane,
-			userToken,
-			session.WithAuditLogger(s.auditLogger),
-			session.WithMachineID(machineID),
-			session.WithMachineProof(machineProof),
-			session.WithPipeInterval(3*time.Second),
-			session.WithEnableAutoUpdate(s.enableAutoUpdate),
-			session.WithAutoUpdateExitCode(s.autoUpdateExitCode),
-			session.WithRebootCommands(s.rebootCommands),
-			session.WithContainerd(s.gpudInstance.Containerd),
-			session.WithSkipUpdateConfig(s.skipSessionUpdateConfig),
-			session.WithProtocol(s.sessionProtocol),
-			session.WithComponentsRegistry(s.componentsRegistry),
-			session.WithDataDir(s.dataDir),
-			session.WithDBInMemory(s.dbInMemory),
-			session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
-			session.WithMetricsStore(metricsStore),
-			session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {
-				return s.savePluginSpecs(specs)
-			}),
-			session.WithFaultInjector(s.faultInjector),
-			session.WithDB(s.dbRW, s.dbRO),
-		)
-		if err != nil {
-			log.Logger.Errorw("error creating session", "error", err)
+		if dbToken != "" {
+			s.replaceSession(ctx, machineID, dbToken, metricsStore)
 		}
 	}
 
-	if _, err := stdos.Stat(pipePath); err == nil {
-		if err = stdos.Remove(pipePath); err != nil {
-			log.Logger.Errorf("error creating pipe: %v", err)
+	pipe, err := s.openTokenFIFO(pipePath)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			log.Logger.Errorf("error opening token pipe: %v", err)
+		}
+		return
+	}
+	buffer := make([]byte, 1024)
+	for ctx.Err() == nil {
+		n, err := pipe.Read(buffer)
+		if err != nil {
+			if !errors.Is(err, stdos.ErrClosed) {
+				log.Logger.Errorf("error reading token pipe: %v", err)
+			}
 			return
+		}
+		pipeToken := string(buffer[:n])
+		if pipeToken != "" {
+			token.mu.Lock()
+			token.userToken = pipeToken
+			token.mu.Unlock()
+			s.replaceSession(ctx, machineID, pipeToken, metricsStore)
+		}
+	}
+}
+
+// Stop retires the FIFO before releasing the listener. A late-starting token
+// worker must never remove or recreate the next server's FIFO.
+func (s *Server) openTokenFIFO(path string) (*stdos.File, error) {
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	if s.stopped {
+		return nil, context.Canceled
+	}
+	if info, err := stdos.Lstat(path); err == nil {
+		if info.Mode()&stdos.ModeNamedPipe == 0 {
+			return nil, errors.New("token path is not a FIFO")
+		}
+		if err := stdos.Remove(path); err != nil {
+			return nil, err
 		}
 	} else if !stdos.IsNotExist(err) {
-		log.Logger.Errorf("error stat pipe: %v", err)
+		return nil, err
+	}
+	if err := syscall.Mkfifo(path, 0600); err != nil {
+		return nil, err
+	}
+	// On Linux O_RDWR avoids waiting for a writer at open and avoids EOF
+	// between writers. O_NONBLOCK lets Go's poller interrupt Read on Close.
+	pipe, err := stdos.OpenFile(path, stdos.O_RDWR|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := pipe.Stat()
+	if err != nil || info.Mode()&stdos.ModeNamedPipe == 0 {
+		_ = pipe.Close()
+		return nil, errors.New("could not verify open token pipe")
+	}
+	s.fifo = pipe
+	return pipe, nil
+}
+
+func (s *Server) replaceSession(ctx context.Context, machineID, userToken string, metricsStore pkgmetrics.Store) {
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	if s.stopped || ctx.Err() != nil {
 		return
 	}
-
-	if err := syscall.Mkfifo(pipePath, 0666); err != nil {
-		log.Logger.Errorf("error creating pipe: %v", err)
-		return
+	if s.session != nil {
+		s.session.Stop()
 	}
-	for {
-		pipe, err := stdos.OpenFile(pipePath, stdos.O_RDONLY, stdos.ModeNamedPipe)
-		if err != nil {
-			log.Logger.Errorf("error opening named pipe: %v", err)
-			return
-		}
-		buffer := make([]byte, 1024)
-		pipeToken := ""
-		if n, err := pipe.Read(buffer); err != nil {
-			log.Logger.Errorf("error reading pipe: %v", err)
-		} else {
-			pipeToken = string(buffer[:n])
-		}
-
-		if err := pipe.Close(); err != nil {
-			log.Logger.Errorf("error closing pipe: %v", err)
-		}
-		if pipeToken != "" {
-			// WHY: userToken may still hold the startup DB token; after a FIFO
-			// read error, recreating the session with that stale value would
-			// hide the actual failed token handoff.
-			userToken = pipeToken
-			token.mu.Lock()
-			token.userToken = userToken
-			token.mu.Unlock()
-			if s.session != nil {
-				s.session.Stop()
-			}
-			machineProof := s.readMachineProof(ctx)
-			s.session, err = session.NewSession(
-				ctx,
-				s.epLocalGPUdServer,
-				s.epControlPlane,
-				userToken,
-				session.WithAuditLogger(s.auditLogger),
-				session.WithMachineID(machineID),
-				session.WithMachineProof(machineProof),
-				session.WithPipeInterval(3*time.Second),
-				session.WithEnableAutoUpdate(s.enableAutoUpdate),
-				session.WithAutoUpdateExitCode(s.autoUpdateExitCode),
-				session.WithRebootCommands(s.rebootCommands),
-				session.WithContainerd(s.gpudInstance.Containerd),
-				session.WithSkipUpdateConfig(s.skipSessionUpdateConfig),
-				session.WithProtocol(s.sessionProtocol),
-				session.WithComponentsRegistry(s.componentsRegistry),
-				session.WithDataDir(s.dataDir),
-				session.WithDBInMemory(s.dbInMemory),
-				session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
-				session.WithMetricsStore(metricsStore),
-				session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {
-					return s.savePluginSpecs(specs)
-				}),
-				session.WithFaultInjector(s.faultInjector),
-				session.WithDB(s.dbRW, s.dbRO),
-			)
-			if err != nil {
-				log.Logger.Errorw("error creating session", "error", err)
-			}
-		}
-
-		time.Sleep(time.Second)
+	machineProof := s.readMachineProof(ctx)
+	var err error
+	s.session, err = session.NewSession(
+		ctx,
+		s.epLocalGPUdServer,
+		s.epControlPlane,
+		userToken,
+		session.WithAuditLogger(s.auditLogger),
+		session.WithMachineID(machineID),
+		session.WithMachineProof(machineProof),
+		session.WithPipeInterval(3*time.Second),
+		session.WithEnableAutoUpdate(s.enableAutoUpdate),
+		session.WithAutoUpdateExitCode(s.autoUpdateExitCode),
+		session.WithRebootCommands(s.rebootCommands),
+		session.WithContainerd(s.gpudInstance.Containerd),
+		session.WithSkipUpdateConfig(s.skipSessionUpdateConfig),
+		session.WithProtocol(s.sessionProtocol),
+		session.WithComponentsRegistry(s.componentsRegistry),
+		session.WithDataDir(s.dataDir),
+		session.WithDBInMemory(s.dbInMemory),
+		session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
+		session.WithMetricsStore(metricsStore),
+		session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {
+			return s.savePluginSpecs(specs)
+		}),
+		session.WithFaultInjector(s.faultInjector),
+		session.WithDB(s.dbRW, s.dbRO),
+	)
+	if err != nil {
+		log.Logger.Errorw("error creating session", "error", err)
 	}
 }
 
@@ -744,21 +812,26 @@ func (s *Server) readMachineProof(ctx context.Context) string {
 }
 
 func WriteToken(token string, fifoFile string) error {
+	var info stdos.FileInfo
 	var err error
 	for i := 0; i < 10; i++ {
-		if _, err = stdos.Stat(fifoFile); stdos.IsNotExist(err) {
+		if info, err = stdos.Lstat(fifoFile); stdos.IsNotExist(err) {
 			time.Sleep(1 * time.Second)
 			continue
 		} else if err != nil {
 			return fmt.Errorf("failed to stat fifo file: %w", err)
 		}
+		break
 	}
 	if err != nil {
 		return errors.New("server not ready")
 	}
+	if info.Mode()&stdos.ModeNamedPipe == 0 {
+		return errors.New("token path is not a FIFO")
+	}
 
 	var f *stdos.File
-	if f, err = stdos.OpenFile(fifoFile, stdos.O_WRONLY, 0600); err != nil {
+	if f, err = stdos.OpenFile(fifoFile, stdos.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0); err != nil {
 		return fmt.Errorf("failed to open fifo file: %w", err)
 	}
 	defer func() {
@@ -767,6 +840,16 @@ func WriteToken(token string, fifoFile string) error {
 		}
 	}()
 
+	info, err = f.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to stat open token pipe: %w", err)
+	}
+	if info.Mode()&stdos.ModeNamedPipe == 0 {
+		return errors.New("token path is not a FIFO")
+	}
+	if err := f.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		return fmt.Errorf("failed to set token write deadline: %w", err)
+	}
 	_, err = f.Write([]byte(token))
 	if err != nil {
 		return fmt.Errorf("failed to write token: %w", err)
@@ -800,32 +883,12 @@ func doCompact(ctx context.Context, db *sql.DB, compactPeriod time.Duration) {
 	}
 }
 
-func (s *Server) startListener(nvmlInstance nvidianvml.Instance, metricsSyncer *pkgmetricssyncer.Syncer, config *lepconfig.Config, router *gin.Engine, cert tls.Certificate) {
-	defer func() {
-		if nvmlInstance != nil {
-			if err := nvmlInstance.Shutdown(); err != nil {
-				log.Logger.Warnw("failed to shutdown NVML instance", "error", err)
-			}
-		}
+func (s *Server) startListener(config *lepconfig.Config) {
+	log.Logger.Infow("gpud started serving", "address", s.httpServer.Addr, "pluginSpecFile", config.PluginSpecsFile)
 
-		if metricsSyncer != nil {
-			metricsSyncer.Stop()
-		}
-
+	if err := s.httpServer.ServeTLS(s.listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Logger.Warnw("gpud serve failed", "address", s.httpServer.Addr, "error", err)
 		s.Stop()
-	}()
-
-	log.Logger.Infow("gpud started serving", "address", config.Address, "pluginSpecFile", config.PluginSpecsFile)
-
-	srv := &http.Server{
-		Addr:    config.Address,
-		Handler: router,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-		},
-	}
-	if err := srv.ListenAndServeTLS("", ""); err != nil {
-		log.Logger.Warnw("gpud serve failed", "address", config.Address, "error", err)
 		stdos.Exit(1)
 	}
 }

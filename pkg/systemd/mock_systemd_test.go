@@ -3,6 +3,7 @@ package systemd
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -513,4 +514,12 @@ func TestDaemonReload_WithOutputContent(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []byte("reload complete"), result)
 	})
+}
+
+func TestNotifyReadyAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	t.Setenv("NOTIFY_SOCKET", "/example/notify.sock")
+	require.ErrorIs(t, NotifyReady(ctx), context.Canceled)
+	require.Equal(t, "/example/notify.sock", os.Getenv("NOTIFY_SOCKET"))
 }
