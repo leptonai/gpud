@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -111,14 +110,14 @@ func TestNew_WithoutPluginSpecs_WithMockey(t *testing.T) {
 				// constructor test; plugin loading uses the real filesystem/parser.
 				var startListenerCalled atomic.Bool
 				mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {}).Build()
-				mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config, _ *gin.Engine, _ tls.Certificate) {
+				mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config) {
 					startListenerCalled.Store(true)
 				}).Build()
 
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				cfg := &lepconfig.Config{
-					Address:                "127.0.0.1:8443",
+					Address:                "127.0.0.1:0",
 					DataDir:                tmpDir,
 					DBInMemory:             true,
 					MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
@@ -178,7 +177,7 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {
 			updateTokenCalled.Store(true)
 		}).Build()
-		mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config, _ *gin.Engine, _ tls.Certificate) {
+		mockey.Mock((*Server).startListener).To(func(_ *Server, _ nvidianvml.Instance, _ *pkgmetricssyncer.Syncer, _ *lepconfig.Config) {
 			startListenerCalled.Store(true)
 		}).Build()
 		mockey.Mock(updateFromVersionFile).To(func(_ context.Context, _ int, _ string) {
@@ -207,7 +206,7 @@ func TestNew_SuccessPathWithPprofAndPlugins_WithMockey(t *testing.T) {
 		defer cancel()
 
 		cfg := &lepconfig.Config{
-			Address:                "127.0.0.1:8443",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 			EventsRetentionPeriod:  metav1.Duration{Duration: time.Minute},
@@ -289,7 +288,7 @@ func TestNew_SeedMetadataErrorBranches_WithMockey(t *testing.T) {
 				defer cancel()
 
 				cfg := &lepconfig.Config{
-					Address:                "127.0.0.1:8443",
+					Address:                "127.0.0.1:0",
 					DataDir:                tmpDir,
 					MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 					Components:             []string{"none"},
@@ -324,7 +323,7 @@ func TestNew_MetricsStoreCreationError_WithMockey(t *testing.T) {
 		defer cancel()
 
 		cfg := &lepconfig.Config{
-			Address:                "127.0.0.1:8443",
+			Address:                "127.0.0.1:0",
 			DataDir:                tmpDir,
 			MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
 			Components:             []string{"none"},

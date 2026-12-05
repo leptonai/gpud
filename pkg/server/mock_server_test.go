@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -421,7 +423,7 @@ func TestNew_WithMockNVML(t *testing.T) {
 			Components:             []string{"none"},
 		}
 
-		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+		s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 		// Will fail due to mocked CreateURL, but should pass NVML initialization
 		require.Error(t, err)
 		require.Nil(t, s)
@@ -456,7 +458,7 @@ func TestNew_PluginSpecsFileNotFound(t *testing.T) {
 			PluginSpecsFile:        filepath.Join(tmpDir, "nonexistent-plugins.yaml"),
 		}
 
-		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+		s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 		// Should fail at mocked CreateURL, plugin file warning is logged but not an error
 		require.Error(t, err)
 		require.Nil(t, s)
@@ -1340,7 +1342,7 @@ func TestCreateURL_ProtocolVariants(t *testing.T) {
 }
 
 func TestStartListener_ListenErrorExits(t *testing.T) {
-	mockey.PatchConvey("startListener exits when ListenAndServeTLS fails", t, func() {
+	mockey.PatchConvey("startListener exits when ServeTLS fails", t, func() {
 		s := &Server{}
 		cfg := &lepconfig.Config{
 			Address: "127.0.0.1:0",
@@ -1372,11 +1374,12 @@ func TestStartListener_ListenErrorExits(t *testing.T) {
 			syncerStopped = true
 		}).Build()
 
-		mockey.Mock((*http.Server).ListenAndServeTLS).To(func(_ *http.Server, _, _ string) error {
+		mockey.Mock((*http.Server).ServeTLS).To(func(_ *http.Server, _ net.Listener, _, _ string) error {
 			return errors.New("listen failed")
 		}).Build()
 
-		s.startListener(nvml, syncer, cfg, router, cert)
+		s.httpServer = &http.Server{Handler: router, TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+		s.startListener(nvml, syncer, cfg)
 
 		assert.True(t, exitCalled, "expected os.Exit to be invoked")
 		assert.Equal(t, 1, exitCode)

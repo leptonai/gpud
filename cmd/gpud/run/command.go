@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -144,6 +145,44 @@ func Command(cliContext *cli.Context) error {
 		}
 	}
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	start := time.Now()
+
+	signals := make(chan os.Signal, 2048)
+	serverC := make(chan gpudserver.ServerStopper, 1)
+
+	log.Logger.Infof("starting gpud %v", version.Version)
+
+	done := gpudserver.HandleSignals(rootCtx, rootCancel, signals, serverC, func(ctx context.Context) error {
+		if pkgsystemd.SystemctlExists() {
+			if err := pkgsystemd.NotifyStopping(ctx); err != nil {
+				log.Logger.Errorw("notify stopping failed")
+			}
+		}
+		return nil
+	})
+
+	// start the signal handler as soon as we can to make sure that
+	// we don't miss any signals during boot
+	signal.Notify(signals, gpudserver.DefaultSignalsToHandle...)
+	defer signal.Stop(signals)
+
+	// Keep the actual socket reserved through login and server initialization.
+	// A bind-and-close probe would let concurrent starts both reach login.
+	listenAddress := cliContext.String("listen-address")
+	if listenAddress == "" {
+		listenAddress = fmt.Sprintf(":%d", config.DefaultGPUdPort)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(rootCtx, "tcp", listenAddress)
+	if err != nil {
+		return fmt.Errorf("failed to acquire listener before login: %w", err)
+	}
+	defer listener.Close()
+	stopClosingListener := context.AfterFunc(rootCtx, func() { _ = listener.Close() })
+	defer stopClosingListener()
+
 	// Note: login.Login() ALWAYS writes to the persistent state file (via dataDir),
 	// regardless of --db-in-memory flag. The login package doesn't know about in-memory mode.
 	// Only gpud run (via server.New) respects --db-in-memory and creates an in-memory database.
@@ -151,7 +190,7 @@ func Command(cliContext *cli.Context) error {
 		log.Logger.Debugw("attempting control plane login")
 
 		// Create login configuration from CLI context
-		loginCtx, loginCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		loginCtx, loginCancel := context.WithTimeout(rootCtx, 2*time.Minute)
 		defer loginCancel()
 
 		loginCfg := login.LoginConfig{
@@ -194,7 +233,6 @@ func Command(cliContext *cli.Context) error {
 		gin.SetMode(gin.DebugMode)
 	}
 
-	listenAddress := cliContext.String("listen-address")
 	pprof := cliContext.Bool("pprof")
 
 	enableAutoUpdate := cliContext.Bool("enable-auto-update")
@@ -393,7 +431,7 @@ func Command(cliContext *cli.Context) error {
 
 	configOpts = append(configOpts, getSessionCredentialsOptions(dbInMemory, dataDir, controlPlaneEndpoint)...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(rootCtx, time.Minute)
 	cfg, err := config.DefaultConfig(ctx, configOpts...)
 	cancel()
 	if err != nil {
@@ -462,28 +500,6 @@ func Command(cliContext *cli.Context) error {
 		}
 	}
 
-	rootCtx, rootCancel := context.WithCancel(context.Background())
-	defer rootCancel()
-
-	start := time.Now()
-
-	signals := make(chan os.Signal, 2048)
-	serverC := make(chan gpudserver.ServerStopper, 1)
-
-	log.Logger.Infof("starting gpud %v", version.Version)
-
-	done := gpudserver.HandleSignals(rootCtx, rootCancel, signals, serverC, func(ctx context.Context) error {
-		if pkgsystemd.SystemctlExists() {
-			if err := pkgsystemd.NotifyStopping(ctx); err != nil {
-				log.Logger.Errorw("notify stopping failed")
-			}
-		}
-		return nil
-	})
-
-	// start the signal handler as soon as we can to make sure that
-	// we don't miss any signals during boot
-	signal.Notify(signals, gpudserver.DefaultSignalsToHandle...)
 	m, err := gpudmanager.New(cfg.DataDir)
 	if err != nil {
 		return err
@@ -492,10 +508,11 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 
-	server, err := gpudserver.New(rootCtx, auditLogger, cfg, m)
+	server, err := gpudserver.NewWithListener(rootCtx, auditLogger, cfg, m, listener)
 	if err != nil {
 		return err
 	}
+	defer server.Stop()
 	serverC <- server
 
 	if pkgsystemd.SystemctlExists() {

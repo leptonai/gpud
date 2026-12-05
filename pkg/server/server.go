@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/pprof"
 	"net/url"
@@ -61,6 +62,10 @@ const firmwareFirstCollectTimeout = 30 * time.Second
 
 // Server is the gpud main daemon
 type Server struct {
+	listener   net.Listener
+	httpServer *http.Server
+	stopOnce   sync.Once
+
 	auditLogger log.AuditLogger
 
 	dbRW *sql.DB
@@ -120,7 +125,34 @@ func createURL(endpoint string) string {
 	return fmt.Sprintf("https://%s", host)
 }
 
-func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager) (_ *Server, retErr error) {
+// New acquires the listening socket before initializing the server.
+func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager) (*Server, error) {
+	if err := config.Validate(); err != nil {
+		return nil, fmt.Errorf("failed to validate config: %w", err)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", config.Address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire listener: %w", err)
+	}
+	return NewWithListener(ctx, auditLogger, config, packageManager, listener)
+}
+
+// NewWithListener serves HTTPS on an already acquired TCP listener. It takes
+// ownership of listener, closing it on initialization failure or Server.Stop.
+// Callers that log in before constructing the server must acquire the listener
+// before login and retain it until this call, including across credential refresh.
+func NewWithListener(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Config, packageManager *gpudmanager.Manager, listener net.Listener) (_ *Server, retErr error) {
+	if listener == nil {
+		return nil, errors.New("listener is required")
+	}
+	defer func() {
+		if retErr != nil {
+			_ = listener.Close()
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := config.Validate(); err != nil {
 		return nil, fmt.Errorf("failed to validate config: %w", err)
 	}
@@ -249,6 +281,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 
 	fifoPath := lepconfig.FifoFilePath(config.DataDir)
 	s := &Server{
+		listener:    listener,
 		auditLogger: auditLogger,
 
 		dbRW: dbRW,
@@ -454,15 +487,33 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 		log.Logger.Warnw("starting session before the first firmware collection finished", "timeout", firmwareFirstCollectTimeout)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.httpServer = &http.Server{
+		Addr:      config.Address,
+		Handler:   router,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+	}
 	userToken := &UserToken{}
 	go s.updateToken(ctx, metricsSQLiteStore, userToken)
-	go s.startListener(nvmlInstance, syncer, config, router, cert)
+	go s.startListener(nvmlInstance, syncer, config)
 	go updateFromVersionFile(ctx, config.AutoUpdateExitCode, config.VersionFile)
 
 	return s, nil
 }
 
 func (s *Server) Stop() {
+	s.stopOnce.Do(s.stop)
+}
+
+func (s *Server) stop() {
+	if s.httpServer != nil {
+		_ = s.httpServer.Close()
+	}
+	if s.listener != nil {
+		_ = s.listener.Close()
+	}
 	if s.session != nil {
 		s.session.Stop()
 	}
@@ -800,7 +851,7 @@ func doCompact(ctx context.Context, db *sql.DB, compactPeriod time.Duration) {
 	}
 }
 
-func (s *Server) startListener(nvmlInstance nvidianvml.Instance, metricsSyncer *pkgmetricssyncer.Syncer, config *lepconfig.Config, router *gin.Engine, cert tls.Certificate) {
+func (s *Server) startListener(nvmlInstance nvidianvml.Instance, metricsSyncer *pkgmetricssyncer.Syncer, config *lepconfig.Config) {
 	defer func() {
 		if nvmlInstance != nil {
 			if err := nvmlInstance.Shutdown(); err != nil {
@@ -817,14 +868,7 @@ func (s *Server) startListener(nvmlInstance nvidianvml.Instance, metricsSyncer *
 
 	log.Logger.Infow("gpud started serving", "address", config.Address, "pluginSpecFile", config.PluginSpecsFile)
 
-	srv := &http.Server{
-		Addr:    config.Address,
-		Handler: router,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-		},
-	}
-	if err := srv.ListenAndServeTLS("", ""); err != nil {
+	if err := s.httpServer.ServeTLS(s.listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
 		log.Logger.Warnw("gpud serve failed", "address", config.Address, "error", err)
 		stdos.Exit(1)
 	}
