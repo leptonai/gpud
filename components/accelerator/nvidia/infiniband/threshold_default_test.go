@@ -157,6 +157,8 @@ func TestExpectedPortStatesIsZero(t *testing.T) {
 }
 
 func TestGB300DefaultRequiresInfiniBandIntent(t *testing.T) {
+	_, err := SupportsInfinibandPortRate("NVIDIA GB300 NVL72")
+	require.ErrorIs(t, err, ErrNoExpectedPortStates)
 	yes, no := true, false
 	for _, tc := range []struct {
 		configured  types.ExpectedPortStates

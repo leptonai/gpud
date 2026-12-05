@@ -585,5 +585,5 @@ func (fs FabricState) HealthFieldsAvailable() bool {
 			return false
 		}
 	}
-	return fs.HealthSummary <= nvml.GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY
+	return fs.HealthSummary > nvml.GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED && fs.HealthSummary <= nvml.GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY
 }

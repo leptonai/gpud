@@ -43,7 +43,7 @@ import (
 
 const (
 	diskPartitionsTimeout             = 10 * time.Second
-	minDriverMajorForNVMLPlatformInfo = 570
+	minDriverMajorForNVMLPlatformInfo = 565
 )
 
 type diskCommands struct {
@@ -127,7 +127,6 @@ func getMachineInfo(nvmlInstance nvidianvml.Instance, containerdConfig configcom
 	// with that CRD shape so gpud-manager can unmarshal and persist them.
 	if info.GPUInfo != nil {
 		info.GPUInfo.ClusterUUID, info.GPUInfo.CliqueID, info.GPUInfo.Cliques = getGPUFabricIdentifiers(nvmlInstance)
-		info.GPUInfo.ChassisSerial = getGPUChassisSerial(nvmlInstance)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -604,28 +603,19 @@ func getGPUFabricIdentifiers(nvmlInstance nvidianvml.Instance) (string, *uint32,
 	return clusterUUID, cliqueID, cliques
 }
 
-// getGPUChassisSerial returns the chassis serial reported by NVML platform
-// info. The API first shipped with R570; calling it on older drivers can fail
-// during symbol resolution before NVML can return ERROR_NOT_SUPPORTED.
-func getGPUChassisSerial(nvmlInstance nvidianvml.Instance) string {
-	if nvmlInstance.DriverMajor() < minDriverMajorForNVMLPlatformInfo {
-		return ""
-	}
-	var chassis string
-	for uuid, dev := range nvmlInstance.Devices() {
-		platformInfo, ret := dev.GetPlatformInfo()
-		if ret != nvml.SUCCESS {
-			log.Logger.Debugw("failed to get GPU platform info for machine info", "uuid", uuid, "error", nvml.ErrorString(ret))
-			continue
+// sharedChassisSerial promotes the serial only if every visible GPU supplied the same text value.
+func sharedChassisSerial(gpus []apiv1.MachineGPUInstance) string {
+	var serial string
+	for _, gpu := range gpus {
+		if gpu.Platform == nil || gpu.Platform.ChassisSerial == "" {
+			return ""
 		}
-		if serial := strings.TrimRight(string(platformInfo.ChassisSerialNumber[:]), "\x00"); serial != "" {
-			if chassis != "" && chassis != serial {
-				return ""
-			}
-			chassis = serial
+		if serial != "" && gpu.Platform.ChassisSerial != serial {
+			return ""
 		}
+		serial = gpu.Platform.ChassisSerial
 	}
-	return chassis
+	return serial
 }
 
 func GetMachineGPUInfo(nvmlInstance nvidianvml.Instance) (*apiv1.MachineGPUInfo, error) {
@@ -675,6 +665,7 @@ func GetMachineGPUInfo(nvmlInstance nvidianvml.Instance) (*apiv1.MachineGPUInfo,
 		}
 		info.GPUs = append(info.GPUs, gpu)
 	}
+	info.ChassisSerial = sharedChassisSerial(info.GPUs)
 	return info, nil
 }
 

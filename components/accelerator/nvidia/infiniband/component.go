@@ -159,6 +159,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		nicPCICache: make(map[string]string),
 	}
 
+	if profile := gpudInstance.InfinibandExpectedPortStates; profile != nil {
+		c.getThresholdsFunc = func() types.ExpectedPortStates { return *profile }
+	}
 	if gpudInstance.DBRW != nil && gpudInstance.DBRO != nil {
 		var err error
 		c.ibPortsStore, err = infinibandstore.New(gpudInstance.RootCtx, gpudInstance.DBRW, gpudInstance.DBRO)
@@ -457,7 +460,7 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	// no data, skip the evaluation
-	if len(sysClassIBPorts) == 0 {
+	if len(sysClassIBPorts) == 0 && thresholds.Enabled == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = reasonNoIbPortData
 		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)

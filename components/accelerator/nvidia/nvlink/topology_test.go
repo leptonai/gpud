@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/product"
 )
@@ -42,10 +43,12 @@ func (d *topologyDevice) GetFieldValues(values []nvml.FieldValue) nvml.Return {
 
 func TestRemoteAndNVLink5Counters(t *testing.T) {
 	d := &topologyDevice{}
-	r := getRemoteEndpoint(d, 7)
+	r, err := getRemoteEndpoint(d, 7)
+	require.NoError(t, err)
 	require.Equal(t, "switch", r.DeviceType)
 	require.Equal(t, "0000:06:00.0", r.PCIBusID)
-	counters := getLinkFieldCounters(d, 7)
+	counters, err := getLinkFieldCounters(d, 7)
+	require.NoError(t, err)
 	for _, scope := range d.scopes {
 		require.Equal(t, uint32(7), scope)
 	}
@@ -90,9 +93,9 @@ func TestCachedAndWatchdogStatesRetainDomainScope(t *testing.T) {
 	c.currState = apiv1.HealthState{}
 	c.monitoringStartedAt = now.Add(-2 * defaultCheckStaleAfter)
 	state = c.LastHealthStates()[0]
-	require.Equal(t, apiv1.FaultScopeNVLinkDomain, state.FaultScope)
+	require.Empty(t, state.FaultScope)
 	require.Equal(t, apiv1.NotEvaluatedCollection, state.NotEvaluatedReason)
-	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}, state.SuggestedActions.RepairActions)
+	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeIgnoreNoActionRequired}, state.SuggestedActions.RepairActions)
 }
 
 type unavailableTopologyDevice struct {
@@ -100,6 +103,7 @@ type unavailableTopologyDevice struct {
 	typ                        nvml.IntNvLinkDeviceType
 	pciErr, typeErr, fieldsErr nvml.Return
 	valueType                  nvml.ValueType
+	fieldRet                   nvml.Return
 }
 
 func (d *unavailableTopologyDevice) GetNvLinkRemotePciInfo(int) (nvml.PciInfo, nvml.Return) {
@@ -110,6 +114,7 @@ func (d *unavailableTopologyDevice) GetNvLinkRemoteDeviceType(int) (nvml.IntNvLi
 }
 func (d *unavailableTopologyDevice) GetFieldValues(values []nvml.FieldValue) nvml.Return {
 	for i := range values {
+		values[i].NvmlReturn = uint32(d.fieldRet)
 		values[i].ValueType = uint32(d.valueType)
 		binary.NativeEndian.PutUint32(values[i].Value[:], 42)
 	}
@@ -124,27 +129,35 @@ func TestUnavailableAndTypedTopologyEvidence(t *testing.T) {
 		{nvml.NVLINK_DEVICE_TYPE_GPU, "gpu"}, {nvml.NVLINK_DEVICE_TYPE_IBMNPU, "ibm_npu"}, {nvml.IntNvLinkDeviceType(999), "unknown"},
 	} {
 		d := &unavailableTopologyDevice{typ: tc.typ, valueType: nvml.VALUE_TYPE_UNSIGNED_INT}
-		remote := getRemoteEndpoint(d, 2)
+		remote, err := getRemoteEndpoint(d, 2)
+		require.NoError(t, err)
 		require.Equal(t, tc.want, remote.DeviceType)
 		require.Equal(t, uint32(tc.typ), *remote.DeviceTypeCode)
-		for _, counter := range getLinkFieldCounters(d, 2) {
+		fields, err := getLinkFieldCounters(d, 2)
+		require.NoError(t, err)
+		for _, counter := range fields {
 			require.Equal(t, uint64(42), *counter.Value)
 			require.Equal(t, uint32(2), counter.ScopeID)
 		}
 	}
 	d := &unavailableTopologyDevice{pciErr: nvml.ERROR_NOT_SUPPORTED, typeErr: nvml.ERROR_NOT_SUPPORTED, fieldsErr: nvml.ERROR_NOT_SUPPORTED}
-	remote := getRemoteEndpoint(d, 2)
+	remote, err := getRemoteEndpoint(d, 2)
+	require.NoError(t, err)
 	require.Empty(t, remote.PCIBusID)
 	require.Nil(t, remote.DeviceTypeCode)
 	require.NotEmpty(t, remote.Errors["pci_bus_id"])
 	require.NotEmpty(t, remote.Errors["device_type"])
-	for _, counter := range getLinkFieldCounters(d, 2) {
+	fields, err := getLinkFieldCounters(d, 2)
+	require.NoError(t, err)
+	for _, counter := range fields {
 		require.Nil(t, counter.Value)
 		require.NotEmpty(t, counter.Error)
 	}
 	d.fieldsErr = nvml.SUCCESS
 	d.valueType = nvml.VALUE_TYPE_DOUBLE
-	for _, counter := range getLinkFieldCounters(d, 2) {
+	fields, err = getLinkFieldCounters(d, 2)
+	require.NoError(t, err)
+	for _, counter := range fields {
 		require.Nil(t, counter.Value)
 		require.Contains(t, counter.Error, "unexpected NVML value type")
 	}
@@ -153,4 +166,18 @@ func TestUnavailableAndTypedTopologyEvidence(t *testing.T) {
 	data, err := json.Marshal(NVLinkState{Errors: map[string]string{"state": "unavailable"}})
 	require.NoError(t, err)
 	require.NotContains(t, string(data), "feature_enabled")
+}
+
+func TestDeviceFaultDuringOptionalTopologyQuery(t *testing.T) {
+	d := &unavailableTopologyDevice{pciErr: nvml.ERROR_GPU_IS_LOST, fieldsErr: nvml.ERROR_RESET_REQUIRED}
+	remote, err := getRemoteEndpoint(d, 1)
+	require.ErrorIs(t, err, nvmlerrors.ErrGPULost)
+	require.Contains(t, remote.Errors, "pci_bus_id")
+	counters, err := getLinkFieldCounters(d, 1)
+	require.ErrorIs(t, err, nvmlerrors.ErrGPURequiresReset)
+	require.Nil(t, counters["effective_errors"].Value)
+	d.fieldsErr = nvml.SUCCESS
+	d.fieldRet = nvml.ERROR_GPU_IS_LOST
+	_, err = getLinkFieldCounters(d, 1)
+	require.ErrorIs(t, err, nvmlerrors.ErrGPULost)
 }

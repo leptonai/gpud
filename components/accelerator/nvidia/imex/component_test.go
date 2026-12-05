@@ -34,6 +34,8 @@ func TestSnapshotValidation(t *testing.T) {
 		strings.Replace(healthySnapshot, "Node #1 -", "Node #1 *", 1),
 		strings.Replace(healthySnapshot, "Domain State: UP", "", 1),
 		healthySnapshot + healthySnapshot,
+		healthySnapshot + "Domain State: DOWN",
+		strings.Replace(healthySnapshot, "Domain State: UP", "Domain State: NEW", 1),
 	} {
 		_, err := ParseSnapshot(output)
 		require.Error(t, err, output)
@@ -49,6 +51,10 @@ func TestPeerFailuresAndMissingEvidence(t *testing.T) {
 			switch code {
 			case "C":
 				require.Equal(t, apiv1.HealthStateTypeHealthy, s.Health)
+			case "A":
+				require.Equal(t, apiv1.HealthStateTypeDegraded, s.Health)
+				require.True(t, *s.Evaluated)
+				require.Nil(t, s.SuggestedActions)
 			case "I":
 				require.Equal(t, apiv1.HealthStateTypeDegraded, s.Health)
 				require.Equal(t, apiv1.NotEvaluatedPartial, s.NotEvaluatedReason)
@@ -97,4 +103,19 @@ func testComponent(output string, err error) *component {
 		}
 		return output, err
 	}}
+}
+
+func TestUnreachableIMEXObservers(t *testing.T) {
+	// NVIDIA's two-node command-service example prints DOWN when neither observer responds.
+	output := strings.NewReplacer("READY", "UNAVAILABLE", "C C", "I I", "State: UP", "State: DOWN").Replace(healthySnapshot)
+	state := testComponent(output, nil).Check().HealthStates()[0]
+	require.Equal(t, apiv1.HealthStateTypeDegraded, state.Health)
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.Nil(t, state.SuggestedActions)
+
+	output = strings.NewReplacer("192.0.2.2 - UNAVAILABLE", "192.0.2.2 - READY", "1 I I", "1 D C", "State: DOWN", "State: DEGRADED").Replace(output)
+	state = testComponent(output, nil).Check().HealthStates()[0]
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	require.Contains(t, state.Reason, "observer 1 to peer 0: disconnected")
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
 }

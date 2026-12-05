@@ -454,7 +454,7 @@ func (c *component) Check() components.CheckResult {
 			cr.FabricStateReason = cr.reason
 			return cr
 		}
-		if externalFabric && !isRubin {
+		if externalFabric && !isRubin && (report.ObservedFault || (report.Err == nil && !report.AllUnsupported)) {
 			cr.faultScope = apiv1.FaultScopeNVLinkDomain
 		}
 		if report.Err != nil {

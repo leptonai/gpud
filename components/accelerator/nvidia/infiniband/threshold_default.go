@@ -8,10 +8,6 @@ import (
 )
 
 var gpuPortConfigs = map[string]types.ExpectedPortStates{
-	// GB300 NVL72 InfiniBand compute tray: four ConnectX-8 ports at 800 Gb/s.
-	// Ethernet installations must explicitly disable InfiniBand validation.
-	// https://docs.nvidia.com/dsx/ncp/software-reference-guide/data-center-architecture
-	"gb300": {AtLeastPorts: 4, AtLeastRate: 800},
 	// "NVIDIA ConnectX-6 or ConnectX-7 Single Port InfiniBand (default): Up to 200Gbps"
 	// ref. https://docs.nvidia.com/dgx/dgxa100-user-guide/introduction-to-dgxa100.html
 	"a100": {AtLeastPorts: 1, AtLeastRate: 200},
@@ -61,14 +57,28 @@ func SupportsInfinibandPortRate(gpuProductName string) (types.ExpectedPortStates
 // Defaults require explicit InfiniBand intent; zero legacy thresholds also
 // describe Ethernet installations. Never replace a partially specified profile.
 func resolveExpectedPortStates(product string, configured types.ExpectedPortStates) types.ExpectedPortStates {
+	gb300 := strings.Contains(strings.ToLower(product), "gb300")
 	if configured.Enabled == nil {
+		// On GB300 there is no implicit scan default. A complete threshold is
+		// an explicit inventory, including when the enabled field is omitted.
+		if gb300 && !configured.IsZero() {
+			enabled := true
+			configured.Enabled = &enabled
+		}
 		return configured
 	}
 	if !*configured.Enabled {
 		return types.ExpectedPortStates{}
 	}
 	if configured.AtLeastPorts == 0 && configured.AtLeastRate == 0 {
+		// GB300 also supports Ethernet and dual-plane ports. Only a deployment
+		// requesting the reference IB profile should use four 800 Gb/s ports.
+		if gb300 {
+			configured.AtLeastPorts, configured.AtLeastRate = 4, 800
+			return configured
+		}
 		if defaults, err := SupportsInfinibandPortRate(product); err == nil {
+			defaults.Enabled = configured.Enabled
 			return defaults
 		}
 	}

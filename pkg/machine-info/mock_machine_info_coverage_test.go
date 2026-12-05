@@ -47,7 +47,7 @@ type machineInfoCoverageDevice struct {
 
 func newMachineInfoCoverageDevice() *machineInfoCoverageDevice {
 	base := nvidiatestutil.NewMockDeviceWithIDs(
-		&nvmlmock.Device{},
+		&nvmlmock.Device{GetModuleIdFunc: func() (int, nvml.Return) { return 0, nvml.ERROR_NOT_SUPPORTED }},
 		"hopper",
 		"Tesla",
 		"9.0",

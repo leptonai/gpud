@@ -3,10 +3,12 @@ package nvlink
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 
+	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 )
 
@@ -18,9 +20,21 @@ type RemoteEndpoint struct {
 	Errors         map[string]string `json:"errors,omitempty"`
 }
 
-func getRemoteEndpoint(dev device.Device, link int) *RemoteEndpoint {
+// Optional topology fields can be absent, but explicit device loss still needs recovery.
+func deviceFault(ret nvml.Return) error {
+	switch ret {
+	case nvml.ERROR_GPU_IS_LOST:
+		return nvmlerrors.ErrGPULost
+	case nvml.ERROR_RESET_REQUIRED:
+		return nvmlerrors.ErrGPURequiresReset
+	}
+	return nil
+}
+
+func getRemoteEndpoint(dev device.Device, link int) (*RemoteEndpoint, error) {
 	r := &RemoteEndpoint{Errors: make(map[string]string)}
 	pci, ret := dev.GetNvLinkRemotePciInfo(link)
+	pciFault := deviceFault(ret)
 	if ret == nvml.SUCCESS {
 		busID := make([]byte, 0, len(pci.BusId))
 		for _, b := range pci.BusId {
@@ -50,7 +64,7 @@ func getRemoteEndpoint(dev device.Device, link int) *RemoteEndpoint {
 	} else {
 		r.Errors["device_type"] = nvml.ErrorString(ret)
 	}
-	return r
+	return r, errors.Join(pciFault, deviceFault(ret))
 }
 
 // FieldCounter preserves NVML's identity and sample time. NVLink 5 counters
@@ -63,7 +77,7 @@ type FieldCounter struct {
 	Error     string  `json:"error,omitempty"`
 }
 
-func getLinkFieldCounters(dev device.Device, link int) map[string]FieldCounter {
+func getLinkFieldCounters(dev device.Device, link int) (map[string]FieldCounter, error) {
 	fields := []struct {
 		name string
 		id   uint32
@@ -81,6 +95,7 @@ func getLinkFieldCounters(dev device.Device, link int) map[string]FieldCounter {
 		values[i] = nvml.FieldValue{FieldId: f.id, ScopeId: uint32(link)}
 	}
 	ret := dev.GetFieldValues(values)
+	fault := deviceFault(ret)
 	result := make(map[string]FieldCounter, len(fields))
 	for i, f := range fields {
 		v := values[i]
@@ -90,6 +105,9 @@ func getLinkFieldCounters(dev device.Device, link int) map[string]FieldCounter {
 			c.Error = nvml.ErrorString(ret)
 		case nvml.Return(v.NvmlReturn) != nvml.SUCCESS:
 			c.Error = nvml.ErrorString(nvml.Return(v.NvmlReturn))
+			if fault == nil {
+				fault = deviceFault(nvml.Return(v.NvmlReturn))
+			}
 		default:
 			var value uint64
 			switch nvml.ValueType(v.ValueType) {
@@ -106,7 +124,7 @@ func getLinkFieldCounters(dev device.Device, link int) map[string]FieldCounter {
 		}
 		result[f.name] = c
 	}
-	return result
+	return result, fault
 }
 
 // MarshalJSON omits unavailable numeric observations instead of fabricating zeros.

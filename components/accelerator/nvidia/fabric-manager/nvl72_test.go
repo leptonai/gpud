@@ -43,7 +43,14 @@ func TestGB300FabricRetainsEveryGPUWhenOneQueryFails(t *testing.T) {
 	var entries []device.FabricStateEntry
 	require.NoError(t, json.Unmarshal([]byte(s.ExtraInfo["fabric_states"]), &entries))
 	require.Len(t, entries, 4)
+	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeIgnoreNoActionRequired}, s.SuggestedActions.RepairActions)
+	faulty := healthy
+	faulty.HealthSummary = nvml.GPU_FABRIC_HEALTH_SUMMARY_UNHEALTHY
+	inst.devs["GPU-c"] = &evidenceDevice{state: faulty}
+	report = collectFabricState(inst)
+	s = c.Check().HealthStates()[0]
 	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}, s.SuggestedActions.RepairActions)
+	inst.devs["GPU-c"] = &evidenceDevice{state: healthy}
 	inst.devs["GPU-b"] = &evidenceDevice{state: healthy}
 	report = collectFabricState(inst)
 	require.True(t, report.Healthy)

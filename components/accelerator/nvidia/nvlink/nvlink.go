@@ -167,8 +167,17 @@ func getNVLinkWithPolicy(uuid string, dev device.Device, rubin, collectTopology 
 
 		nvlinkState.Errors = map[string]string{"throughput_raw_tx_bytes": "not_collected", "throughput_raw_rx_bytes": "not_collected"}
 		if collectTopology {
-			nvlinkState.Remote = getRemoteEndpoint(dev, link)
-			nvlinkState.FieldCounters = getLinkFieldCounters(dev, link)
+			var endpointErr, fieldErr error
+			nvlinkState.Remote, endpointErr = getRemoteEndpoint(dev, link)
+			nvlinkState.FieldCounters, fieldErr = getLinkFieldCounters(dev, link)
+			// NVIDIA removed nvmlDeviceGetNvLinkErrorCounter on Blackwell.
+			for _, name := range []string{"replay_errors", "recovery_errors", "crc_errors"} {
+				nvlinkState.Errors[name] = nvml.ErrorString(nvml.ERROR_NOT_SUPPORTED)
+			}
+			if err := errors.Join(endpointErr, fieldErr); err != nil {
+				return nvlink, fmt.Errorf("link %d topology: %w", link, err)
+			}
+			continue
 		}
 		var counterErr error
 		for _, sample := range []struct {
@@ -186,7 +195,7 @@ func getNVLinkWithPolicy(uuid string, dev device.Device, rubin, collectTopology 
 				continue
 			}
 			nvlinkState.Errors[sample.name] = nvml.ErrorString(ret)
-			if (rubin || collectTopology) && !nvmlerrors.IsNotSupportError(ret) {
+			if rubin && !nvmlerrors.IsNotSupportError(ret) {
 				var err error = ret
 				if nvmlerrors.IsGPULostError(ret) {
 					err = nvmlerrors.ErrGPULost

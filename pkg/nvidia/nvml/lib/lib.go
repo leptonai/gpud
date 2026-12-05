@@ -147,6 +147,21 @@ func (d *devDevInterface) GetFabricInfoV4() (nvml.GpuFabricInfo_v4, nvml.Return)
 	return d.GetGpuFabricInfo_v4()
 }
 
+// Guard the unversioned entry points against a missing symbol before lazy binding.
+func (d *devDevInterface) GetModuleId() (int, nvml.Return) {
+	if d.lookupSymbol != nil && d.lookupSymbol("nvmlDeviceGetModuleId") != nil {
+		return 0, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+	return d.Device.GetModuleId()
+}
+
+func (d *devDevInterface) GetPlatformInfo() (nvml.PlatformInfo, nvml.Return) {
+	if d.lookupSymbol != nil && d.lookupSymbol("nvmlDeviceGetPlatformInfo") != nil {
+		return nvml.PlatformInfo{}, nvml.ERROR_FUNCTION_NOT_FOUND
+	}
+	return d.Device.GetPlatformInfo()
+}
+
 func (d *devDevInterface) GetArchitecture() (nvml.DeviceArchitecture, nvml.Return) {
 	// go-nvml calls this unversioned C symbol directly. Check the loaded library
 	// first so an older driver cannot terminate the process during lazy linking.

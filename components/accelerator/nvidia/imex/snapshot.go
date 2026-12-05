@@ -79,7 +79,15 @@ func ParseSnapshot(output string) (*Snapshot, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "Domain State:") {
+			if s.DomainState != "" {
+				return nil, fmt.Errorf("multiple domain states")
+			}
 			s.DomainState = strings.TrimSpace(strings.TrimPrefix(line, "Domain State:"))
+			switch s.DomainState {
+			case "UP", "DOWN", "DEGRADED":
+			default:
+				return nil, fmt.Errorf("unknown domain state %q", s.DomainState)
+			}
 			continue
 		}
 		if len(columns) > 0 && line != "" && line[0] >= '0' && line[0] <= '9' {

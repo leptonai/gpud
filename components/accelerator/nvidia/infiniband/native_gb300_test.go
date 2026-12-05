@@ -59,7 +59,18 @@ func TestGB300DefaultThroughNativeSysfsCollector(t *testing.T) {
 	profile.AtLeastPorts, profile.AtLeastRate = 4, 400
 	state = c.Check().HealthStates()[0]
 	require.Equal(t, apiv1.HealthStateTypeHealthy, state.Health)
+	for name := range keep {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name, "ports", "1", "link_layer"), []byte("Ethernet"), 0600))
+	}
+	state = c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	require.Contains(t, state.Reason, "only 0 port(s)")
+	require.True(t, *state.Evaluated)
+	profile.Enabled = nil
+	state = c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
 	enabled = false
+	profile.Enabled = &enabled
 	state = c.Check().HealthStates()[0]
 	require.False(t, *state.Evaluated)
 	require.Equal(t, apiv1.NotEvaluatedPortStates, state.NotEvaluatedReason)

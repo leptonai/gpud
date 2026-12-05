@@ -208,39 +208,45 @@ func (c *component) Start() error {
 
 func (c *component) LastHealthStates() apiv1.HealthStates {
 	c.lastMu.RLock()
-	last := c.lastCheckResult.HealthStates()[0]
+	result := c.lastCheckResult
+	last := result.HealthStates()[0]
+	deviceFault := result != nil && (errors.Is(result.err, nvmlerrors.ErrGPULost) || errors.Is(result.err, nvmlerrors.ErrGPURequiresReset))
 	c.lastMu.RUnlock()
+	if deviceFault {
+		return apiv1.HealthStates{last}
+	}
 	c.mu.RLock()
 	currState := c.currState
 	c.mu.RUnlock()
 	if currState.Health != "" {
 		currState.Evaluation = last.Evaluation
-		currState.ExtraInfo = last.ExtraInfo
-		return apiv1.HealthStates{c.scopeHealthState(currState, last.FaultScope)}
+		if c.hasExternalFabric(last.FaultScope) {
+			currState.FaultScope = apiv1.FaultScopeNVLinkDomain
+			currState.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
+		}
+		return apiv1.HealthStates{currState}
 	}
 
 	if state := c.watchdogHealthState(); state != nil {
 		state.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
-		state.ExtraInfo = last.ExtraInfo
-		return apiv1.HealthStates{c.scopeHealthState(*state, last.FaultScope)}
+		if c.hasExternalFabric(last.FaultScope) {
+			state.SuggestedActions = fabric.SuggestedActions(nil, state.Health)
+		}
+		return apiv1.HealthStates{*state}
 	}
 
 	return apiv1.HealthStates{last}
 }
 
-func (c *component) scopeHealthState(state apiv1.HealthState, lastScope apiv1.FaultScope) apiv1.HealthState {
-	shared := lastScope == apiv1.FaultScopeNVLinkDomain
-	if !shared && c.nvmlInstance != nil {
-		caps := c.nvmlInstance.Capabilities()
-		shared = caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
+func (c *component) hasExternalFabric(lastScope apiv1.FaultScope) bool {
+	if lastScope == apiv1.FaultScopeNVLinkDomain {
+		return true
 	}
-	if shared {
-		state.FaultScope = apiv1.FaultScopeNVLinkDomain
-		if state.Health != apiv1.HealthStateTypeHealthy {
-			state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
-		}
+	if c.nvmlInstance == nil {
+		return false
 	}
-	return state
+	caps := c.nvmlInstance.Capabilities()
+	return caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
 }
 
 func (c *component) Events(ctx context.Context, since time.Time) (apiv1.Events, error) {
@@ -321,7 +327,8 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 	caps := c.nvmlInstance.Capabilities()
-	cr.ExternalFabric = caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
+	blackwellRack := caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
+	cr.ExternalFabric = blackwellRack
 	// gpud scan calls Check directly without Start or an event store. New only
 	// installs this reader in that mode, leaving daemon checks on the syncer path.
 	if c.readAllKmsg != nil {
@@ -331,6 +338,7 @@ func (c *component) Check() components.CheckResult {
 		if err != nil {
 			cr.err = err
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+			cr.ExternalFabric = false
 			cr.reason = "failed to read kmsg"
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -376,7 +384,7 @@ func (c *component) Check() components.CheckResult {
 	var fabricReport *fabric.Report
 	// Rubin may expose a single GPU from a rack even without C2C telemetry.
 	// Probe registration before deciding whether a fabric is present.
-	if (len(devs) > 1 || isRubin) && c.nvmlInstance.FabricStateSupported() {
+	if len(devs) > 0 && (len(devs) > 1 || isRubin || blackwellRack) && c.nvmlInstance.FabricStateSupported() {
 		report := fabric.Collect(devs)
 		switchDetected := false
 		if report.AllUnsupported && c.checkNVSwitchExistsFunc != nil {
@@ -385,7 +393,7 @@ func (c *component) Check() components.CheckResult {
 
 		if !report.UnsupportedWithoutFabric(caps.ExplicitNVL72, switchDetected) {
 			fabricReport = &report
-			cr.ExternalFabric = caps.ExternalFabricCandidate && !isRubin
+			cr.ExternalFabric = caps.ExternalFabricCandidate && !isRubin && (report.ObservedFault || (report.Err == nil && !report.AllUnsupported))
 			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, report.AffectedGPUUUIDs...)
 			if report.Evaluated != nil && !*report.Evaluated {
 				cr.Evaluation = report.Evaluation
@@ -412,7 +420,7 @@ func (c *component) Check() components.CheckResult {
 	// the obvious "zero GPUs have active NVLink" case. If some GPUs are active
 	// and some are not, operators must still configure ExpectedLinkStates to make
 	// partial degradation fail health checks.
-	cr.SystemExpectedNVLink = len(devs) > 1 && (c.nvmlInstance.FabricManagerSupported() || c.nvmlInstance.FabricStateSupported())
+	cr.SystemExpectedNVLink = (blackwellRack && len(devs) > 0) || len(devs) > 1 && (c.nvmlInstance.FabricManagerSupported() || c.nvmlInstance.FabricStateSupported())
 	if isRubin {
 		// Rubin's family-wide FabricState capability permits a query; it does
 		// not prove NVLink connectivity on PCIe-only development systems. The
@@ -481,6 +489,11 @@ func (c *component) Check() components.CheckResult {
 		dev := devs[uuid]
 		nvLink, err := c.getNVLinkFunc(uuid, dev)
 		if err != nil {
+			metricSupported.DeleteLabelValues(uuid)
+			metricFeatureEnabled.DeleteLabelValues(uuid)
+			metricReplayErrors.DeleteLabelValues(uuid)
+			metricRecoveryErrors.DeleteLabelValues(uuid)
+			metricCRCErrors.DeleteLabelValues(uuid)
 			cr.err = errors.Join(cr.err, fmt.Errorf("%s: %w", uuid, err))
 			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			if len(nvLink.States) > 0 {
@@ -549,6 +562,7 @@ func (c *component) Check() components.CheckResult {
 		}
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = "error getting nvlink"
+		cr.ExternalFabric = cr.ExternalFabric && fabricReport != nil && fabricReport.ObservedFault
 		var deviceFault error
 		switch {
 		case errors.Is(cr.err, nvmlerrors.ErrGPULost):

@@ -35,9 +35,11 @@ type Report struct {
 	AllUnsupported   bool
 	Healthy          bool
 	Pending          bool
-	Failed           bool
-	Reason           string
-	Err              error
+	// ObservedFault distinguishes a reported fabric fault from a failed NVML read.
+	ObservedFault bool
+	Failed        bool
+	Reason        string
+	Err           error
 }
 
 func Collect(devices map[string]device.Device) Report {
@@ -87,6 +89,9 @@ func CollectWith(devices map[string]device.Device, get func(device.Device) (devi
 			r.Failed = r.Failed || len(state.GetHealthIssues()) > 0
 		} else if len(issues) > 0 {
 			r.Failed = true
+		}
+		if (state.State == nvml.GPU_FABRIC_STATE_COMPLETED && state.Status != nvml.SUCCESS) || len(state.GetHealthIssues()) > 0 {
+			r.ObservedFault = true
 		}
 		if len(issues) > 0 {
 			r.AffectedGPUUUIDs = append(r.AffectedGPUUUIDs, uuid)

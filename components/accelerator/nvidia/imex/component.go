@@ -35,10 +35,6 @@ type component struct {
 func New(instance *components.GPUdInstance) (components.Component, error) {
 	ctx, cancel := context.WithCancel(instance.RootCtx)
 	c := &component{ctx: ctx, cancel: cancel, config: instance.NVIDIAToolOverwrites.IMEX, run: runCommand}
-	if instance.NVMLInstance != nil {
-		caps := instance.NVMLInstance.Capabilities()
-		c.required = caps.ExplicitNVL72 && caps.ExternalFabricCandidate && !caps.Rubin
-	}
 	if c.config.Required != nil {
 		c.required = *c.config.Required
 	}
@@ -105,36 +101,54 @@ func (c *component) Check() components.CheckResult {
 		r.state.Reason = "IMEX connectivity evidence unavailable"
 		r.state.Error = err.Error()
 	}
-	var failures []string
+	var failures, transitions []string
 	// A missing command service does not prove the daemon has stopped.
 	if serviceErr != nil && (strings.TrimSpace(service) == "inactive" || strings.TrimSpace(service) == "failed") {
 		failures = append(failures, "local IMEX daemon is "+strings.TrimSpace(service))
 	}
 	if s := r.snapshot; s != nil {
-		if s.Daemon != "READY" {
-			failures = append(failures, "local IMEX daemon reports "+s.Daemon)
+		// NVIDIA DCGM documents the IMEX daemon lifecycle in DCGM_FI_IMEX_DAEMON_STATUS.
+		recordDaemon := func(label, daemon string) {
+			reason := label + " reports " + daemon
+			switch daemon {
+			case "READY":
+			case "INITIALIZING", "STARTING_AUTH_SERVER", "WAITING_FOR_PEERS", "WAITING_FOR_RECOVERY", "INIT_GPU":
+				transitions = append(transitions, reason)
+			case "SHUTTING_DOWN":
+				failures = append(failures, reason)
+			default:
+				r.state.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+			}
 		}
+		recordDaemon("local IMEX daemon", s.Daemon)
+		peerAddresses := make(map[int]string, len(s.Peers))
 		for _, p := range s.Peers {
-			if p.Status == "connected" && p.Daemon != "READY" {
-				failures = append(failures, fmt.Sprintf("peer %d (%s) daemon reports %s", p.NodeID, p.Address, p.Daemon))
-			}
-			if p.Status != "connected" && p.Status != "unavailable" {
-				failures = append(failures, fmt.Sprintf("peer %d (%s): %s", p.NodeID, p.Address, p.Status))
-			}
+			recordDaemon(fmt.Sprintf("peer %d (%s) daemon", p.NodeID, p.Address), p.Daemon)
+			peerAddresses[p.NodeID] = p.Address
 		}
 		for observer, row := range s.Matrix {
 			for peer, status := range row {
-				if status == "unavailable" {
+				if status == "connected" {
+					continue
+				}
+				if status == "unavailable" || observer == peer {
 					r.state.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
 					continue
 				}
-				if observer != s.NodeID && observer != peer && status != "connected" {
-					failures = append(failures, fmt.Sprintf("observer %d to peer %d: %s", observer, peer, status))
+				reason := fmt.Sprintf("observer %d to peer %d: %s", observer, peer, status)
+				if observer == s.NodeID {
+					reason = fmt.Sprintf("peer %d (%s): %s", peer, peerAddresses[peer], status)
+				}
+				if status == "authenticating" {
+					transitions = append(transitions, reason)
+				} else {
+					failures = append(failures, reason)
 				}
 			}
 		}
 		// Retain remote-only failures too; never infer a physical culprit here.
-		if s.DomainState != "UP" && len(failures) == 0 {
+		// The CLI synthesizes DOWN/DEGRADED when observers are unreachable.
+		if s.DomainState != "UP" && *r.state.Evaluated && len(failures) == 0 && len(transitions) == 0 {
 			failures = append(failures, "IMEX domain reports "+s.DomainState)
 		}
 		if len(c.config.ExpectedAddresses) > 0 {
@@ -159,7 +173,11 @@ func (c *component) Check() components.CheckResult {
 		r.state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
 	} else if r.state.NotEvaluatedReason == apiv1.NotEvaluatedPartial {
 		r.state.Health = apiv1.HealthStateTypeDegraded
-		r.state.Reason = "IMEX connectivity evidence incomplete; see unavailable paths in the connectivity matrix"
+		r.state.Reason = "IMEX connectivity evidence incomplete; see daemon and path observations"
+	} else if len(transitions) > 0 {
+		sort.Strings(transitions)
+		r.state.Health = apiv1.HealthStateTypeDegraded
+		r.state.Reason = strings.Join(transitions, "; ")
 	} else if err == nil {
 		r.state.Reason = "IMEX daemon ready and all configured peers connected"
 	}

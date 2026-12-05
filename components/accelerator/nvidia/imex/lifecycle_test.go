@@ -67,7 +67,7 @@ func TestConstructorAndLifecycle(t *testing.T) {
 	cmp, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: &rackInstance{}, NVIDIAToolOverwrites: common.ToolOverwrites{IMEX: common.IMEXConfig{Command: []string{"ctl"}, ServiceCommand: []string{"service"}, ConfigFile: "custom.cfg"}}})
 	require.NoError(t, err)
 	defer func(c components.Component) { require.NoError(t, c.Close()) }(cmp)
-	require.True(t, cmp.IsSupported())
+	require.False(t, cmp.IsSupported(), "rack identity does not establish IMEX deployment mode")
 	c := cmp.(*component)
 	require.Equal(t, "custom.cfg", c.config.ConfigFile)
 	cmp, err = New(&components.GPUdInstance{RootCtx: context.Background()})
@@ -82,8 +82,8 @@ func TestDomainEvidenceFailures(t *testing.T) {
 		expected                       []string
 		partial                        bool
 	}{
-		{name: "local daemon", old: "* - READY", replacement: "* - STARTING", reason: "local IMEX daemon reports STARTING"},
-		{name: "peer daemon", old: "192.0.2.2 - READY", replacement: "192.0.2.2 - STARTING", reason: "peer 1 (192.0.2.2) daemon reports STARTING"},
+		{name: "local daemon", old: "* - READY", replacement: "* - SHUTTING_DOWN", reason: "local IMEX daemon reports SHUTTING_DOWN"},
+		{name: "peer daemon", old: "192.0.2.2 - READY", replacement: "192.0.2.2 - SHUTTING_DOWN", reason: "peer 1 (192.0.2.2) daemon reports SHUTTING_DOWN"},
 		{name: "remote observation", old: "1 C C", replacement: "1 D C", reason: "observer 1 to peer 0: disconnected"},
 		{name: "domain", old: "Domain State: UP", replacement: "Domain State: DOWN", reason: "IMEX domain reports DOWN"},
 		{name: "partial remote", old: "1 C C", replacement: "1 I C", reason: "IMEX connectivity evidence incomplete", partial: true},
@@ -166,4 +166,14 @@ func TestMalformedSnapshotIdentityAndRows(t *testing.T) {
 	}
 	_, err := ParseSnapshot(strings.Replace(healthySnapshot, `Nodes From\To 0 1`, `Nodes From\To 0 1`+"\n"+`Nodes From\To 0 1`, 1))
 	require.ErrorContains(t, err, "multiple connectivity matrices")
+}
+
+func TestStartingAndUnknownDaemons(t *testing.T) {
+	for _, daemon := range []string{"INITIALIZING", "STARTING_AUTH_SERVER", "WAITING_FOR_PEERS", "WAITING_FOR_RECOVERY", "INIT_GPU", "future_state"} {
+		output := strings.NewReplacer("READY", daemon, "State: UP", "State: DEGRADED").Replace(healthySnapshot)
+		state := testComponent(output, nil).Check().HealthStates()[0]
+		require.Equal(t, apiv1.HealthStateTypeDegraded, state.Health)
+		require.Nil(t, state.SuggestedActions)
+		require.Equal(t, daemon != "future_state", *state.Evaluated)
+	}
 }

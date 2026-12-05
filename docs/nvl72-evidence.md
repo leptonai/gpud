@@ -16,8 +16,9 @@ corroborating diagnostics.
   `components/accelerator/nvidia/fabric-manager/`.
 - **Physical position.** Each GPU has raw platform coordinates, platform API
   version and independent `deviceModuleId`. Zero and NVML sentinel values are
-  preserved. Query failures are explicit. Conflicting chassis serials do not
-  select an arbitrary rack. Code: `pkg/machine-info/platform.go`,
+  preserved. The module ID is available from R535 and platform info from R565. R570 renamed the location fields.
+  All visible GPUs must agree before GPUd emits a machine-level chassis serial.
+  A binary identifier is available in full as per-GPU `chassisSerialHex`. Code: `pkg/machine-info/platform.go`,
   `api/v1/platform.go`.
 - **IMEX.** `extra_info.imex` includes local daemon status, peers and a directed
   connectivity matrix. It is read-only. Code:
@@ -59,9 +60,9 @@ enabling automated repair.
 
 ## IMEX configuration
 
-The component is registered with the normal NVIDIA components. It is required by
-default when the effective Blackwell topology explicitly identifies an NVL72
-rack. Set `required: true` on persistent deployments with a generic GPU name. Persistent IMEX deployments must enable the NVIDIA
+Set `required: true` when the deployment requires a persistent IMEX domain.
+GPU identity alone cannot distinguish a persistent service from job-scoped IMEX.
+Persistent deployments must enable the NVIDIA
 command service and make its configuration and binary accessible to GPUd. The
 checker uses the documented `-N` snapshot text format, validates the complete
 matrix, limits output to 2 MiB, bounds the check to 20 seconds, and polls every
@@ -93,7 +94,9 @@ absent and retain scheduler-owned job health validation. This configuration is
 read at GPUd startup; it is not a job lifecycle controller. Confirm the
 deployment model before rollout. Unsupported output versions remain explicitly
 unevaluated; do not silently accept a different format or use daemon readiness
-as a substitute for peer connectivity.
+as a substitute for peer connectivity. When every observer is unavailable,
+the CLI can report `DOWN` with an all-`I` matrix. GPUd returns partial coverage.
+A reachable peer reporting a disconnect still identifies an observed outage.
 
 ## InfiniBand intent
 
@@ -161,9 +164,11 @@ these hardware and deployment qualification steps.
 - [IMEX command
   service](https://docs.nvidia.com/multi-node-nvlink-systems/imex-guide/cmdservice.html):
   snapshot format and connectivity statuses.
+- [DCGM field identifiers](https://docs.nvidia.com/datacenter/dcgm/latest/dcgm-api/dcgm-api-field-ids.html)
+  list the IMEX daemon lifecycle states.
 - [IMEX deployment
   models](https://docs.nvidia.com/multi-node-nvlink-systems/imex-guide/deployment.html):
   persistent and job-scoped operation.
-- [NVIDIA cloud
-  architecture](https://docs.nvidia.com/dsx/ncp/software-reference-guide/data-center-architecture):
-  reference GB300 networking topology.
+- The [GB300 tray hardware](https://docs.nvidia.com/reference-architectures/nvl72-ai-factory/components)
+  and [network architecture](https://docs.nvidia.com/reference-architectures/nvl72-ai-factory/network-logical-architecture)
+  describe the ConnectX-8 interfaces and single- and dual-plane network layouts.

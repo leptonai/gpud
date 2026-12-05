@@ -48,7 +48,7 @@ func evaluateHealthStateWithThresholds(thresholds types.ExpectedPortStates, ibpo
 	}
 
 	// just skip the evaluation
-	if len(ibports) == 0 {
+	if len(ibports) == 0 && thresholds.Enabled == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = reasonNoIbPortData
 		log.Logger.Warnw(cr.reason)
