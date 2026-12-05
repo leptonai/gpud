@@ -1,10 +1,12 @@
 package xid
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"time"
 
+	"github.com/leptonai/gpud/pkg/eventstore"
 	"github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
 )
@@ -25,21 +27,22 @@ type collectorReplay struct {
 
 // contains recognizes buffered recovery records already persisted by the other
 // collector. Only read history once and only if an exact store lookup missed.
-func (r *collectorReplay) contains(c *component, message kmsg.Message) (bool, error) {
+func (r *collectorReplay) contains(ctx context.Context, bucket eventstore.Bucket, message kmsg.Message) (bool, error) {
 	if message.Timestamp.After(r.started.Add(collectorClockTolerance)) {
 		return false, nil
 	}
 	if r.records == nil {
-		events, err := c.eventBucket.Get(c.ctx, host.BootTime().Add(-time.Second))
+		events, err := bucket.Get(ctx, host.BootTime().Add(-time.Second))
 		if err != nil {
 			return false, err
 		}
 		r.records = make(map[recoveryRecord][]time.Time)
+		fromSensor := message.BootID != ""
 		for _, ev := range events {
 			sequence := ev.ExtraInfo[eventKeyKmsgSequence]
 			bootID := ev.ExtraInfo[eventKeyKmsgBootID]
 			storedBySensor := bootID != ""
-			if sequence == "" || storedBySensor == c.experimentalHealthValidation {
+			if sequence == "" || storedBySensor == fromSensor {
 				continue
 			}
 			if bootID != "" && bootID != host.BootID() {

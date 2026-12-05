@@ -14,7 +14,6 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	"github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/log"
@@ -61,6 +60,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		if os.Geteuid() == 0 {
 			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, Match, c.eventBucket)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -68,10 +68,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
-		if gpudInstance.ExperimentalHealthValidation {
-			c.readAllKmsg = componentkmsg.ReadMessages
-		}
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 
 	return c, nil

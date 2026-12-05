@@ -21,7 +21,6 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
@@ -106,12 +105,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.kmsgWatcher, err = componentkmsg.NewWatcher(cctx, gpudInstance.KernelStream().Subscribe)
-			} else {
-				c.kmsgWatcher, err = kmsg.NewWatcher()
-			}
+			c.kmsgWatcher, err = gpudInstance.NewKernelWatcher(cctx)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -119,10 +115,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
-		if gpudInstance.ExperimentalHealthValidation {
-			c.readAllKmsg = componentkmsg.ReadMessages
-		}
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 
 	if gpudInstance.NVSentinel != nil && c.eventBucket != nil {

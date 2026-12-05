@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -16,17 +17,17 @@ import (
 // Useful to debug "failed to create shim task: OCI" due to insufficient BPF JIT buffer.
 // ref. https://github.com/awslabs/amazon-eks-ami/issues/1179
 // ref. https://github.com/deckhouse/deckhouse/issues/7402
-func getHealthValidationBPFJITBufferBytes() (uint64, error) {
+func getHealthValidationBPFJITBufferBytes(ctx context.Context) (uint64, error) {
 	if !isLinux() {
 		return 0, nil
 	}
 
-	b, err := readHealthValidationBPFJITBufferBytes(nil)
+	b, err := readHealthValidationBPFJITBufferBytes(ctx, nil)
 
 	// if not root, this can fail
 	// e.g.,
 	// "open /proc/vmallocinfo: permission denied"
-	if err != nil && os.Geteuid() != 0 {
+	if errors.Is(err, fs.ErrPermission) && os.Geteuid() != 0 {
 		return 0, nil
 	}
 
@@ -35,8 +36,8 @@ func getHealthValidationBPFJITBufferBytes() (uint64, error) {
 
 // readHealthValidationBPFJITBufferBytes selects only BPF accounting; it does not read /proc/meminfo.
 // A nil filesystem reads the host's /proc/vmallocinfo.
-func readHealthValidationBPFJITBufferBytes(files fs.FS) (uint64, error) {
-	batch, err := memorysensor.New(files).Measure(context.Background(), collect.WithSignalID(memorysignals.BPFJITBytes.ID()))
+func readHealthValidationBPFJITBufferBytes(ctx context.Context, files fs.FS) (uint64, error) {
+	batch, err := memorysensor.New(files).Measure(ctx, collect.WithSignalID(memorysignals.BPFJITBytes.ID()))
 	if err != nil {
 		return 0, err
 	}
@@ -54,6 +55,9 @@ func bpfJITBytesFromObservations(batch *observation.ObservationBatch) (uint64, e
 		return 0, fmt.Errorf("BPF JIT sensor returned unexpected signal %q", reading.GetSignalId())
 	}
 	if failure := reading.GetCollectionError(); failure != nil {
+		if failure.Category == observation.CollectionErrorCategoryPermissionDenied {
+			return 0, fmt.Errorf("BPF JIT collection %s: %s: %w", failure.Category, failure.Detail, fs.ErrPermission)
+		}
 		return 0, fmt.Errorf("BPF JIT collection %s: %s", failure.Category, failure.Detail)
 	}
 	value, ok := reading.GetValue().GetKind().(*observation.Value_UintValue)

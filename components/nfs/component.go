@@ -161,6 +161,7 @@ func newComponent(
 				kmsg.WithCacheKeyTruncateSeconds(300),
 			)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}

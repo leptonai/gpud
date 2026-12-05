@@ -23,7 +23,6 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
@@ -109,6 +108,12 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		c.devices = gpudInstance.NVMLInstance.Devices()
 	}
 
+	matchRecovery := isRecoveryMessage
+	if c.experimentalHealthValidation {
+		matchRecovery = isSensorRecoveryMessage
+	}
+	recoveryDedup := kmsg.WithExactDedupMatch(matchRecovery)
+
 	if gpudInstance.EventStore != nil {
 		var err error
 		c.eventBucket, err = gpudInstance.EventStore.Bucket(Name)
@@ -118,12 +123,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			if gpudInstance.ExperimentalHealthValidation {
-				c.kmsgWatcher, err = componentkmsg.NewWatcher(cctx, gpudInstance.KernelStream().Subscribe, kmsg.WithExactDedupMatch(isSensorRecoveryMessage))
-			} else {
-				c.kmsgWatcher, err = kmsg.NewWatcher(kmsg.WithExactDedupMatch(isRecoveryMessage))
-			}
+			c.kmsgWatcher, err = gpudInstance.NewKernelWatcher(cctx, recoveryDedup)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -131,12 +133,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = func(ctx context.Context) ([]kmsg.Message, error) {
-			return kmsg.ReadAllWithOptions(ctx, kmsg.WithExactDedupMatch(isRecoveryMessage))
-		}
-		if gpudInstance.ExperimentalHealthValidation {
-			c.readAllKmsg = readKernelMessages
-		}
+		c.readAllKmsg = gpudInstance.KernelReader(recoveryDedup)
 	}
 
 	if gpudInstance.NVSentinel != nil && c.eventBucket != nil {
@@ -672,13 +669,16 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				event.ExtraInfo[EventKeyErrorXidData] = strconv.FormatInt(int64(xidErr.Xid), 10)
 			}
 			sameEvent, err := c.eventBucket.Find(c.ctx, event)
-			seen := sameEvent != nil
-			if err == nil && !seen && xidErr.Xid == 154 {
-				seen, err = replay.contains(c, message)
-			}
 			if err != nil {
 				logger.Errorw("failed to check event existence", "error", err)
 				continue
+			}
+			seen := sameEvent != nil
+			if !seen && xidErr.Xid == 154 {
+				seen, err = replay.contains(c.ctx, c.eventBucket, message)
+				if err != nil {
+					logger.Warnw("could not check collector replay, recording recovery event", "error", err)
+				}
 			}
 			if seen {
 				logger.Infow("find the same event, skip inserting it")

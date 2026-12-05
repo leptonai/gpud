@@ -67,6 +67,18 @@ func TestKernelSensorPartialFailure(t *testing.T) {
 	}
 }
 
+func TestMalformedKernelRecordPreservesAdjacentMessages(t *testing.T) {
+	sensor, err := newSensor(func(context.Context) ([]kmsgsource.Message, error) {
+		return []kmsgsource.Message{kernelTestRecord(1, "first"), kernelTestRecord(-1, "invalid"), kernelTestRecord(3, "last")}, nil
+	})
+	require.NoError(t, err)
+	records, err := kernelTestMessages(t.Context(), sensor)
+	require.Error(t, err)
+	require.Len(t, records, 2)
+	assert.Equal(t, "first", records[0].Message)
+	assert.Equal(t, "last", records[1].Message)
+}
+
 func TestCollectKernelRecordsCanceled(t *testing.T) {
 	sensor, err := newSensor(func(context.Context) ([]kmsgsource.Message, error) {
 		t.Error("canceled collection must not read")
@@ -86,6 +98,7 @@ func TestRecordsFromObservations(t *testing.T) {
 		Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_StringValue{StringValue: "body"}}}}
 	priority := &observation.Observation{SignalId: kmsgsignals.Priority.ID(), Target: target, ObservedAt: at,
 		Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_IntValue{IntValue: 6}}}}
+	inconsistent := &observation.Observation{SignalId: priority.SignalId, Target: target, ObservedAt: timestamppb.New(at.AsTime().Add(time.Second)), Outcome: priority.Outcome}
 	for _, tc := range []struct {
 		name  string
 		batch *observation.ObservationBatch
@@ -98,6 +111,7 @@ func TestRecordsFromObservations(t *testing.T) {
 		{name: "missing priority", batch: &observation.ObservationBatch{Observations: []*observation.Observation{message}}, fail: true},
 		{name: "missing body", batch: &observation.ObservationBatch{Observations: []*observation.Observation{priority}}, fail: true},
 		{name: "duplicate body", batch: &observation.ObservationBatch{Observations: []*observation.Observation{message, message, priority}}, fail: true},
+		{name: "inconsistent timestamps", batch: &observation.ObservationBatch{Observations: []*observation.Observation{message, inconsistent}}, fail: true},
 		{name: "priority first", batch: &observation.ObservationBatch{Observations: []*observation.Observation{priority, message}}, count: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

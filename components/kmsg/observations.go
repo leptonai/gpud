@@ -16,67 +16,92 @@ type recordID struct {
 	sequence int64
 }
 
-// Messages is the shared kernel-record shim for GPUd components.
-// It preserves encounter order and keeps partial data separate from failures.
+type kernelRecord struct {
+	message        rawkmsg.Message
+	body, priority bool
+	err            error
+}
+
+// Messages preserves the order of kernel records and reports failures alongside
+// complete records from the same collection.
 func Messages(batch *observation.ObservationBatch) ([]rawkmsg.Message, error) {
 	if batch == nil {
 		return nil, fmt.Errorf("kmsg sensor returned no observation batch")
 	}
-	type entry struct {
-		id             recordID
-		message        rawkmsg.Message
-		body, priority bool
-	}
-	entries := make([]entry, 0, len(batch.Observations)/2)
+	var sourceErr error
+	var failures []error
+	records := make([]kernelRecord, 0, len(batch.Observations)/2)
 	indexes := make(map[recordID]int)
-	var resultErr error
 	for _, reading := range batch.Observations {
 		if failure := reading.GetCollectionError(); failure != nil {
-			if resultErr == nil {
-				resultErr = fmt.Errorf("kmsg collection %s: %s", failure.Category, failure.Detail)
+			// The sensor reports a source failure once per selected signal.
+			if sourceErr == nil {
+				sourceErr = fmt.Errorf("kmsg collection %s: %s", failure.Category, failure.Detail)
 			}
 			continue
 		}
 		target := reading.GetTarget().GetKernelRecord()
-		if target.GetBootId() == "" || target.GetSequence() < 0 || reading.GetObservedAt() == nil || reading.GetObservedAt().CheckValid() != nil {
-			return nil, fmt.Errorf("kmsg observation requires boot identity, sequence, and timestamp")
-		}
 		id := recordID{bootID: target.GetBootId(), sequence: target.GetSequence()}
 		sequence := int(id.sequence)
-		if int64(sequence) != id.sequence {
-			return nil, fmt.Errorf("kmsg sequence number %d overflows int", id.sequence)
-		}
-		index, found := indexes[id]
-		if !found {
-			index = len(entries)
-			indexes[id] = index
-			entries = append(entries, entry{id: id, message: rawkmsg.Message{BootID: id.bootID, SequenceNumber: sequence, Timestamp: metav1.NewTime(reading.ObservedAt.AsTime())}})
-		}
-		record := &entries[index]
-		switch reading.SignalId {
-		case kmsgsignals.Message.ID():
-			value, ok := reading.GetValue().GetKind().(*observation.Value_StringValue)
-			if !ok || record.body {
-				return nil, fmt.Errorf("kmsg record %v has invalid or duplicate message", id)
-			}
-			record.message.Message, record.body = value.StringValue, true
-		case kmsgsignals.Priority.ID():
-			value, ok := reading.GetValue().GetKind().(*observation.Value_IntValue)
-			if !ok || record.priority || int64(int(value.IntValue)) != value.IntValue {
-				return nil, fmt.Errorf("kmsg record %v has invalid or duplicate priority", id)
-			}
-			record.message.Priority, record.priority = int(value.IntValue), true
-		default:
-			return nil, fmt.Errorf("unexpected kmsg signal %q", reading.SignalId)
-		}
-	}
-	records := make([]rawkmsg.Message, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.body || !entry.priority {
-			resultErr = errors.Join(resultErr, fmt.Errorf("incomplete kmsg record %v", entry.id))
+		if id.bootID == "" || id.sequence < 0 || int64(sequence) != id.sequence {
+			failures = append(failures, fmt.Errorf("invalid kmsg record identity %v", id))
 			continue
 		}
-		records = append(records, entry.message)
+		i, found := indexes[id]
+		if !found {
+			i = len(records)
+			indexes[id] = i
+			records = append(records, kernelRecord{message: rawkmsg.Message{BootID: id.bootID, SequenceNumber: sequence}})
+		}
+		record := &records[i]
+		if record.err == nil {
+			record.err = record.add(reading)
+		}
 	}
-	return records, resultErr
+
+	messages := make([]rawkmsg.Message, 0, len(records))
+	for _, record := range records {
+		if record.err != nil || !record.body || !record.priority {
+			err := record.err
+			if err == nil {
+				err = errors.New("incomplete message or priority")
+			}
+			failures = append(failures, fmt.Errorf("kmsg record %s/%d: %w", record.message.BootID, record.message.SequenceNumber, err))
+			continue
+		}
+		messages = append(messages, record.message)
+	}
+	if sourceErr != nil {
+		failures = append(failures, sourceErr)
+	}
+	return messages, errors.Join(failures...)
+}
+
+func (r *kernelRecord) add(reading *observation.Observation) error {
+	at := reading.GetObservedAt()
+	if at == nil || at.CheckValid() != nil {
+		return errors.New("invalid observation timestamp")
+	}
+	ts := at.AsTime()
+	if (r.body || r.priority) && !r.message.Timestamp.Time.Equal(ts) {
+		return errors.New("inconsistent observation timestamps")
+	}
+	r.message.Timestamp = metav1.NewTime(ts)
+	switch reading.SignalId {
+	case kmsgsignals.Message.ID():
+		value, ok := reading.GetValue().GetKind().(*observation.Value_StringValue)
+		if !ok || r.body {
+			return errors.New("invalid or duplicate message")
+		}
+		r.message.Message, r.body = value.StringValue, true
+	case kmsgsignals.Priority.ID():
+		value, ok := reading.GetValue().GetKind().(*observation.Value_IntValue)
+		if !ok || r.priority || int64(int(value.IntValue)) != value.IntValue {
+			return errors.New("invalid or duplicate priority")
+		}
+		r.message.Priority, r.priority = int(value.IntValue), true
+	default:
+		return fmt.Errorf("unexpected signal %q", reading.SignalId)
+	}
+	return nil
 }

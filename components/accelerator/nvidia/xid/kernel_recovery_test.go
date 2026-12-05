@@ -3,6 +3,8 @@ package xid
 import (
 	"context"
 	"errors"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	"github.com/leptonai/gpud/components"
 	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/kmsg"
 )
@@ -58,16 +61,23 @@ func TestKernelSensorPreservesRecurringRecoveryTransitions(t *testing.T) {
 }
 
 func TestKernelSnapshotPreservesRecurringRecoveryTransitions(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("kernel snapshot reader is available on Linux")
+	}
 	t.Setenv("KMSG_FILE_PATH", "")
 	mockey.PatchConvey("snapshot preserves recurring recovery transitions", t, func() {
 		source := recurringRecoveryRecords()
 		mockey.Mock(kmsgsource.ReadAll).To(func(context.Context) ([]kmsgsource.Message, error) {
 			return source, nil
 		}).Build()
-		records, err := readKernelMessages(t.Context())
+		mockey.Mock(os.Geteuid).Return(0).Build()
+		comp, err := New(&components.GPUdInstance{RootCtx: t.Context(), ExperimentalHealthValidation: true})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, comp.Close()) })
+		c := comp.(*component)
+		records, err := c.readAllKmsg(t.Context())
 		require.NoError(t, err)
 		require.Len(t, records, 3)
-		c := &component{experimentalHealthValidation: true}
 		for i, record := range records {
 			parsed, err := c.matchKernelMessage(record)
 			require.NoError(t, err)

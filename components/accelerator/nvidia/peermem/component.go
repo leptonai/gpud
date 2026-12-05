@@ -74,6 +74,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 				}),
 			)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}

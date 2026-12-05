@@ -101,12 +101,6 @@ type GPUdInstance struct {
 	NVSentinelEventDedupWindow time.Duration
 }
 
-// KernelStream returns the shared stream for this daemon instance.
-func (g *GPUdInstance) KernelStream() *kmsg.Stream {
-	g.kernelOnce.Do(func() { g.kernel = kmsg.New(g.RootCtx) })
-	return g.kernel
-}
-
 // FailureInjector configures test-only failure injection for selected components.
 type FailureInjector struct {
 	GPUUUIDsWithRowRemappingPending               []string

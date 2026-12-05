@@ -2,6 +2,7 @@ package xid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -16,6 +17,28 @@ import (
 	"github.com/leptonai/gpud/pkg/host"
 	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
+
+type unreadableRecoveryHistory struct{ eventstore.Bucket }
+
+func (unreadableRecoveryHistory) Get(context.Context, time.Time) (eventstore.Events, error) {
+	return nil, errors.New("history unavailable")
+}
+
+func TestRecoveryEventSurvivesReplayLookupFailure(t *testing.T) {
+	c, _ := newTestComponentWithNVSentinel(t, nil)
+	bucket := c.eventBucket
+	c.eventBucket = unreadableRecoveryHistory{bucket}
+	at := time.Now().UTC().Add(-time.Minute)
+	input := make(chan rawkmsg.Message, 1)
+	done := make(chan struct{})
+	go func() { defer close(done); c.start(input, time.Hour) }()
+	defer func() { c.cancel(); <-done }()
+	input <- rawkmsg.Message{SequenceNumber: 1, Timestamp: metav1.NewTime(at), Message: recoveryLine("0000:01:00", "0x2 (OS Reboot)")}
+	require.Eventually(t, func() bool {
+		events, err := bucket.Get(t.Context(), at.Add(-time.Second))
+		return err == nil && len(events) == 1 && events[0].ExtraInfo[eventKeyKmsgSequence] == "1"
+	}, 2*time.Second, 10*time.Millisecond)
+}
 
 func TestKernelRecoverySequenceSurvivesScanAndStorage(t *testing.T) {
 	for _, actions := range [][]int{{2, 0}, {2, 0, 2}, {2, 3}, {2, 4}} {
@@ -146,7 +169,7 @@ func TestKernelRecoveryReplayAcrossCollectors(t *testing.T) {
 			} {
 				other := request
 				change(&other)
-				seen, err := reader.contains(next, other)
+				seen, err := reader.contains(t.Context(), next.eventBucket, other)
 				require.NoError(t, err)
 				require.False(t, seen, "a distinct recovery record must survive a collector switch")
 			}

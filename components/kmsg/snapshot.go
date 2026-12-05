@@ -8,11 +8,8 @@ import (
 	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
-func ReadMessages(ctx context.Context) ([]rawkmsg.Message, error) {
-	return ReadMessagesWithOptions(ctx)
-}
-
-func ReadMessagesWithOptions(ctx context.Context, opts ...rawkmsg.OpOption) ([]rawkmsg.Message, error) {
+// ReadMessages reads the retained kernel ring with the caller's deduplication options.
+func ReadMessages(ctx context.Context, opts ...rawkmsg.OpOption) ([]rawkmsg.Message, error) {
 	batch, err := snapshot(ctx)
 	if err != nil {
 		return nil, err

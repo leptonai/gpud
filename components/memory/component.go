@@ -78,7 +78,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if gpudInstance.ExperimentalHealthValidation {
-		c.getCurrentBPFJITBufferBytesFunc = getHealthValidationBPFJITBufferBytes
+		c.getCurrentBPFJITBufferBytesFunc = func() (uint64, error) { return getHealthValidationBPFJITBufferBytes(cctx) }
 	}
 
 	if gpudInstance.EventStore != nil {
@@ -92,6 +92,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		if os.Geteuid() == 0 {
 			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, createMatchFunc(), c.eventBucket)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}

@@ -54,7 +54,9 @@ apply to both modes.
   remains zero. Required-field failures fail the check. Counter values must fit
   the sensor's signed observation type after unit conversion.
 - The memory sensor reads the full vmalloc file for BPF accounting. Compare its
-  cost on large hosts. General host memory metrics retain their existing source.
+  cost on large hosts. Permission-denied reads on unprivileged hosts keep the
+  existing zero-byte result. Parse errors and canceled reads are reported.
+  General host memory metrics retain their existing source.
 - A collection error follows the selected collector's error path. Switching the
   flag off provides an explicit rollback.
 
@@ -70,5 +72,9 @@ Once a collector has demonstrated parity for its intended inputs and its
 documented differences are acceptable, change that collector's selection in a
 separate PR. For example, the BPF reader can become the default independently
 of InfiniBand or kernel delivery. Remove its native reader after that rollout.
+The kernel snapshot and streaming source choices are in
+`components/health_validation.go`. Each consuming component supplies its own
+matcher and deduplication options, so migrating kernel delivery can be reviewed
+separately from adopting Xid parsing or changing a recovery rule.
 Moving a health decision to upstream catalog evaluation also
 requires parity for that check's thresholds, severity, and recovery actions.

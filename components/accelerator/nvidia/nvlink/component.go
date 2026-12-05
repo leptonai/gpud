@@ -21,7 +21,6 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/components/accelerator/nvidia/fabric"
 	fabricmanager "github.com/leptonai/gpud/components/accelerator/nvidia/fabric-manager"
-	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
@@ -133,10 +132,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 	}
 	if gpudInstance.EventStore == nil && runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
-		if gpudInstance.ExperimentalHealthValidation {
-			c.readAllKmsg = componentkmsg.ReadMessages
-		}
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 	if err := c.fabricRegistration.Open(c.ctx, gpudInstance.DBRW, Name, pkghost.BootID()); err != nil {
 		_ = c.Close()
