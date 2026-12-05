@@ -46,13 +46,14 @@ func TestPeerFailuresAndMissingEvidence(t *testing.T) {
 			output := strings.Replace(healthySnapshot, "0 C C", "0 C "+code, 1)
 			c := testComponent(output, nil)
 			s := c.Check().HealthStates()[0]
-			if code == "C" {
+			switch code {
+			case "C":
 				require.Equal(t, apiv1.HealthStateTypeHealthy, s.Health)
-			} else if code == "I" {
+			case "I":
 				require.Equal(t, apiv1.HealthStateTypeDegraded, s.Health)
 				require.Equal(t, apiv1.NotEvaluatedPartial, s.NotEvaluatedReason)
 				require.Nil(t, s.SuggestedActions)
-			} else {
+			default:
 				require.Equal(t, apiv1.HealthStateTypeUnhealthy, s.Health)
 				require.Contains(t, s.Reason, "192.0.2.2")
 				require.Contains(t, s.Reason, status)
