@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -97,8 +96,9 @@ type component struct {
 	getThresholdsFunc   func() types.ExpectedPortStates
 	getClassDevicesFunc func(ignoreFiles map[string]struct{}) (infinibandclass.Devices, error)
 
-	lastMu          sync.RWMutex
-	lastCheckResult *checkResult
+	lastMu           sync.RWMutex
+	linkDownCounters map[string]uint64 // last successfully collected Prometheus samples
+	lastCheckResult  *checkResult
 
 	// Track when thresholds last recovered for sticky window logic
 	thresholdRecoveryTimeMu sync.RWMutex
@@ -167,6 +167,11 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 	}
 
+	if gpudInstance.ExperimentalHealthValidation {
+		reader := infinibandclass.New(gpudInstance.NVIDIAToolOverwrites.InfinibandClassRootDir, gpudInstance.NVIDIAToolOverwrites.ExcludedInfinibandDevices...)
+		c.getClassDevicesFunc = func(map[string]struct{}) (infinibandclass.Devices, error) { return reader.Read(cctx) }
+	}
+
 	if gpudInstance.EventStore != nil {
 		var err error
 		c.eventBucket, err = gpudInstance.EventStore.Bucket(Name)
@@ -190,7 +195,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 				matchFunc = c.matchPreferNVSentinel
 			}
 
-			c.kmsgSyncer, err = kmsg.NewSyncer(
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(
 				cctx,
 				matchFunc,
 				c.eventBucket,
@@ -198,6 +203,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 				kmsg.WithEventDedupWindowFunc(c.kmsgEventDedupWindow),
 			)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -396,6 +402,7 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	var sysClassIBPorts []types.IBPort
+	linkDownCounters := make(map[string]uint64)
 	for _, dev := range cr.ClassDevices {
 		for _, port := range dev.Ports {
 			ibport := types.IBPort{
@@ -414,14 +421,14 @@ func (c *component) Check() components.CheckResult {
 			if port.Counters.LinkDowned != nil {
 				ibport.TotalLinkDowned = *port.Counters.LinkDowned
 
-				devicePort := dev.Name + "_" + port.Name
-				linkDowned := float64(*port.Counters.LinkDowned)
-				metricIbLinkedDowned.With(prometheus.Labels{"device_port": devicePort}).Set(linkDowned)
+				linkDownCounters[fmt.Sprintf("%s_%d", dev.Name, port.Port)] = *port.Counters.LinkDowned
 			}
 
 			sysClassIBPorts = append(sysClassIBPorts, ibport)
 		}
 	}
+
+	c.publishLinkDownCounters(linkDownCounters)
 
 	if c.ibPortsStore != nil && len(sysClassIBPorts) > 0 {
 		err := c.ibPortsStore.Insert(c.getTimeNowFunc(), sysClassIBPorts)

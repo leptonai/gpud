@@ -289,7 +289,7 @@ type Port struct {
 	// e.g., 400 Gb/s * 125000000 = 50000000000 bytes/second.
 	Rate uint64 `json:"rate"`
 
-	// RateGBSec is the rate in GB/s.
+	// RateGBSec is the rate in Gb/s.
 	RateGBSec float64 `json:"rate_gb_sec"`
 
 	// Counters is the counters from /sys/class/infiniband/<Name>/ports/<Port>/counters.

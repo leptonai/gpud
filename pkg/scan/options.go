@@ -10,10 +10,16 @@ type Op struct {
 	infinibandClassRootDir       string
 	infinibandExpectedPortStates *infinibandtypes.ExpectedPortStates
 	debug                        bool
+	experimentalHealthValidation bool
 	failureInjector              *components.FailureInjector
 }
 
 type OpOption func(*Op)
+
+// WithExperimentalHealthValidation selects health-validation collectors for this scan.
+func WithExperimentalHealthValidation(enabled bool) OpOption {
+	return func(op *Op) { op.experimentalHealthValidation = enabled }
+}
 
 // WithInfinibandExpectedPortStates gives the installed NIC inventory precedence
 // over a product profile. A non-nil zero value explicitly disables the threshold.

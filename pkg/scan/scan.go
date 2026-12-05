@@ -103,7 +103,8 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 	}
 
 	gpudInstance := &components.GPUdInstance{
-		RootCtx: ctx,
+		RootCtx:                      ctx,
+		ExperimentalHealthValidation: op.experimentalHealthValidation,
 
 		MachineID: mi.MachineID,
 

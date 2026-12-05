@@ -236,6 +236,14 @@ func TestCheckDetectsAndDeduplicatesPostRxDetectFailureForOneShotScan(t *testing
 		Message:   "NVRM: knvlinkUpdatePostRxDetectLinkMask_IMPL: Failed to update Rx Detect Link mask!",
 	})
 	assert.Equal(t, "matched 2 kmsg(s)", c.Check().String(), "a later dedup window should report the failure again")
+	c.readAllKmsg = func(context.Context) ([]kmsg.Message, error) {
+		return reportedKmsgs, errors.New("partial read")
+	}
+	state = c.Check().HealthStates()[0]
+	require.Contains(t, state.Error, "partial read")
+	require.Contains(t, state.Reason, postRxDetectFailureMessage)
+	require.NotNil(t, state.SuggestedActions)
+	require.Contains(t, state.SuggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
 }
 
 func TestCheckHandlesOneShotKmsgReadResult(t *testing.T) {

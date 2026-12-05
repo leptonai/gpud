@@ -76,6 +76,7 @@ type Message struct {
 	Priority       int         `json:"priority"`
 	SequenceNumber int         `json:"sequence_number"`
 	Message        string      `json:"message"`
+	BootID         string      `json:"-"` // Set by sources that identify the boot.
 }
 
 func (m Message) DescribeTimestamp(since time.Time) string {

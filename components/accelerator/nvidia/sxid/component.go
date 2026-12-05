@@ -105,8 +105,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			c.kmsgWatcher, err = kmsg.NewWatcher()
+			c.kmsgWatcher, err = gpudInstance.NewKernelWatcher(cctx)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -114,7 +115,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 
 	if gpudInstance.NVSentinel != nil && c.eventBucket != nil {
@@ -285,14 +286,6 @@ func (c *component) Check() components.CheckResult {
 	cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
 	kmsgs, err := c.readAllKmsg(cctx)
 	ccancel()
-	if err != nil {
-		cr.err = err
-		cr.reason = "failed to read kmsg"
-		cr.health = apiv1.HealthStateTypeUnhealthy
-		log.Logger.Warnw(cr.reason, "error", cr.err)
-		return cr
-	}
-
 	for _, kmsg := range kmsgs {
 		sxidErr := Match(kmsg.Message)
 		if sxidErr == nil {
@@ -302,6 +295,14 @@ func (c *component) Check() components.CheckResult {
 			Kmsg:  kmsg,
 			Error: *sxidErr,
 		})
+	}
+
+	if err != nil {
+		cr.err = err
+		cr.reason = "failed to read kmsg"
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		log.Logger.Warnw(cr.reason, "error", cr.err)
+		return cr
 	}
 
 	cr.reason = fmt.Sprintf("matched %d sxid errors from %d kmsg(s)", len(cr.FoundErrors), len(kmsgs))
@@ -471,7 +472,11 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				continue
 			}
 
-		case message := <-kmsgCh:
+		case message, ok := <-kmsgCh:
+			if !ok {
+				kmsgCh = nil
+				continue
+			}
 			sxidErr := Match(message.Message)
 			if sxidErr == nil {
 				log.Logger.Debugw("not sxid event, skip", "kmsg", message)
