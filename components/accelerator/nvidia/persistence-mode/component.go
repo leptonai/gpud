@@ -260,18 +260,17 @@ func (c *component) Check() components.CheckResult {
 			daemonModes, daemonModesErr = c.daemonPersistenceModesFunc(c.procRoot)
 			daemonModesChecked = true
 			if daemonModesErr != nil {
-				log.Logger.Debugw("failed to inspect nvidia-persistenced device handles; retaining NVML result", "error", daemonModesErr)
+				log.Logger.Debugw("nvidia-persistenced device scan", "error", daemonModesErr)
 			}
 		}
 		if errors.Is(daemonModesErr, errDaemonNotFound) {
 			disabled = append(disabled, pm.UUID)
 			continue
 		}
-		if !daemonModesChecked || daemonModesErr != nil || pm.minorNumber < 0 {
-			continue // An inconclusive snapshot cannot advance the inspection timer.
-		}
 		if !daemonModes[pm.minorNumber] {
-			disabled = append(disabled, pm.UUID)
+			if daemonModesChecked && daemonModesErr == nil && pm.minorNumber >= 0 {
+				disabled = append(disabled, pm.UUID)
+			}
 			continue
 		}
 		rawEnabled := pm.Enabled

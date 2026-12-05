@@ -40,6 +40,9 @@ func (w *inspectionWindow) restore(ctx context.Context, db *sql.DB, bootID strin
 	defer cancel()
 	raw, err := metadata.ReadMetadata(ctx, db, inspectionKey)
 	if err != nil {
+		// A previous checkpoint may exist. Overwrite it on the next
+		// observation, even if every GPU has already recovered.
+		w.dirty = true
 		log.Logger.Warnw("failed to read persistence mode observation window", "error", err)
 		return
 	}

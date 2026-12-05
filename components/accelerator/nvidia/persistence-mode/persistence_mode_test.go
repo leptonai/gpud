@@ -14,8 +14,18 @@ import (
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 )
 
-func TestDaemonPersistenceModes(t *testing.T) {
+func testProcView(t *testing.T, ns, options string) string {
+	t.Helper()
 	procRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "1/ns"), 0o755))
+	require.NoError(t, os.Symlink(ns, filepath.Join(procRoot, "1/ns/pid")))
+	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "self"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "self/mounts"), []byte("proc "+procRoot+" proc "+options+" 0 0\n"), 0o644))
+	return procRoot
+}
+
+func TestDaemonPersistenceModes(t *testing.T) {
+	procRoot := testProcView(t, "pid:[4026531836]", "rw,hidepid=off")
 	firstPIDRoot := filepath.Join(procRoot, "122")
 	require.NoError(t, os.MkdirAll(filepath.Join(firstPIDRoot, "fd"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(firstPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
@@ -28,17 +38,38 @@ func TestDaemonPersistenceModes(t *testing.T) {
 	require.NoError(t, os.Symlink("/dev/nvidia3", filepath.Join(pidRoot, "fd", "4")))
 	require.NoError(t, os.Symlink("/dev/nvidiactl", filepath.Join(pidRoot, "fd", "5")))
 	require.NoError(t, os.Symlink("/tmp/nvidia4", filepath.Join(pidRoot, "fd", "6")))
+	require.NoError(t, os.Symlink("/dev/nvidia-caps/nvidia5", filepath.Join(pidRoot, "fd", "7")))
 
 	modes, err := daemonPersistenceModes(procRoot)
 	require.NoError(t, err)
 	assert.Equal(t, map[int]bool{0: true, 2: true, 3: true}, modes)
+
+	// One inaccessible PID could be another daemon holding additional GPUs.
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "124", "cmdline"), 0o755))
+	modes, err = daemonPersistenceModes(procRoot)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errDaemonNotFound)
+	assert.Equal(t, map[int]bool{0: true, 2: true, 3: true}, modes)
+}
+
+func TestRestrictedProcViewCannotConfirmDaemonAbsence(t *testing.T) {
+	for _, tc := range []struct{ name, ns, options string }{
+		{"nested namespace", "pid:[4026533000]", "rw"},
+		{"invisible PIDs", "pid:[4026531836]", "rw,hidepid=2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := daemonPersistenceModes(testProcView(t, tc.ns, tc.options))
+			require.Error(t, err)
+			require.NotErrorIs(t, err, errDaemonNotFound)
+		})
+	}
 }
 
 func TestDaemonPersistenceModesErrors(t *testing.T) {
 	_, err := daemonPersistenceModes(filepath.Join(t.TempDir(), "missing"))
 	require.Error(t, err)
 
-	procRoot := t.TempDir()
+	procRoot := testProcView(t, "pid:[4026531836]", "rw")
 	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "456"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "456", "cmdline"), []byte("unrelated\x00"), 0o644))
 	_, err = daemonPersistenceModes(procRoot)

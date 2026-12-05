@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 
@@ -90,6 +91,8 @@ var errDaemonNotFound = errors.New("nvidia-persistenced process not found")
 // it when disabled; those handles are the mechanism that keeps driver state
 // loaded. Reading them from proc therefore observes current per-GPU state
 // without executing nvidia-smi or inferring state from startup arguments.
+// On a partial scan, the returned handles are still positive evidence, but
+// an unlisted minor cannot be used to confirm disabled persistence.
 func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 	entries, err := os.ReadDir(procRoot)
 	if err != nil {
@@ -97,7 +100,7 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 	}
 	modes := make(map[int]bool)
 	foundDaemon := false
-	var cmdlineErr error
+	var scanErr error
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -109,8 +112,8 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 		cmdline, err := os.ReadFile(filepath.Join(pidRoot, "cmdline"))
 		if err != nil {
 			// Processes can exit between ReadDir and ReadFile.
-			if !errors.Is(err, os.ErrNotExist) {
-				cmdlineErr = err
+			if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ESRCH) {
+				scanErr = err
 			}
 			continue
 		}
@@ -120,29 +123,64 @@ func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
 		foundDaemon = true
 		fds, err := os.ReadDir(filepath.Join(pidRoot, "fd"))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read nvidia-persistenced file descriptors for pid %s: %w", entry.Name(), err)
+			scanErr = err
+			continue
 		}
 		for _, fd := range fds {
 			target, err := os.Readlink(filepath.Join(pidRoot, "fd", fd.Name()))
 			if err != nil {
-				return nil, fmt.Errorf("failed to read nvidia-persistenced file descriptor %s for pid %s: %w", fd.Name(), entry.Name(), err)
-			}
-			target = strings.TrimSuffix(target, " (deleted)")
-			if !strings.HasPrefix(target, "/dev/nvidia") {
+				scanErr = err
 				continue
 			}
-			name := filepath.Base(target)
-			minor, err := strconv.Atoi(strings.TrimPrefix(name, "nvidia"))
-			if err == nil && name == "nvidia"+strconv.Itoa(minor) {
+			target = strings.TrimSuffix(target, " (deleted)")
+			minor, err := strconv.Atoi(strings.TrimPrefix(target, "/dev/nvidia"))
+			if err == nil && minor >= 0 && target == "/dev/nvidia"+strconv.Itoa(minor) {
 				modes[minor] = true
 			}
 		}
 	}
+	if scanErr != nil {
+		return modes, scanErr
+	}
+	if err := checkHostProcView(procRoot); err != nil {
+		return modes, err
+	}
 	if foundDaemon {
 		return modes, nil
 	}
-	if cmdlineErr != nil {
-		return nil, cmdlineErr
-	}
 	return nil, errDaemonNotFound
+}
+
+// A nested PID namespace and procfs hidepid mounts can silently omit a daemon
+// from ReadDir even when every visible process was read successfully.
+func checkHostProcView(procRoot string) error {
+	ns, err := os.Readlink(filepath.Join(procRoot, "1/ns/pid"))
+	if err != nil {
+		return err
+	}
+	// PID_NS_INIT_INO from linux/nsfs.h identifies the initial PID namespace.
+	if ns != "pid:[4026531836]" {
+		return fmt.Errorf("procfs shows a nested PID namespace: %s", ns)
+	}
+	mounts, err := os.ReadFile(filepath.Join(procRoot, "self/mounts"))
+	if err != nil {
+		return err
+	}
+	found := false
+	for line := range strings.SplitSeq(string(mounts), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 || f[1] != procRoot || f[2] != "proc" {
+			continue
+		}
+		found = true
+		for opt := range strings.SplitSeq(f[3], ",") {
+			if v, ok := strings.CutPrefix(opt, "hidepid="); ok && v != "0" && v != "off" {
+				return fmt.Errorf("procfs restricts process visibility: %s", opt)
+			}
+		}
+	}
+	if !found {
+		return fmt.Errorf("cannot verify procfs mount at %s", procRoot)
+	}
+	return nil
 }

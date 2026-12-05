@@ -1,6 +1,7 @@
 package persistencemode
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -63,11 +64,48 @@ func TestDisabledPersistenceInspection(t *testing.T) {
 	require.NotNil(t, c.Check().HealthStates()[0].SuggestedActions)
 	now = now.Add(checkInterval)
 	procErr = errors.New("cannot inspect daemon handles")
+	held = map[int]bool{0: true}
 	state = c.Check().HealthStates()[0]
 	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	require.Contains(t, state.Reason, "gpu-b persistence mode supported but not enabled")
+	require.NotContains(t, state.Reason, "gpu-a")
 	require.Nil(t, state.SuggestedActions)
 	procErr = errDaemonNotFound
 	require.Nil(t, c.Check().HealthStates()[0].SuggestedActions)
+}
+
+func TestRecoveryClearsUnreadableCheckpoint(t *testing.T) {
+	db, _, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	ctx := t.Context()
+	require.NoError(t, metadata.CreateTableMetadata(ctx, db))
+	for _, tc := range []struct {
+		name       string
+		raw        string
+		cancelRead bool
+	}{
+		{"interrupted read", `{"boot_id":"boot-a","disabled_for":{"gpu-a":3600000000000}}`, true},
+		{"corrupt checkpoint", "{", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, metadata.SetMetadata(ctx, db, inspectionKey, tc.raw))
+			readCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			if tc.cancelRead {
+				cancel()
+			}
+			var w inspectionWindow
+			w.restore(readCtx, db, "boot-a")
+
+			// Recovery should also retry a failed write on the next healthy poll.
+			cancel()
+			require.False(t, w.observe(readCtx, time.Now(), nil))
+			require.False(t, w.observe(ctx, time.Now(), nil))
+			saved, err := metadata.ReadMetadata(ctx, db, inspectionKey)
+			require.NoError(t, err)
+			require.Empty(t, saved)
+		})
+	}
 }
 
 func TestInspectionWindowAcrossRestart(t *testing.T) {
