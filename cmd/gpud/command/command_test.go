@@ -248,7 +248,7 @@ func nodeLabelsFlagUsage(flag cli.Flag) string {
 }
 
 func TestExperimentalHealthValidationFlag(t *testing.T) {
-	for _, name := range []string{"up", "run"} {
+	for _, name := range []string{"up", "run", "scan"} {
 		for _, args := range [][]string{nil, {"--experimental-health-validation"}, {"--experimental-health-validation=false"}} {
 			app := App()
 			found := false

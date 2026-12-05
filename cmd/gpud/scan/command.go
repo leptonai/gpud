@@ -74,6 +74,7 @@ func CreateCommand() func(*cli.Context) error {
 			cliContext.IsSet("xid-reboot-threshold"),
 			cliContext.Int("threshold-celsius-slowdown-margin"),
 			cliContext.IsSet("threshold-celsius-slowdown-margin"),
+			scan.WithExperimentalHealthValidation(cliContext.Bool("experimental-health-validation")),
 		)
 	}
 }
@@ -99,6 +100,7 @@ func cmdScan(
 	xidRebootThresholdIsSet bool,
 	temperatureMarginThresholdCelsius int,
 	temperatureMarginThresholdIsSet bool,
+	opts ...scan.OpOption,
 ) error {
 	zapLvl, err := log.ParseLogLevel(logLevel)
 	if err != nil {
@@ -107,7 +109,6 @@ func cmdScan(
 	log.SetLogger(log.CreateLogger(zapLvl, ""))
 
 	log.Logger.Debugw("starting scan command")
-	var opts []scan.OpOption
 
 	if gpuCount > 0 {
 		componentsnvidiagpucounts.SetDefaultExpectedGPUCounts(componentsnvidiagpucounts.ExpectedGPUCounts{

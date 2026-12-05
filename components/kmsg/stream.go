@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dsx-ai-factory/health-validation/collect"
@@ -41,6 +42,9 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := s.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := checkKernelPath(); err != nil {
 		return nil, err
 	}
@@ -51,21 +55,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 			s.mu.Unlock()
 			return nil, err
 		}
-		// The library's window only advances when immutable kernel identities
-		// change. Avoid matching unchanged records again between component polls.
-		var last recordID
-		sensor, err := newSensor(func(ctx context.Context) ([]kmsgsource.Message, error) {
-			records, err := source.Read(ctx)
-			if err == nil && len(records) > 0 {
-				tail := records[len(records)-1]
-				id := recordID{bootID: tail.BootID, sequence: tail.Sequence}
-				if id.bootID != "" && id == last {
-					return nil, nil
-				}
-				last = id
-			}
-			return records, err
-		})
+		sensor, err := newStreamSensor(source.Read)
 		if err != nil {
 			_ = source.Close()
 			s.mu.Unlock()
@@ -77,6 +67,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 	s.users++
 	s.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
+	stopRoot := context.AfterFunc(s.ctx, cancel)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -84,6 +75,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 			defer onDone()
 		}
 		defer cancel()
+		defer stopRoot()
 		defer func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -98,6 +90,7 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 		timer := time.NewTimer(0)
 		defer timer.Stop()
 		seen := make(map[string]int64)
+		var lastBatch *observation.ObservationBatch
 		for {
 			select {
 			case <-ctx.Done():
@@ -105,7 +98,8 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 			case <-timer.C:
 			}
 			batch, err := shared.measure(s.ctx)
-			if batch != nil {
+			if batch != nil && batch != lastBatch {
+				lastBatch = batch
 				fresh := freshKernelObservations(batch, seen)
 				if len(fresh.Observations) > 0 {
 					consume(ctx, fresh)
@@ -121,6 +115,26 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 		}
 	}()
 	return func() { cancel(); <-done }, nil
+}
+
+// newStreamSensor skips unchanged windows before the sensor matches their records.
+func newStreamSensor(read func(context.Context) ([]kmsgsource.Message, error)) (collect.Sensor, error) {
+	var last recordID
+	return newSensor(func(ctx context.Context) ([]kmsgsource.Message, error) {
+		records, err := read(ctx)
+		// A live source retains a bare EPIPE after an overrun. Pass it
+		// through even if the records are unchanged. Terminal errors
+		// include the full window for subscribers still catching up.
+		if (err == nil || err == syscall.EPIPE) && len(records) > 0 {
+			tail := records[len(records)-1]
+			id := recordID{bootID: tail.BootID, sequence: tail.Sequence}
+			if id.bootID != "" && id == last {
+				return nil, err
+			}
+			last = id
+		}
+		return records, err
+	})
 }
 
 // sensorCycle serializes a shared sensor's Measure calls and retains the batch

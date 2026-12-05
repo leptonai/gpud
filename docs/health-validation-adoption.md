@@ -1,8 +1,10 @@
 # Trying health-validation collection in GPUd
 
 GPUd uses its native collectors by default. To try health-validation on one
-daemon, start it with `gpud run --experimental-health-validation`. For a
-systemd installation, use `gpud up --experimental-health-validation`. The
+daemon, start it with `gpud run --experimental-health-validation`. To compare
+one-shot results on the same host, run `gpud scan` and then
+`gpud scan --experimental-health-validation`. For a systemd installation,
+use `gpud up --experimental-health-validation`. The
 generated service environment carries the flag through daemon auto-updates.
 Rerun the same command with `--experimental-health-validation=false` to
 return to the native collectors. Omitting the flag also selects native
@@ -21,7 +23,9 @@ Kernel consumers receive GPUd's existing message type. The CPU, disk, memory,
 NFS, OS, InfiniBand, NCCL, NVLink, and peermem components use the same event
 syncer, matcher, deduplication settings, and storage in both modes. Xid and SXid
 use their existing event loops. Xid, SXid, NCCL, and NVLink one-shot checks
-select the same source as the daemon. GPUd continues to own NVSentinel
+use the source selected for that scan. A partial kernel read reports an error
+and preserves the faults and recovery guidance in the available records.
+GPUd continues to own NVSentinel
 coordination, reboot boundaries, and suggested actions. The experiment leaves
 fault injection and the other component checks on their existing paths.
 

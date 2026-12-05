@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/health-validation/collect"
-	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
-
 	"github.com/dsx-ai-factory/health-validation/collect/observation"
 	kmsgsignals "github.com/dsx-ai-factory/health-validation/collect/signals/kmsg"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
@@ -43,7 +41,7 @@ func TestKernelSensorFixture(t *testing.T) {
 	otherBoot := kernelTestRecord(100003, "same sequence in a different boot")
 	otherBoot.BootID = "boot-b"
 	input = append(input, otherBoot)
-	sensor, err := newKernelTestSensor(func(context.Context) ([]kmsgsource.Message, error) { return input, nil })
+	sensor, err := newSensor(func(context.Context) ([]kmsgsource.Message, error) { return input, nil })
 	require.NoError(t, err)
 	records, err := kernelTestMessages(t.Context(), sensor)
 	require.NoError(t, err)
@@ -58,7 +56,7 @@ func TestKernelSensorFixture(t *testing.T) {
 
 func TestKernelSensorPartialFailure(t *testing.T) {
 	for _, failure := range []error{syscall.EPIPE, kmsgsource.ErrMalformedRecord, errors.New("I/O error")} {
-		sensor, err := newKernelTestSensor(func(context.Context) ([]kmsgsource.Message, error) {
+		sensor, err := newSensor(func(context.Context) ([]kmsgsource.Message, error) {
 			return []kmsgsource.Message{kernelTestRecord(4, "retained")}, failure
 		})
 		require.NoError(t, err)
@@ -70,7 +68,7 @@ func TestKernelSensorPartialFailure(t *testing.T) {
 }
 
 func TestCollectKernelRecordsCanceled(t *testing.T) {
-	sensor, err := newKernelTestSensor(func(context.Context) ([]kmsgsource.Message, error) {
+	sensor, err := newSensor(func(context.Context) ([]kmsgsource.Message, error) {
 		t.Error("canceled collection must not read")
 		return nil, nil
 	})
@@ -114,9 +112,6 @@ func TestRecordsFromObservations(t *testing.T) {
 	}
 }
 
-func newKernelTestSensor(read func(context.Context) ([]kmsgsource.Message, error)) (collect.Sensor, error) {
-	return kmsgsensor.New(read, map[string]string{"gpud.kernel_record": `(?s).*`})
-}
 func kernelTestRecord(sequence int64, body string) kmsgsource.Message {
 	return kmsgsource.Message{BootID: "boot-a", Sequence: sequence, Timestamp: time.Unix(1700000000, 0), Priority: 6, Body: body}
 }

@@ -35,7 +35,7 @@ func (s *kernelFixture) read(context.Context) ([]kmsgsource.Message, error) {
 }
 func (s *kernelFixture) instance(t *testing.T) *Stream {
 	t.Helper()
-	sensor, err := newKernelTestSensor(s.read)
+	sensor, err := newStreamSensor(s.read)
 	require.NoError(t, err)
 	return &Stream{ctx: t.Context(), cycle: &sensorCycle{sensor: sensor, close: func() error { s.closes.Add(1); return nil }}}
 }
@@ -183,7 +183,7 @@ func TestSubscribeOpenFailureAndCancellation(t *testing.T) {
 func TestFreshKernelObservationsPreservesPairsAndBootIdentity(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
 	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(0, "first"), kernelTestRecord(1, "next")}}
-	sensor, err := newKernelTestSensor(source.read)
+	sensor, err := newSensor(source.read)
 	require.NoError(t, err)
 	batch, err := Measure(t.Context(), sensor)
 	require.NoError(t, err)
@@ -321,4 +321,56 @@ func TestSubscribeWaitsForCompletionCallback(t *testing.T) {
 	}
 	assert.EqualValues(t, 1, completions.Load())
 	assert.EqualValues(t, 1, source.closes.Load())
+}
+
+func TestStreamOwnerCancelsBlockedSubscriber(t *testing.T) {
+	t.Setenv("KMSG_FILE_PATH", "")
+	root, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "record")}}
+	stream := source.instance(t)
+	stream.ctx = root
+	entered, done := make(chan struct{}), make(chan struct{})
+	stop, err := stream.Subscribe(t.Context(), func(ctx context.Context, _ *observation.ObservationBatch) {
+		close(entered)
+		<-ctx.Done()
+	}, func() { close(done) })
+	require.NoError(t, err)
+	t.Cleanup(stop)
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscriber never received a record")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon shutdown left a subscriber blocked")
+	}
+	require.EqualValues(t, 1, source.closes.Load())
+	_, err = stream.Subscribe(t.Context(), nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestUnchangedOverrunWindowIsReusable(t *testing.T) {
+	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "retained")}}
+	cycle := source.instance(t).cycle
+	first, err := cycle.measure(t.Context())
+	require.NoError(t, err)
+	require.Len(t, first.Observations, 2)
+	source.err = syscall.EPIPE
+	cycle.next = time.Time{}
+	unchanged, err := cycle.measure(t.Context())
+	require.NoError(t, err)
+	require.True(t, cycle.overrunReported)
+	require.Same(t, first, unchanged)
+	source.err = errors.Join(syscall.EPIPE, io.EOF)
+	cycle.next = time.Time{}
+	last, err := cycle.measure(t.Context())
+	require.Error(t, err)
+	messages, err := Messages(last)
+	require.Error(t, err)
+	require.Len(t, messages, 1)
+	require.Equal(t, "retained", messages[0].Message)
 }

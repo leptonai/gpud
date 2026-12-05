@@ -186,20 +186,20 @@ func (c *component) Check() components.CheckResult {
 	cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
 	kmsgs, err := c.readAllKmsg(cctx)
 	ccancel()
-	if err != nil {
-		cr.err = err
-		cr.reason = "failed to read kmsg"
-		cr.health = apiv1.HealthStateTypeUnhealthy
-		log.Logger.Warnw(cr.reason, "error", cr.err)
-		return cr
-	}
-
 	for _, kmsg := range kmsgs {
 		ev, _ := Match(kmsg.Message)
 		if ev == "" {
 			continue
 		}
 		cr.MatchedKmsgs = append(cr.MatchedKmsgs, kmsg)
+	}
+
+	if err != nil {
+		cr.err = err
+		cr.reason = "failed to read kmsg"
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		log.Logger.Warnw(cr.reason, "error", cr.err)
+		return cr
 	}
 
 	cr.reason = "scanned kmsg(s)"

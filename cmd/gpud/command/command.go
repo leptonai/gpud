@@ -724,6 +724,10 @@ sudo rm /etc/systemd/system/gpud.service
 			Usage:   "quick scans the host for any major issues",
 			Action:  cmdscan.CreateCommand(),
 			Flags: []cli.Flag{
+				&cli.BoolFlag{
+					Name:  "experimental-health-validation",
+					Usage: "use experimental health-validation collection (default: false)",
+				},
 				&cli.StringFlag{
 					Name:  "log-level,l",
 					Usage: "set the logging level [debug, info, warn, error, fatal, panic, dpanic]",

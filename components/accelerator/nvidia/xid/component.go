@@ -305,21 +305,24 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
-	kmsgs, err := c.readAllKmsg(cctx)
+	kmsgs, readErr := c.readAllKmsg(cctx)
 	ccancel()
-	if err != nil {
-		cr.err = err
+	if readErr != nil && len(kmsgs) == 0 {
+		cr.err = readErr
 		cr.reason = "failed to read kmsg"
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		log.Logger.Warnw(cr.reason, "error", cr.err)
 		return cr
 	}
 
+	var parseErr error
 	for _, kmsg := range kmsgs {
 		xidErr, err := c.matchKernelMessage(kmsg)
 		if err != nil {
-			cr.err, cr.reason, cr.health = err, "failed to parse Xid", apiv1.HealthStateTypeUnhealthy
-			return cr
+			if parseErr == nil {
+				parseErr = fmt.Errorf("failed to parse Xid: %w", err)
+			}
+			continue
 		}
 		if xidErr == nil {
 			continue
@@ -375,7 +378,11 @@ func (c *component) Check() components.CheckResult {
 	}
 	state := evolveHealthyStateWithThresholds(mergeEvents(nil, scanEvents), c.devices, GetDefaultRebootThreshold(), GetDefaultThresholds(), c.experimentalHealthValidation)
 	cr.health = state.Health
-	if nonRecoveryUnhealthy {
+	cr.err = errors.Join(readErr, parseErr)
+	if cr.err != nil {
+		cr.reason += " (incomplete scan)"
+	}
+	if nonRecoveryUnhealthy || cr.err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 	}
 	cr.suggestedActions = state.SuggestedActions

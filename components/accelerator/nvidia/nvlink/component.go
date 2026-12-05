@@ -300,14 +300,8 @@ func (c *component) Check() components.CheckResult {
 		cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
 		kmsgs, err := c.readAllKmsg(cctx)
 		ccancel()
-		if err != nil {
-			cr.err = err
-			cr.reason = "failed to read kmsg"
-			cr.health = apiv1.HealthStateTypeUnhealthy
-			log.Logger.Warnw(cr.reason, "error", cr.err)
-			return cr
-		}
-		cr.KmsgScanned = true
+		cr.err = err
+		cr.KmsgScanned = err == nil || len(kmsgs) > 0
 		type kmsgEventWindow struct {
 			name, message string
 			window        int64
@@ -334,6 +328,12 @@ func (c *component) Check() components.CheckResult {
 			cr.health = state.Health
 			cr.reason = state.Reason
 			cr.suggestedActions = state.SuggestedActions
+			return cr
+		}
+		if err != nil {
+			cr.reason = "failed to read kmsg"
+			cr.health = apiv1.HealthStateTypeUnhealthy
+			log.Logger.Warnw(cr.reason, "error", err)
 			return cr
 		}
 	}
