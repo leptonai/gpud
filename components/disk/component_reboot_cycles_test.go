@@ -1,0 +1,63 @@
+package disk
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	apiv1 "github.com/leptonai/gpud/api/v1"
+	"github.com/leptonai/gpud/pkg/disk"
+	"github.com/leptonai/gpud/pkg/eventstore"
+	pkgnfschecker "github.com/leptonai/gpud/pkg/nfs-checker"
+)
+
+func TestCheckNVMeTimeoutBootCycles(t *testing.T) {
+	tests := []struct {
+		name                  string
+		bootAges, failureAges []time.Duration
+		want                  apiv1.RepairActionType
+	}{
+		{"timeout burst after one boot", []time.Duration{2 * time.Hour, 4 * time.Hour}, []time.Duration{time.Minute, 2 * time.Minute, 3 * time.Minute}, apiv1.RepairActionTypeRebootSystem},
+		{"timeouts recur across boots", []time.Duration{2 * time.Hour, 4 * time.Hour}, []time.Duration{time.Minute, 3 * time.Hour}, apiv1.RepairActionTypeHardwareInspection},
+		{"reboot without a new timeout", []time.Duration{time.Minute, 2 * time.Hour, 4 * time.Hour}, []time.Duration{time.Hour, 3 * time.Hour}, ""},
+		{"missing reboot history", nil, []time.Duration{time.Minute, 2 * time.Minute}, apiv1.RepairActionTypeRebootSystem},
+		{"older timeouts outside lookback", []time.Duration{2 * time.Hour, 4 * time.Hour}, []time.Duration{time.Minute, 25 * time.Hour}, apiv1.RepairActionTypeRebootSystem},
+		{"all timeouts outside lookback", nil, []time.Duration{25 * time.Hour}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)
+			bucket := &simpleMockEventBucket{}
+			for _, age := range tt.failureAges {
+				require.NoError(t, bucket.Insert(t.Context(), eventstore.Event{
+					Component: Name, Time: now.Add(-age), Name: eventNVMeTimeout,
+					Type: string(apiv1.EventTypeWarning), Message: messageNVMeTimeout,
+				}))
+			}
+			reboots := &mockRebootEventStore{}
+			for _, age := range tt.bootAges {
+				reboots.events = append(reboots.events, eventstore.Event{Time: now.Add(-age)})
+			}
+			c := &component{
+				ctx: t.Context(), eventBucket: bucket, rebootEventStore: reboots,
+				lookbackPeriod: 24 * time.Hour, getTimeNowFunc: func() time.Time { return now },
+				getGroupConfigsFunc:   func() pkgnfschecker.Configs { return pkgnfschecker.Configs{} },
+				getExt4PartitionsFunc: func(context.Context) (disk.Partitions, error) { return disk.Partitions{}, nil },
+				getNFSPartitionsFunc:  func(context.Context) (disk.Partitions, error) { return disk.Partitions{}, nil },
+			}
+			result := mustCheckResult(t, c.Check())
+			require.NoError(t, result.err)
+			if tt.want == "" {
+				assert.Equal(t, apiv1.HealthStateTypeHealthy, result.health)
+				assert.Nil(t, result.suggestedActions)
+			} else {
+				assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.health)
+				assert.Equal(t, messageNVMeTimeout, result.reason)
+				assert.Equal(t, &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{tt.want}}, result.suggestedActions)
+			}
+		})
+	}
+}
