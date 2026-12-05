@@ -17,7 +17,6 @@ import (
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/config/common"
-	"github.com/leptonai/gpud/pkg/nvidia/product"
 )
 
 const Name = "accelerator-nvidia-imex"
@@ -37,7 +36,8 @@ func New(instance *components.GPUdInstance) (components.Component, error) {
 	ctx, cancel := context.WithCancel(instance.RootCtx)
 	c := &component{ctx: ctx, cancel: cancel, config: instance.NVIDIAToolOverwrites.IMEX, run: runCommand}
 	if instance.NVMLInstance != nil {
-		c.required = product.UsesExternalNVLinkFabric(instance.NVMLInstance.ProductName())
+		caps := instance.NVMLInstance.Capabilities()
+		c.required = caps.ExplicitNVL72 && caps.ExternalFabricCandidate && !caps.Rubin
 	}
 	if c.config.Required != nil {
 		c.required = *c.config.Required
@@ -118,7 +118,7 @@ func (c *component) Check() components.CheckResult {
 			if p.Status == "connected" && p.Daemon != "READY" {
 				failures = append(failures, fmt.Sprintf("peer %d (%s) daemon reports %s", p.NodeID, p.Address, p.Daemon))
 			}
-			if p.Status != "connected" {
+			if p.Status != "connected" && p.Status != "unavailable" {
 				failures = append(failures, fmt.Sprintf("peer %d (%s): %s", p.NodeID, p.Address, p.Status))
 			}
 		}
@@ -126,6 +126,7 @@ func (c *component) Check() components.CheckResult {
 			for peer, status := range row {
 				if status == "unavailable" {
 					r.state.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+					continue
 				}
 				if observer != s.NodeID && observer != peer && status != "connected" {
 					failures = append(failures, fmt.Sprintf("observer %d to peer %d: %s", observer, peer, status))
@@ -137,15 +138,9 @@ func (c *component) Check() components.CheckResult {
 			failures = append(failures, "IMEX domain reports "+s.DomainState)
 		}
 		if len(c.config.ExpectedAddresses) > 0 {
-			observed := make(map[string]bool)
+			observed := map[string]bool{s.localAddress: true}
 			for _, p := range s.Peers {
 				observed[p.Address] = true
-			}
-			// Include the local node by reading its address from the same snapshot.
-			for _, line := range strings.Split(output, "\n") {
-				if m := nodeLine.FindStringSubmatch(strings.TrimSpace(line)); m != nil && m[2] == "*" {
-					observed[m[3]] = true
-				}
 			}
 			if len(observed) != len(c.config.ExpectedAddresses) {
 				failures = append(failures, "IMEX domain membership count differs from inventory")
@@ -162,6 +157,9 @@ func (c *component) Check() components.CheckResult {
 		r.state.Health = apiv1.HealthStateTypeUnhealthy
 		r.state.Reason = strings.Join(failures, "; ")
 		r.state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
+	} else if r.state.NotEvaluatedReason == apiv1.NotEvaluatedPartial {
+		r.state.Health = apiv1.HealthStateTypeDegraded
+		r.state.Reason = "IMEX connectivity evidence incomplete; see unavailable paths in the connectivity matrix"
 	} else if err == nil {
 		r.state.Reason = "IMEX daemon ready and all configured peers connected"
 	}

@@ -14,11 +14,14 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/config/common"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
+	"github.com/leptonai/gpud/pkg/nvidia/product"
 )
 
 type rackInstance struct{ nvidianvml.Instance }
 
-func (*rackInstance) ProductName() string { return "NVIDIA GB300" }
+func (*rackInstance) Capabilities() product.Capabilities {
+	return product.CapabilitiesForGPU("NVIDIA GB300 NVL72", "", product.HostLinkUnknown)
+}
 
 func TestConstructorAndLifecycle(t *testing.T) {
 	for _, required := range []bool{false, true} {
@@ -83,7 +86,7 @@ func TestDomainEvidenceFailures(t *testing.T) {
 		{name: "peer daemon", old: "192.0.2.2 - READY", replacement: "192.0.2.2 - STARTING", reason: "peer 1 (192.0.2.2) daemon reports STARTING"},
 		{name: "remote observation", old: "1 C C", replacement: "1 D C", reason: "observer 1 to peer 0: disconnected"},
 		{name: "domain", old: "Domain State: UP", replacement: "Domain State: DOWN", reason: "IMEX domain reports DOWN"},
-		{name: "partial remote", old: "1 C C", replacement: "1 I C", reason: "observer 1 to peer 0: unavailable", partial: true},
+		{name: "partial remote", old: "1 C C", replacement: "1 I C", reason: "IMEX connectivity evidence incomplete", partial: true},
 		{name: "inventory size", reason: "membership count differs", expected: []string{"192.0.2.1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -96,11 +99,17 @@ func TestDomainEvidenceFailures(t *testing.T) {
 			r := c.Check()
 			require.Equal(t, Name, r.ComponentName())
 			require.Equal(t, r.Summary(), r.String())
-			require.Equal(t, apiv1.HealthStateTypeUnhealthy, r.HealthStateType())
+
 			state := r.HealthStates()[0]
 			require.Contains(t, state.Reason, tc.reason)
 			require.Equal(t, apiv1.FaultScopeIMEXDomain, state.FaultScope)
-			require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}, state.SuggestedActions.RepairActions)
+			if tc.partial {
+				require.Equal(t, apiv1.HealthStateTypeDegraded, r.HealthStateType())
+				require.Nil(t, state.SuggestedActions)
+			} else {
+				require.Equal(t, apiv1.HealthStateTypeUnhealthy, r.HealthStateType())
+				require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}, state.SuggestedActions.RepairActions)
+			}
 			require.Equal(t, !tc.partial, *state.Evaluated)
 			if tc.partial {
 				require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)

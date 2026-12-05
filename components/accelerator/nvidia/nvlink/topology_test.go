@@ -11,6 +11,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
+	"github.com/leptonai/gpud/pkg/nvidia/product"
 )
 
 type topologyDevice struct {
@@ -20,7 +21,9 @@ type topologyDevice struct {
 
 func (d *topologyDevice) GetNvLinkRemotePciInfo(int) (nvml.PciInfo, nvml.Return) {
 	var p nvml.PciInfo
-	copy(p.BusId[:], "0000:06:00.0")
+	for i, b := range []byte("0000:06:00.0") {
+		p.BusId[i] = int8(b)
+	}
 	return p, nvml.SUCCESS
 }
 func (d *topologyDevice) GetNvLinkRemoteDeviceType(int) (nvml.IntNvLinkDeviceType, nvml.Return) {
@@ -59,7 +62,7 @@ func TestRemoteAndNVLink5Counters(t *testing.T) {
 }
 
 func TestExternalFabricPartialFailureDoesNotSuggestLocalRepair(t *testing.T) {
-	cr := &checkResult{Evaluation: apiv1.Evaluated(), ExternalFabric: true, SystemExpectedNVLink: true, ActiveNVLinkUUIDs: []string{"GPU-a"}, InactiveNVLinkUUIDs: []string{"GPU-b"}}
+	cr := &checkResult{Evaluation: apiv1.Evaluated(), ExternalFabric: true, SystemExpectedNVLink: true, NVLinks: []NVLink{{UUID: "GPU-a"}, {UUID: "GPU-b"}}, ExpectedLinkStates: &ExpectedLinkStates{AtLeastGPUsWithAllLinksFeatureEnabled: 2}, ActiveNVLinkUUIDs: []string{"GPU-a"}, InactiveNVLinkUUIDs: []string{"GPU-b"}}
 	evaluateHealthStateWithThresholds(cr)
 	s := cr.HealthStates()[0]
 	require.Equal(t, apiv1.HealthStateTypeUnhealthy, s.Health)
@@ -71,7 +74,9 @@ func TestExternalFabricPartialFailureDoesNotSuggestLocalRepair(t *testing.T) {
 
 type externalFabricInstance struct{ mockNVMLInstance }
 
-func (*externalFabricInstance) ProductName() string { return "NVIDIA GB300" }
+func (*externalFabricInstance) Capabilities() product.Capabilities {
+	return product.CapabilitiesForGPU("NVIDIA GB300 NVL72", "", product.HostLinkUnknown)
+}
 
 func TestCachedAndWatchdogStatesRetainDomainScope(t *testing.T) {
 	now := time.Now()

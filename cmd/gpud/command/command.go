@@ -95,7 +95,7 @@ nohup sudo gpud run &>> <your log file path> &
 				// optional, only required for logging into platform/control plane
 				cli.StringFlag{
 					Name:  "token",
-					Usage: "(optional) https://www.nvidia.com/en-us/data-center/dgx-cloud-lepton workspace token for checking in",
+					Usage: "(optional) https://www.nvidia.com/en-us/data-center/dgx-cloud-lepton workspace token for checking in (defaults to non-empty GPUD_TOKEN)",
 				},
 				cli.StringFlag{
 					Name:  "private-ip",
@@ -179,7 +179,7 @@ sudo rm /etc/systemd/system/gpud.service
 		},
 		{
 			Name:   "run",
-			Usage:  "starts gpud without any login/checkin ('gpud up' is recommended for linux) -- if --token is provided, it will perform login",
+			Usage:  "starts gpud without any login/checkin ('gpud up' is recommended for linux) -- if --token or non-empty GPUD_TOKEN is provided, it will perform login",
 			Action: cmdrun.Command,
 			Flags: []cli.Flag{
 				&cli.StringFlag{
@@ -204,6 +204,14 @@ sudo rm /etc/systemd/system/gpud.service
 					Name:   "machine-id-overwrite",
 					Hidden: true,
 					Usage:  "(optional) when --machine-id differs from the persisted machine id, discard the persisted login identity (machine id + session token) and check in with the requested machine instead of failing. Health/system state (reboot history, events) is preserved. Use for the container/DaemonSet pattern where a node can be deleted from its node group and rejoined with a new machine object.",
+				},
+				&cli.StringFlag{
+					Name:  "instance-id",
+					Usage: "override the provider instance ID reported at login",
+				},
+				&cli.StringFlag{
+					Name:  "recovery-token-file",
+					Usage: "projected Kubernetes token file for existing-machine login when the local machine proof is missing",
 				},
 				// Re-login requires the registration token, which GPUd intentionally does not persist.
 				// Keep this opt-in for BYOK deployments that inject the token on every start.
@@ -311,6 +319,10 @@ sudo rm /etc/systemd/system/gpud.service
 					Name:  "plugin-specs-file",
 					Usage: "sets the plugin specs file (leave empty for default) -- if the file does not exist, gpud does not install/run any plugin, and updated configuration requires an gpud restart)",
 					Value: pkgcustomplugins.DefaultPluginSpecsFile,
+				},
+				cli.BoolFlag{
+					Name:  "plugin-specs-file-managed",
+					Usage: "quarantine invalid control-plane plugin profiles and continue startup so a corrected profile can be received",
 				},
 				cli.StringFlag{
 					Name:  "components",

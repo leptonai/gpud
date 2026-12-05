@@ -3,8 +3,8 @@ package controllers
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -18,23 +18,25 @@ import (
 )
 
 type PackageController struct {
-	fileWatcher          chan packages.PackageInfo
-	packageStatus        map[string]*packages.PackageStatus
-	recoveryProbed       map[string]bool
-	recoveredInstalled   map[string]bool
-	syncPeriod           time.Duration
-	recoveryProbeTimeout time.Duration
+	fileWatcher             chan packages.PackageInfo
+	packageStatus           map[string]*packages.PackageStatus
+	recoveryProbed          map[string]bool
+	recoveredInstalled      map[string]bool
+	runtimeValidationFailed map[string]bool
+	syncPeriod              time.Duration
+	recoveryProbeTimeout    time.Duration
 	sync.RWMutex
 }
 
 func NewPackageController(watcher chan packages.PackageInfo) *PackageController {
 	r := &PackageController{
-		fileWatcher:          watcher,
-		packageStatus:        make(map[string]*packages.PackageStatus),
-		recoveryProbed:       make(map[string]bool),
-		recoveredInstalled:   make(map[string]bool),
-		syncPeriod:           3 * time.Second,
-		recoveryProbeTimeout: 10 * time.Second,
+		fileWatcher:             watcher,
+		packageStatus:           make(map[string]*packages.PackageStatus),
+		recoveryProbed:          make(map[string]bool),
+		recoveredInstalled:      make(map[string]bool),
+		runtimeValidationFailed: make(map[string]bool),
+		syncPeriod:              3 * time.Second,
+		recoveryProbeTimeout:    10 * time.Second,
 	}
 	return r
 }
@@ -156,7 +158,13 @@ func (c *PackageController) updatePackage(ctx context.Context, pkg *packages.Pac
 	c.Unlock()
 
 	var shouldSkipResult string
-	if err = runCommand(ctx, scriptPath, "shouldSkip", &shouldSkipResult); err == nil {
+	skipErr := runCommand(ctx, scriptPath, "shouldSkip", &shouldSkipResult)
+	skip, answered := skipProbeResult(skipErr)
+	if !answered {
+		log.Logger.Warnw("[package controller] skip probe gave no answer, skipping update", "name", pkg.Name, "error", skipErr)
+		return
+	}
+	if skip {
 		c.Lock()
 		c.packageStatus[pkg.Name].Skipped = true
 		c.Unlock()
@@ -305,6 +313,9 @@ func (c *PackageController) installPackage(ctx context.Context, pkg *packages.Pa
 		}
 	}
 	if skipInstall {
+		c.Lock()
+		delete(c.runtimeValidationFailed, pkg.Name)
+		c.Unlock()
 		return
 	}
 
@@ -314,14 +325,30 @@ func (c *PackageController) installPackage(ctx context.Context, pkg *packages.Pa
 	if recovered {
 		c.Lock()
 		c.packageStatus[pkg.Name].IsInstalled = true
+		// Recovery only bridges startup dependency checks. Revalidate the
+		// installation on subsequent cycles so runtime damage can be repaired.
+		delete(c.recoveredInstalled, pkg.Name)
 		c.Unlock()
+		log.Logger.Infow("[package controller] promoted recovered installation to runtime validation", "name", pkg.Name)
 		return
 	}
 
+	probeCtx, cancel := context.WithTimeout(ctx, c.recoveryProbeTimeout)
 	var shouldSkipResult string
-	if err := runCommand(ctx, scriptPath, "shouldSkip", &shouldSkipResult); err == nil {
+	skipErr := runCommand(probeCtx, scriptPath, "shouldSkip", &shouldSkipResult)
+	cancel()
+	skip, answered := skipProbeResult(skipErr)
+	if !answered {
+		c.Lock()
+		delete(c.runtimeValidationFailed, pkg.Name)
+		c.Unlock()
+		log.Logger.Warnw("[package controller] skip probe gave no answer", "name", pkg.Name, "error", skipErr)
+		return
+	}
+	if skip {
 		c.Lock()
 		c.packageStatus[pkg.Name].Skipped = true
+		delete(c.runtimeValidationFailed, pkg.Name)
 		c.packageStatus[pkg.Name].Progress = 100
 		c.packageStatus[pkg.Name].IsInstalled = true
 		c.Unlock()
@@ -329,15 +356,45 @@ func (c *PackageController) installPackage(ctx context.Context, pkg *packages.Pa
 		return
 	}
 
-	err := runCommand(ctx, scriptPath, "isInstalled", nil)
-	if err == nil {
+	probeCtx, cancel = context.WithTimeout(ctx, c.recoveryProbeTimeout)
+	err := runCommand(probeCtx, scriptPath, "isInstalled", nil)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	code, exited := probeExitCode(err)
+	if !exited {
 		c.Lock()
+		delete(c.runtimeValidationFailed, pkg.Name)
+		c.Unlock()
+		log.Logger.Warnw("[package controller] installation probe gave no answer", "name", pkg.Name, "error", err)
+		return
+	}
+	if code == 0 {
+		c.Lock()
+		delete(c.runtimeValidationFailed, pkg.Name)
 		c.packageStatus[pkg.Name].Progress = 100
 		c.packageStatus[pkg.Name].IsInstalled = true
 		c.Unlock()
 		log.Logger.Debugw("[package controller] already installed", "name", pkg.Name)
 		return
 	}
+
+	// Runtime health checks can fail transiently. Fresh installations keep
+	// their existing behavior; repairs require failures in two cycles.
+	if installed {
+		c.Lock()
+		failedBefore := c.runtimeValidationFailed[pkg.Name]
+		c.runtimeValidationFailed[pkg.Name] = true
+		c.Unlock()
+		if !failedBefore {
+			log.Logger.Warnw("[package controller] runtime validation failed, waiting for confirmation", "name", pkg.Name, "error", err)
+			return
+		}
+	}
+	c.Lock()
+	delete(c.runtimeValidationFailed, pkg.Name)
+	c.Unlock()
 
 	log.Logger.Warnw("[package controller] not installed, installing", "name", pkg.Name, "error", err)
 	async = true
@@ -459,7 +516,13 @@ func (c *PackageController) statusPackage(ctx context.Context, pkg *packages.Pac
 	}
 
 	var shouldSkipResult string
-	if err := runCommand(ctx, scriptPath, "shouldSkip", &shouldSkipResult); err == nil {
+	skipErr := runCommand(ctx, scriptPath, "shouldSkip", &shouldSkipResult)
+	skip, answered := skipProbeResult(skipErr)
+	if !answered {
+		log.Logger.Warnw("[package controller] skip probe gave no answer, skipping status check", "name", pkg.Name, "error", skipErr)
+		return
+	}
+	if skip {
 		c.Lock()
 		c.packageStatus[pkg.Name].Skipped = true
 		c.packageStatus[pkg.Name].Status = true
@@ -498,7 +561,65 @@ func (c *PackageController) statusPackage(ctx context.Context, pkg *packages.Pac
 	}
 }
 
+// probeExitCode returns the exit status of a probe such as shouldSkip or
+// isInstalled, and whether the probe ran to completion. A probe that could not
+// start, was killed by a signal, or was cut short by its context gives no
+// answer, so callers must not act on it.
+func probeExitCode(err error) (int, bool) {
+	if err == nil {
+		return 0, true
+	}
+	// Wait returns ErrWaitDelay only after a successful exit, when the output
+	// pipes stayed open past WaitDelay (a descendant held them, or the reader
+	// was descheduled). The exit status is still the probe's answer.
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return 0, true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.Exited() {
+		return exitErr.ExitCode(), true
+	}
+	return 0, false
+}
+
+// skipProbeResult interprets a shouldSkip run. Exit 0 skips the package and
+// exit 1 does not, which is also what a script without a shouldSkip command
+// returns. Any other outcome answers neither way: treating it as "do not skip"
+// could install, upgrade or restart a package that the node opted out of.
+func skipProbeResult(err error) (skip bool, answered bool) {
+	code, exited := probeExitCode(err)
+	if !exited {
+		return false, false
+	}
+	switch code {
+	case 0:
+		return true, true
+	case 1:
+		return false, true
+	default:
+		return false, false
+	}
+}
+
 func runCommand(ctx context.Context, script, arg string, result *string) error {
+	if result != nil {
+		// Output waits for stdout to be drained before returning. process.Start
+		// starts a concurrent cmd.Wait, which can close StdoutPipe before
+		// process.Read consumes a short-lived command's output.
+		cmd := exec.CommandContext(ctx, "bash", script, arg)
+		// Bound the wait if a descendant inherits the output pipes and keeps
+		// them open after the script exits or the context is canceled.
+		cmd.WaitDelay = time.Second
+		output, err := cmd.Output()
+		// Preserve the line-ending normalization of process.Read without
+		// mixing stderr diagnostics into the version string.
+		*result = strings.TrimSuffix(strings.ReplaceAll(string(output), "\r\n", "\n"), "\n")
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+
 	var ops []process.OpOption
 
 	// WithAllowDetachedProcess(true) allows backgrounded commands (using "&")
@@ -513,18 +634,16 @@ func runCommand(ctx context.Context, script, arg string, result *string) error {
 	// - This causes delayed package installations and repeated restart loops
 	ops = append(ops, process.WithAllowDetachedProcess(true))
 
-	if result == nil {
-		f, err := os.OpenFile(filepath.Join(filepath.Dir(script), arg+".log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if cerr := f.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
-				log.Logger.Warnw("failed to close log file", "error", cerr)
-			}
-		}()
-		ops = append(ops, process.WithOutputFile(f))
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(script), arg+".log"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
 	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
+			log.Logger.Warnw("failed to close log file", "error", cerr)
+		}
+	}()
+	ops = append(ops, process.WithOutputFile(f))
 
 	p, err := process.New(append(ops, process.WithCommand("bash", script, arg))...)
 	if err != nil {
@@ -539,35 +658,7 @@ func runCommand(ctx context.Context, script, arg string, result *string) error {
 		}
 	}()
 
-	if result != nil {
-		// Read stdout in the current goroutine (not a separate goroutine)
-		// to avoid a race where cmd.Wait() — called by the watchCmd goroutine
-		// started in p.Start() — closes the StdoutPipe before a reader goroutine
-		// has had a chance to drain it, resulting in empty or truncated output.
-		// Reading inline ensures the scanner is blocked on the pipe read before
-		// the child process even writes anything, making the race practically
-		// impossible.
-		lines := make([]string, 0)
-		readErr := process.Read(
-			ctx,
-			p,
-			// only read stdout to check the version output
-			process.WithReadStdout(),
-			process.WithProcessLine(func(line string) {
-				lines = append(lines, line)
-			}),
-		)
-		output := strings.Join(lines, "\n")
-		if readErr == nil {
-			*result = output
-		} else {
-			*result = fmt.Sprintf("failed to run '%s %s' with error %v\n\noutput:\n%s", script, arg, readErr, output)
-		}
-	}
-
-	// Wait for the process to exit.  When result != nil the stdout pipe has
-	// already been fully drained by process.Read above, so cmd.Wait() closing
-	// it here is safe.
+	// Wait for the process to exit; output goes directly to the log file.
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

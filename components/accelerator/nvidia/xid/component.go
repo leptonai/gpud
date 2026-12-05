@@ -330,17 +330,8 @@ func (c *component) Check() components.CheckResult {
 			continue
 		}
 
-		// row remapping pending/failure (Xid 63/64)
-		// can also be detected by NVML API (vs. kmsg scanning)
-		// thus we discard Xid 63/64 in favor of row remapping checks
-		// especially, NVIDIA row remapping pending can happen >3 times
-		// which warrants system reboots, before reaching its row remapping
-		// failures threshold which requires hardware inspection
-		// in other words, we do not want to blindly suggest hw inspection
-		// from Xid 63/64, while row remmaping pending may self-resolve
-		// after >3 times of system reboots
-		// this is why we here discard Xid 63/64 in favor of row remapping checks
-		if c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping && (xidErr.Xid == 63 || xidErr.Xid == 64) {
+		// Delegate only events covered by this GPU's row-remapping telemetry.
+		if c.rowRemappingOwnsXid(uint64(xidErr.Xid)) {
 			log.Logger.Warnw("discarding Xid 63/64 in favor of remapped-rows component", "xid", xidErr.Xid, "deviceUUID", xidErr.DeviceUUID)
 			continue
 		}
@@ -587,17 +578,8 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				continue
 			}
 
-			// row remapping pending/failure (Xid 63/64)
-			// can also be detected by NVML API (vs. kmsg scanning)
-			// thus we discard Xid 63/64 in favor of row remapping checks
-			// especially, NVIDIA row remapping pending can happen >3 times
-			// which warrants system reboots, before reaching its row remapping
-			// failures threshold which requires hardware inspection
-			// in other words, we do not want to blindly suggest hw inspection
-			// from Xid 63/64, while row remmaping pending may self-resolve
-			// after >3 times of system reboots
-			// this is why we here discard Xid 63/64 in favor of row remapping checks
-			if c.nvmlInstance != nil && c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping && (xidErr.Xid == 63 || xidErr.Xid == 64) {
+			// Apply the same ownership as synchronous checks and event replay.
+			if c.rowRemappingOwnsXid(uint64(xidErr.Xid)) {
 				log.Logger.Warnw("discarding Xid 63/64 in favor of remapped-rows component", "xid", xidErr.Xid, "deviceUUID", xidErr.DeviceUUID)
 				continue
 			}
@@ -743,6 +725,7 @@ func (c *component) updateCurrentState() (retErr error) {
 	}
 	localEvents = trimEventsAfterSetHealthy(localEvents)
 	events := mergeEvents(rebootEvents, localEvents)
+	events = c.eventsForHealth(events)
 
 	c.mu.Lock()
 	c.currState = evolveHealthyStateWithThresholds(events, c.devices, rebootThreshold, thresholds)
@@ -757,6 +740,41 @@ func (c *component) updateCurrentState() (retErr error) {
 	c.mu.Unlock()
 
 	return nil
+}
+
+// rowRemappingOwnsXid limits delegation to failures covered by row telemetry.
+func (c *component) rowRemappingOwnsXid(code uint64) bool {
+	if c.nvmlInstance == nil || !c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping {
+		return false
+	}
+	// Keep memory recovery owned by the memory component for every family.
+	// Rubin bank/channel recovery needs hardware qualification before Xid 64
+	// alone can introduce a new reboot or hardware-inspection escalation policy.
+	return code == 63 || code == 64
+}
+
+// eventsForHealth applies the same ownership as live ingestion to stored events.
+// Stored events remain available for diagnostics.
+func (c *component) eventsForHealth(events eventstore.Events) eventstore.Events {
+	if c.nvmlInstance == nil || !c.nvmlInstance.GetMemoryErrorManagementCapabilities().RowRemapping {
+		return events
+	}
+	filtered := make(eventstore.Events, 0, len(events))
+	for _, event := range events {
+		if event.Name == EventNameErrorXid {
+			raw := event.ExtraInfo[EventKeyErrorXidData]
+			var detail xidErrorEventDetail
+			if err := json.Unmarshal([]byte(raw), &detail); err != nil {
+				// Older stores encode only the numeric Xid.
+				detail.Xid, _ = strconv.ParseUint(raw, 10, 64)
+			}
+			if c.rowRemappingOwnsXid(detail.Xid) {
+				continue
+			}
+		}
+		filtered = append(filtered, event)
+	}
+	return filtered
 }
 
 // mergeEvents merges two event slices and returns a time descending sorted new slice

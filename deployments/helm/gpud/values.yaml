@@ -49,10 +49,16 @@ gpud:
   # Leave empty to detect the region from provider metadata or DERP latency.
   region: ""
 
-  # Optional: read the gpud session token from a Secret instead of a node label.
+  # Project a ten-minute, pod-bound token for recovering an existing machine
+  # proof. The login endpoint must accept the gpud-machine-proof-recovery
+  # audience. When enabled, the startup wrapper ignores endpoint labels.
+  podIdentityRecovery:
+    enabled: false
+
+  # Optional: read the gpud enrollment token from a Secret instead of a node label.
   # Set create=true and value to have this chart create the Secret, or leave
   # create=false to reference an existing Secret. When name is set, the token is
-  # injected as the TOKEN env via secretKeyRef and takes priority over any token
+  # injected as GPUD_TOKEN via secretKeyRef and takes priority over any token
   # node label. Leave name empty to rely on the node label or no token.
   #
   # TOKEN MODEL: this is a SHARED, cluster/node-group-level enrollment credential.
@@ -292,16 +298,10 @@ gpud:
     # /var/run/nvsentinel directory on the host.
     socketPath: /var/run/nvsentinel/gpud.sock
 
-  # Mount /dev/mem for deep hardware inspection and memory diagnostics (e.g., PCIe config space).
-  # Defaults to false for maximum compatibility across platforms (addresses issue #1144).
-  # Set to true if you need deep memory inspection and your environment supports /dev/mem.
-  # On GKE and some other platforms, /dev/mem is not available as a CharDevice,
-  # causing pod creation failures if this is enabled.
-  #
-  # Set to "false" to resolve https://github.com/leptonai/gpud/issues/1144.
-  # On platforms like GKE, /dev/mem is not available as a CharDevice, causing pod failures.
-  #
-  # Set to "true" only if your environment supports /dev/mem and you need deep diagnostics.
+  # GPUd already mounts the host's /dev. When /dev/mem exists, diagnostics can see it there.
+  # dmidecode reads firmware tables from sysfs first and uses /dev/mem as a fallback.
+  # Enable this only to require a separate read-only mount on every selected node.
+  # Kubelet cannot start the pod on a node that lacks the character device.
   mountHostDevMem: false
 
   # Mount /sys for hardware and device information access.
@@ -321,6 +321,9 @@ gpud:
   # flags you still need there, including --reboot-commands and the disk
   # --findmnt-commands/--lsblk-commands/--blockdev-usage-commands, plus
   # --nfs-host-root when NFS checks must access the node filesystem.
+  # Include --plugin-specs-file=/var/lib/gpud/gpud.plugins.yaml and
+  # --plugin-specs-file-managed to retain
+  # control-plane plugin profiles across container restarts and pod replacement.
   commandOverride: []
 
   # Extra environment variables for the gpud container (Kubernetes EnvVar
@@ -462,6 +465,14 @@ serviceAccount:
 # The name of the runtime class to use for the pod (e.g., "nvidia").
 runtimeClassName: null
 
+# GKE admits system-node-critical pods only in namespaces that have a
+# ResourceQuota scoped to that priority class, and ships one in kube-system
+# only. Enable this when installing on GKE outside kube-system; without it the
+# DaemonSet creates no pods. The quota exists to pass that check, so its pod
+# limit is effectively unbounded.
+criticalPodsQuota:
+  enabled: false
+
 # Node selector, tolerations, and affinity for pod scheduling.
 nodeSelector: {}
 tolerations:
@@ -538,6 +549,8 @@ nodeLabelExporter:
     endpoint: gpud.dgxc.lepton.ai/endpoint
     token: gpud.dgxc.lepton.ai/token
     machineId: gpud.dgxc.lepton.ai/machine-id
+    # Optional provider instance ID label, passed to gpud run at login.
+    providerInstanceId: ""
   # Extra environment variables for the node-label init container.
   extraEnv: []
   rbac:

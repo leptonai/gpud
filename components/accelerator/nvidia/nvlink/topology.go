@@ -22,12 +22,14 @@ func getRemoteEndpoint(dev device.Device, link int) *RemoteEndpoint {
 	r := &RemoteEndpoint{Errors: make(map[string]string)}
 	pci, ret := dev.GetNvLinkRemotePciInfo(link)
 	if ret == nvml.SUCCESS {
+		busID := make([]byte, 0, len(pci.BusId))
 		for _, b := range pci.BusId {
 			if b == 0 {
 				break
 			}
-			r.PCIBusID += string(b)
+			busID = append(busID, byte(b))
 		}
+		r.PCIBusID = string(busID)
 	} else {
 		r.Errors["pci_bus_id"] = nvml.ErrorString(ret)
 	}

@@ -9,8 +9,8 @@ corroborating diagnostics.
 ## Reported evidence
 
 - **GB300 fabric health.** `extra_info.fabric_states` contains an entry for
-  every visible GPU, including failed queries. Incomplete registration,
-  unsuccessful status and off-nominal health flags fail health. External fabrics
+  every visible GPU, including failed queries. Pending registration is Degraded during the existing five-minute grace
+  window and Unhealthy at the deadline. Explicit faults fail immediately. External fabrics
   do not require a locally visible NVSwitch. Code:
   `pkg/nvidia/product/capabilities.go`,
   `components/accelerator/nvidia/fabric-manager/`.
@@ -52,15 +52,16 @@ names; they are not interchangeable with legacy replay/CRC counters. Consumers
 computing deltas must handle driver resets and counter decreases.
 
 `fault_scope=nvlink_domain` and `fault_scope=imex_domain` describe shared
-connectivity observations. Their failure suggestion is `CHECK_SHARED_FABRIC`,
-not an instruction to reboot every observing tray. Consumers must understand
+connectivity observations. A confirmed shared failure suggests `CHECK_SHARED_FABRIC`. Independent GPU
+loss or reset-required errors retain their device recovery action. Consumers must understand
 this action and suppress legacy NVLink hardware-inspection fallbacks before
 enabling automated repair.
 
 ## IMEX configuration
 
 The component is registered with the normal NVIDIA components. It is required by
-default on GB200/GB300. Persistent IMEX deployments must enable the NVIDIA
+default when the effective Blackwell topology explicitly identifies an NVL72
+rack. Set `required: true` on persistent deployments with a generic GPU name. Persistent IMEX deployments must enable the NVIDIA
 command service and make its configuration and binary accessible to GPUd. The
 checker uses the documented `-N` snapshot text format, validates the complete
 matrix, limits output to 2 MiB, bounds the check to 20 seconds, and polls every

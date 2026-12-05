@@ -121,9 +121,6 @@ func (c *component) Check() components.CheckResult {
 		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		}
-		if cr.Evaluated != nil && *cr.Evaluated && c.nvmlInstance != nil && len(c.nvmlInstance.Devices()) == 0 {
-			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
-		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -163,6 +160,9 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	devs := c.nvmlInstance.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 	for uuid, dev := range devs {
 		power, err := c.getPowerFunc(uuid, dev)
 		if err != nil {

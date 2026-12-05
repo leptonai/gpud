@@ -19,6 +19,8 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
+	"github.com/leptonai/gpud/components/accelerator/nvidia/fabric"
+	fabricmanager "github.com/leptonai/gpud/components/accelerator/nvidia/fabric-manager"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
@@ -42,6 +44,8 @@ const (
 var _ components.Component = &component{}
 
 type component struct {
+	checkMu sync.Mutex
+
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -52,9 +56,11 @@ type component struct {
 	getNVLinkFunc            func(uuid string, dev device.Device) (NVLink, error)
 	getPeerNVLinkP2PStatusFn func(dev device.Device, peer device.Device) (string, error)
 	getThresholdsFunc        func() ExpectedLinkStates
+	checkNVSwitchExistsFunc  func() bool
 	eventBucket              eventstore.Bucket
 	kmsgSyncer               *kmsg.Syncer
 	readAllKmsg              func(context.Context) ([]kmsg.Message, error)
+	fabricRegistration       fabric.Registration
 
 	lastMu               sync.RWMutex
 	lastCheckResult      *checkResult
@@ -73,13 +79,29 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		ctx:    cctx,
 		cancel: ccancel,
 		getTimeNowFunc: func() time.Time {
-			return time.Now().UTC()
+			return time.Now()
 		},
-		getBootTimeFunc:          pkghost.BootTime,
-		nvmlInstance:             gpudInstance.NVMLInstance,
-		getNVLinkFunc:            GetNVLink,
+		getBootTimeFunc: pkghost.BootTime,
+		nvmlInstance:    gpudInstance.NVMLInstance,
+		getNVLinkFunc: func(uuid string, dev device.Device) (NVLink, error) {
+			caps := gpudInstance.NVMLInstance.Capabilities()
+			if caps.Rubin {
+				return getRubinNVLink(uuid, dev)
+			}
+			if caps.ExternalFabricCandidate {
+				return getNVLinkWithPolicy(uuid, dev, false, true)
+			}
+			return GetNVLink(uuid, dev)
+		},
 		getPeerNVLinkP2PStatusFn: getPeerNVLinkP2PStatus,
 		getThresholdsFunc:        GetDefaultExpectedLinkStates,
+		checkNVSwitchExistsFunc: func() bool {
+			ctx, cancel := context.WithTimeout(cctx, 5*time.Second)
+			defer cancel()
+			switches, err := fabricmanager.ListPCINVSwitches(ctx)
+			// Failed detection cannot prove the absence of a switch.
+			return err != nil || len(switches) > 0
+		},
 	}
 
 	if gpudInstance.EventStore != nil {
@@ -115,6 +137,10 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 	if gpudInstance.EventStore == nil && runtime.GOOS == "linux" && os.Geteuid() == 0 {
 		c.readAllKmsg = kmsg.ReadAll
+	}
+	if err := c.fabricRegistration.Open(c.ctx, gpudInstance.DBRW, Name, pkghost.BootID()); err != nil {
+		_ = c.Close()
+		return nil, err
 	}
 	return c, nil
 }
@@ -190,20 +216,25 @@ func (c *component) LastHealthStates() apiv1.HealthStates {
 	if currState.Health != "" {
 		currState.Evaluation = last.Evaluation
 		currState.ExtraInfo = last.ExtraInfo
-		return apiv1.HealthStates{c.scopeHealthState(currState)}
+		return apiv1.HealthStates{c.scopeHealthState(currState, last.FaultScope)}
 	}
 
 	if state := c.watchdogHealthState(); state != nil {
 		state.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		state.ExtraInfo = last.ExtraInfo
-		return apiv1.HealthStates{c.scopeHealthState(*state)}
+		return apiv1.HealthStates{c.scopeHealthState(*state, last.FaultScope)}
 	}
 
-	return apiv1.HealthStates{c.scopeHealthState(last)}
+	return apiv1.HealthStates{last}
 }
 
-func (c *component) scopeHealthState(state apiv1.HealthState) apiv1.HealthState {
-	if c.nvmlInstance != nil && nvidiaproduct.UsesExternalNVLinkFabric(c.nvmlInstance.ProductName()) {
+func (c *component) scopeHealthState(state apiv1.HealthState, lastScope apiv1.FaultScope) apiv1.HealthState {
+	shared := lastScope == apiv1.FaultScopeNVLinkDomain
+	if !shared && c.nvmlInstance != nil {
+		caps := c.nvmlInstance.Capabilities()
+		shared = caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
+	}
+	if shared {
 		state.FaultScope = apiv1.FaultScopeNVLinkDomain
 		if state.Health != apiv1.HealthStateTypeHealthy {
 			state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
@@ -239,11 +270,17 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	// Keep collection timestamps, registration deadlines, and result publication ordered.
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
+
 	log.Logger.Infow("checking nvidia gpu nvlink")
 
 	startedAt := c.getTimeNowFunc()
 	cr := &checkResult{
-		Evaluation: apiv1.Evaluated(), ts: startedAt}
+		Evaluation: apiv1.Evaluated(),
+		ts:         startedAt,
+	}
 	c.beginCheck(cr)
 	if c.getThresholdsFunc != nil {
 		thresholds := c.getThresholdsFunc()
@@ -283,7 +320,8 @@ func (c *component) Check() components.CheckResult {
 		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
-	cr.ExternalFabric = nvidiaproduct.UsesExternalNVLinkFabric(c.nvmlInstance.ProductName())
+	caps := c.nvmlInstance.Capabilities()
+	cr.ExternalFabric = caps.ExternalFabricCandidate && caps.ExplicitNVL72 && !caps.Rubin
 	// gpud scan calls Check directly without Start or an event store. New only
 	// installs this reader in that mode, leaving daemon checks on the syncer path.
 	if c.readAllKmsg != nil {
@@ -330,6 +368,31 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	devs := c.nvmlInstance.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
+	// Physical architecture is diagnostic metadata; capabilities honor overrides.
+	isRubin := caps.Rubin
+	var fabricReport *fabric.Report
+	// Rubin may expose a single GPU from a rack even without C2C telemetry.
+	// Probe registration before deciding whether a fabric is present.
+	if (len(devs) > 1 || isRubin) && c.nvmlInstance.FabricStateSupported() {
+		report := fabric.Collect(devs)
+		switchDetected := false
+		if report.AllUnsupported && c.checkNVSwitchExistsFunc != nil {
+			switchDetected = c.checkNVSwitchExistsFunc()
+		}
+
+		if !report.UnsupportedWithoutFabric(caps.ExplicitNVL72, switchDetected) {
+			fabricReport = &report
+			cr.ExternalFabric = caps.ExternalFabricCandidate && !isRubin
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, report.AffectedGPUUUIDs...)
+			if report.Evaluated != nil && !*report.Evaluated {
+				cr.Evaluation = report.Evaluation
+			}
+		}
+		cr.FabricStates = report.Entries
+	}
 	// Only expect NVLink by default on multi-GPU hosts that advertise NVIDIA
 	// fabric support. This keeps 1-GPU machines safe: for a single GPU,
 	// `nvidia-smi topo -p2p n` legitimately shows only the self entry:
@@ -349,7 +412,14 @@ func (c *component) Check() components.CheckResult {
 	// the obvious "zero GPUs have active NVLink" case. If some GPUs are active
 	// and some are not, operators must still configure ExpectedLinkStates to make
 	// partial degradation fail health checks.
-	cr.SystemExpectedNVLink = cr.ExternalFabric || (len(devs) > 1 && (c.nvmlInstance.FabricManagerSupported() || c.nvmlInstance.FabricStateSupported()))
+	cr.SystemExpectedNVLink = len(devs) > 1 && (c.nvmlInstance.FabricManagerSupported() || c.nvmlInstance.FabricStateSupported())
+	if isRubin {
+		// Rubin's family-wide FabricState capability permits a query; it does
+		// not prove NVLink connectivity on PCIe-only development systems. The
+		// report is retained when telemetry or topology establishes a fabric,
+		// and discarded only for unsupported telemetry with no fabric evidence.
+		cr.SystemExpectedNVLink = len(devs) > 1 && fabricReport != nil
+	}
 	sortedUUIDs := make([]string, 0, len(devs))
 	for uuid := range devs {
 		sortedUUIDs = append(sortedUUIDs, uuid)
@@ -413,32 +483,11 @@ func (c *component) Check() components.CheckResult {
 		if err != nil {
 			cr.err = errors.Join(cr.err, fmt.Errorf("%s: %w", uuid, err))
 			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
-			cr.NVLinks = append(cr.NVLinks, nvLink)
+			if len(nvLink.States) > 0 {
+				cr.NVLinks = append(cr.NVLinks, nvLink)
+			}
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
-			cr.health = apiv1.HealthStateTypeUnhealthy
-			cr.reason = "error getting nvlink"
-
-			if errors.Is(err, nvmlerrors.ErrGPURequiresReset) {
-				cr.reason = nvmlerrors.ErrGPURequiresReset.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPURequiresReset.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			if errors.Is(err, nvmlerrors.ErrGPULost) {
-				cr.reason = nvmlerrors.ErrGPULost.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPULost.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			log.Logger.Warnw(cr.reason, "error", cr.err)
+			log.Logger.Warnw("error getting nvlink", "uuid", uuid, "error", err)
 			continue
 		}
 
@@ -459,10 +508,7 @@ func (c *component) Check() components.CheckResult {
 		}
 
 		featureEnabled := len(nvLink.States) > 0 && nvLink.States.AllFeatureEnabled()
-		if cr.ExternalFabric && len(nvLink.States) != 18 {
-			featureEnabled = false
-			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
-		}
+
 		if featureEnabled {
 			metricFeatureEnabled.With(labels).Set(1.0)
 			cr.ActiveNVLinkUUIDs = append(cr.ActiveNVLinkUUIDs, uuid)
@@ -497,15 +543,81 @@ func (c *component) Check() components.CheckResult {
 		sort.Strings(cr.UnsupportedNVLinkUUIDs)
 	}
 
-	if cr.err == nil {
-		cr.health = apiv1.HealthStateTypeHealthy
-		cr.reason = fmt.Sprintf("all %d GPU(s) were checked, no nvlink issue found", len(devs))
+	if cr.err != nil {
+		if fabricReport != nil {
+			cr.err = errors.Join(cr.err, fabricReport.Err)
+		}
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		cr.reason = "error getting nvlink"
+		var deviceFault error
+		switch {
+		case errors.Is(cr.err, nvmlerrors.ErrGPULost):
+			deviceFault = nvmlerrors.ErrGPULost
+		case errors.Is(cr.err, nvmlerrors.ErrGPURequiresReset):
+			deviceFault = nvmlerrors.ErrGPURequiresReset
+		}
+		if deviceFault != nil {
+			cr.reason = deviceFault.Error()
+			cr.suggestedActions = fabric.SuggestedActions(deviceFault, cr.health)
+			cr.suggestedActions.Description = cr.reason
+		} else if fabricReport != nil || caps.ExternalFabricCandidate || isRubin {
+			cr.suggestedActions = fabric.SuggestedActions(cr.err, cr.health)
+		}
+		return cr
+	}
+	cr.health = apiv1.HealthStateTypeHealthy
+	cr.reason = fmt.Sprintf("all %d GPU(s) were checked, no nvlink issue found", len(devs))
+	if fabricReport != nil {
+		health, reason, err := c.fabricRegistration.Evaluate(c.ctx, cr.ts, fabricReport.Pending, fabricReport.Failed)
+		if health != apiv1.HealthStateTypeHealthy {
+			cr.health = health
+			cr.reason = appendNVLinkFailureDetails(reason+": "+fabricReport.Reason, cr)
+			cr.err = errors.Join(fabricReport.Err, err)
+			// Inactive links and failed P2P can be consequences of unavailable fabric.
+			// Only independent device-loss/reset evidence justifies host recovery.
+			cr.suggestedActions = fabric.SuggestedActions(cr.err, health)
+			return cr
+		}
 	}
 
 	if !cr.SystemExpectedNVLink && (cr.ExpectedLinkStates == nil || cr.ExpectedLinkStates.IsZero()) && cr.err == nil {
 		cr.reason = reasonNoThresholdConfigured
+		if cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedLinkStates)
+		}
 	}
 	evaluateHealthStateWithThresholds(cr)
+	// Rubin rack trays get a default per-link check. NVIDIA's DGX Vera Rubin
+	// NVL72 post-reboot verification requires "all the links are active" once
+	// fabric state reports Completed/Success:
+	// https://docs.nvidia.com/dgx/dgxvr-user-guide/rack-reboot-sequence.html
+	//
+	// Require confirmed registration first (fabricReport non-nil and Healthy:
+	// every visible GPU Completed+Success with no health issues). Links are
+	// legitimately down before the fabric is configured and while registration
+	// is pending; the registration guard above already reports those states.
+	//
+	// GB200/GB300 deliberately keep the implicit "zero active GPUs" fallback:
+	// that is existing fleet behavior and they are not part of Rubin
+	// qualification, so tightening it would change health on deployed racks.
+	// An unwired index is not yet qualified as a fault on every Rubin tray.
+	// Keep its raw state visible and require an operator opt-in to this rule.
+	if isRubin && nvidiaproduct.RubinHealthRulesEnabled() &&
+		caps.ExternalFabricCandidate && fabricReport != nil && fabricReport.Healthy {
+		evaluateRubinRackInactiveLinks(cr)
+	}
+	// Unknown Rubin host attachment can still be an NVL72 rack when C2C queries
+	// are unavailable. Failed links establish an outage, not that the failed
+	// hardware belongs to this host. Earlier GPU families retain
+	// the legacy link-based reboot advice; device loss/reset above still wins.
+	externalOrUnknownFabric := caps.ExternalFabricCandidate ||
+		isRubin
+	if cr.health == apiv1.HealthStateTypeUnhealthy && externalOrUnknownFabric {
+		// A fabric candidate does not establish that failed links are host-local:
+		// on an NVL72 tray a dead link may be on the switch tray or cable
+		// cartridge side, which rebooting the compute tray cannot repair.
+		cr.suggestedActions = fabric.SuggestedActions(nil, cr.health)
+	}
 
 	return cr
 }
@@ -522,7 +634,8 @@ type checkResult struct {
 	MatchedKmsgs []kmsg.Message `json:"-"`
 
 	// NVLinks contains detailed NVLink information for all GPUs checked
-	NVLinks []NVLink `json:"nvlinks,omitempty"`
+	NVLinks      []NVLink                  `json:"nvlinks,omitempty"`
+	FabricStates []device.FabricStateEntry `json:"fabric_states,omitempty"`
 
 	// ActiveNVLinkUUIDs lists GPUs where NVLink is supported AND all links have FeatureEnabled=true
 	// (i.e., len(States) > 0 && States.AllFeatureEnabled() == true)
@@ -732,28 +845,23 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Health:           cr.health,
 	}
 
-	// propagate suggested actions to health state if present
-	if cr.suggestedActions != nil {
-		state.SuggestedActions = cr.suggestedActions
-	}
-
-	if len(cr.NVLinks) > 0 {
+	if len(cr.NVLinks) > 0 || len(cr.FabricStates) > 0 {
 		b, _ := json.Marshal(cr)
 		state.ExtraInfo = map[string]string{"data": string(b)}
 	}
-	if cr.ExternalFabric {
+	if cr.ExternalFabric && !errors.Is(cr.err, nvmlerrors.ErrGPULost) && !errors.Is(cr.err, nvmlerrors.ErrGPURequiresReset) {
 		state.FaultScope = apiv1.FaultScopeNVLinkDomain
 		if state.Health == apiv1.HealthStateTypeUnhealthy {
 			state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
 		}
 	}
-	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
+	ids := cr.affectedGPUUUIDs
 	if state.Health == apiv1.HealthStateTypeUnhealthy {
-		ids := append([]string{}, cr.affectedGPUUUIDs...)
+		ids = append([]string{}, cr.affectedGPUUUIDs...)
 		ids = append(ids, cr.InactiveNVLinkUUIDs...)
 		ids = append(ids, cr.UnsupportedNVLinkUUIDs...)
-		state.SetAffectedGPUs(ids...)
 	}
+	state.SetAffectedGPUs(ids...)
 	return apiv1.HealthStates{state}
 }
 

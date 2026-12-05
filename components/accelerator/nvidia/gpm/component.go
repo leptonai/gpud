@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -26,10 +27,15 @@ const (
 	// Name is the component name reported by the NVIDIA GPM checker.
 	Name = "accelerator-nvidia-gpm"
 
+	// EnvEnableGPM opts in to sampling after hardware qualification.
+	EnvEnableGPM = "GPUD_ENABLE_GPM"
+
 	sampleDuration = 5 * time.Second
 )
 
 var _ components.Component = &component{}
+
+var errSamplingDisabled = errors.New("GPM sampling disabled (set " + EnvEnableGPM + "=true)")
 
 var defaultGPMMetricIDs = []gonvml.GpmMetricId{
 	// By default, it tracks the SM occupancy metrics, with nvml.GPM_METRIC_SM_OCCUPANCY,
@@ -87,8 +93,15 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		getTimeNowFunc: func() time.Time {
 			return time.Now().UTC()
 		},
-		nvmlInstance:        gpudInstance.NVMLInstance,
-		getGPMSupportedFunc: SupportedByDevice,
+		nvmlInstance: gpudInstance.NVMLInstance,
+		getGPMSupportedFunc: func(dev device.Device) (bool, error) {
+			// The binding update fixes GPM's version field and can newly activate
+			// sampling fleet-wide. Require opt-in until that path is hardware-qualified.
+			if os.Getenv(EnvEnableGPM) != "true" {
+				return false, errSamplingDisabled
+			}
+			return SupportedByDevice(dev)
+		},
 		getGPMMetricsFunc: func(ctx2 context.Context, dev device.Device) (map[gonvml.GpmMetricId]float64, error) {
 			return GetGPMMetrics(
 				ctx2,
@@ -167,9 +180,6 @@ func (c *component) Check() components.CheckResult {
 		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		}
-		if cr.Evaluated != nil && *cr.Evaluated && c.nvmlInstance != nil && len(c.nvmlInstance.Devices()) == 0 {
-			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
-		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -209,10 +219,18 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	devs := c.nvmlInstance.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 
 	// First, check if all GPUs support GPM
 	for uuid, dev := range devs {
 		supported, err := c.getGPMSupportedFunc(dev)
+		if errors.Is(err, errSamplingDisabled) {
+			cr.health = apiv1.HealthStateTypeHealthy
+			cr.reason = errSamplingDisabled.Error()
+			return cr
+		}
 		if err != nil {
 			cr.err = err
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)

@@ -18,10 +18,11 @@ type Peer struct {
 }
 
 type Snapshot struct {
-	Daemon      string `json:"daemon"`
-	NodeID      int    `json:"node_id"`
-	DomainState string `json:"domain_state"`
-	Peers       []Peer `json:"peers"`
+	localAddress string
+	Daemon       string `json:"daemon"`
+	NodeID       int    `json:"node_id"`
+	DomainState  string `json:"domain_state"`
+	Peers        []Peer `json:"peers"`
 	// Matrix is directed: a healthy observer can identify an unreachable peer.
 	Matrix map[int]map[int]string `json:"matrix"`
 }
@@ -112,6 +113,7 @@ func ParseSnapshot(output string) (*Snapshot, error) {
 		return nil, fmt.Errorf("local node not listed")
 	}
 	s.Daemon = local.Daemon
+	s.localAddress = local.Address
 	for _, id := range columns {
 		p, ok := nodes[id]
 		if !ok || s.Matrix[id] == nil {

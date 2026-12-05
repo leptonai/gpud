@@ -48,6 +48,10 @@ func TestPeerFailuresAndMissingEvidence(t *testing.T) {
 			s := c.Check().HealthStates()[0]
 			if code == "C" {
 				require.Equal(t, apiv1.HealthStateTypeHealthy, s.Health)
+			} else if code == "I" {
+				require.Equal(t, apiv1.HealthStateTypeDegraded, s.Health)
+				require.Equal(t, apiv1.NotEvaluatedPartial, s.NotEvaluatedReason)
+				require.Nil(t, s.SuggestedActions)
 			} else {
 				require.Equal(t, apiv1.HealthStateTypeUnhealthy, s.Health)
 				require.Contains(t, s.Reason, "192.0.2.2")

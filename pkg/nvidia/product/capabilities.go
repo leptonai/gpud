@@ -2,138 +2,157 @@ package product
 
 import "strings"
 
-var (
-	// ref. https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/index.html#supported-gpus
-	memMgmtCapAllSupported = MemoryErrorManagementCapabilities{
-		ErrorContainment:     true,
-		DynamicPageOfflining: true,
-		RowRemapping:         true,
-	}
-	memMgmtCapOnlyRowRemappingSupported = MemoryErrorManagementCapabilities{
-		RowRemapping: true,
-	}
-	gpuProductToMemMgmtCaps = map[string]MemoryErrorManagementCapabilities{
-		"a100":  memMgmtCapAllSupported,
-		"b100":  memMgmtCapAllSupported,
-		"b200":  memMgmtCapAllSupported,
-		"gb200": memMgmtCapAllSupported,
-		"gb300": memMgmtCapAllSupported,
-		"b300":  memMgmtCapAllSupported,
-		"h100":  memMgmtCapAllSupported,
-		"h200":  memMgmtCapAllSupported,
-		"a10":   memMgmtCapOnlyRowRemappingSupported,
-	}
+type capabilities struct {
+	memoryManagement        MemoryErrorManagementCapabilities
+	fabricManager           bool
+	fabricState             bool
+	externalFabricCandidate bool
+	switchBehindBridge      bool
+}
 
-	gpuProductToFMSupported = map[string]bool{
-		"a100": true,
-		"b100": true,
-		"b200": true,
-		// GB200 compute nodes rely on NVOS-managed fabric services that run on
-		// NVLink Switch Trays, while the nodes themselves run NVSM. The traditional
-		// nv-fabricmanager daemon (port 6666) never starts on the compute nodes and
-		// returns NV_WARN_NOTHING_TO_DO because no NVSwitch kernel devices exist.
-		// See NVIDIA NVOS, NMX Controller, and NVSM documentation referenced in the
-		// reverted GB200 NVOS monitoring commit for architectural details. Since
-		// SupportedFMByGPUProduct tracks support for the on-node nv-fabricmanager
-		// service only, we explicitly report GB200 as unsupported here.
-		"gb200": false,
-		"gb300": false,
-		// GH200 (Grace Hopper Superchip) uses NVLink-C2C for internal CPU-GPU connection.
-		// NVSwitch is only used in large-scale DGX GH200 configurations (up to 256 nodes).
-		// Standalone GH200 systems do not have NVSwitch and do not need fabric manager.
-		// Since we cannot determine NVSwitch presence from product name alone, we return
-		// false here and let component-level NVSwitch detection (via lspci) handle it.
-		// Ref: https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/
-		// Ref: https://www.nvidia.com/en-in/data-center/dgx-gh200/
-		"gh200": false,
-		"h100":  true,
-		"h200":  true,
-		"a10":   false,
+// Capabilities describes GPU health features separately from fabric topology.
+type Capabilities struct {
+	// Rubin is the effective family after applying a product-name override.
+	// Consumers must use this instead of reinterpreting the physical architecture,
+	// which remains available for diagnostics even when simulating another GPU.
+	Rubin            bool
+	MemoryManagement MemoryErrorManagementCapabilities
+	// FabricManager requires the on-node nv-fabricmanager unconditionally.
+	FabricManager           bool
+	FabricState             bool
+	ExternalFabricCandidate bool
+	NonPCIFabricCandidate   bool
+	// ExplicitNVL72 indicates that the driver name or a product-name override declares NVL72.
+	ExplicitNVL72 bool
+}
+
+// HostLink is NVML evidence of how a GPU attaches to its host CPU.
+// It separates superchip compute trays from x86 baseboards of the same GPU family.
+type HostLink uint8
+
+const (
+	// HostLinkUnknown means NVML could not answer (older driver, missing symbol,
+	// query failure, or a product-name override that deliberately bypasses hardware).
+	HostLinkUnknown HostLink = iota
+	// HostLinkC2C means NVLink-C2C to a Grace or Vera CPU (a superchip).
+	HostLinkC2C
+)
+
+// CapabilitiesForGPU uses architecture evidence when early drivers report a
+// generic product name. A fabric candidate permits probing, not an NVL72 claim.
+func CapabilitiesForGPU(name, architecture string, link HostLink) Capabilities {
+	caps := capabilitiesByGPUProduct(name)
+	if IsRubin(name, architecture) {
+		// C2C establishes a superchip, not a configured rack or local switch ownership.
+		caps = rubinCapabilities(link)
+	}
+	return Capabilities{
+		Rubin:                   IsRubin(name, architecture),
+		MemoryManagement:        caps.memoryManagement,
+		FabricManager:           caps.fabricManager,
+		FabricState:             caps.fabricState,
+		ExternalFabricCandidate: caps.externalFabricCandidate,
+		NonPCIFabricCandidate:   caps.externalFabricCandidate || caps.switchBehindBridge,
+		ExplicitNVL72:           strings.Contains(strings.ToLower(name), "nvl72"),
+	}
+}
+
+// IsRubin identifies the family without inferring a rack size or product SKU.
+func IsRubin(name, architecture string) bool {
+	return strings.EqualFold(architecture, "rubin") || strings.Contains(strings.ToLower(name), "rubin") ||
+		strings.EqualFold(strings.ReplaceAll(name, "-", " "), VRNVL72Name)
+}
+
+// rubinCapabilities enables telemetry without guessing a rack size or NIC layout.
+// C2C-enabled Rubin is an external-fabric candidate, using the GB-family policy.
+// Disabled or unavailable C2C does not establish PCIe/NVL8 or local FM ownership.
+func rubinCapabilities(link HostLink) capabilities {
+	return capabilities{memoryManagement: memMgmtCapAllSupported, fabricState: true,
+		externalFabricCandidate: link == HostLinkC2C, switchBehindBridge: true}
+}
+
+// Keep memory recovery, fabric telemetry, and management topology in one
+// product registry so additions can be reviewed and tested together.
+// Memory features: https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/latest/supported-gpus.html
+// HGX/DGX fabric: https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html
+// Rack fabric: https://docs.nvidia.com/dgx/dgxgb200-user-guide/software.html
+var (
+	memMgmtCapAllSupported = MemoryErrorManagementCapabilities{
+		ErrorContainment: true, DynamicPageOfflining: true, RowRemapping: true,
+	}
+	gpuProductCapabilities = map[string]capabilities{
+		"a10":  {memoryManagement: MemoryErrorManagementCapabilities{RowRemapping: true}},
+		"a100": {memoryManagement: memMgmtCapAllSupported, fabricManager: true},
+		"h100": {memoryManagement: memMgmtCapAllSupported, fabricManager: true, fabricState: true},
+		"h200": {memoryManagement: memMgmtCapAllSupported, fabricManager: true, fabricState: true},
+		// Preserve memory support without treating standalone Grace Hopper as HGX H200.
+		"gh200": {memoryManagement: memMgmtCapAllSupported},
+		"b100":  {memoryManagement: memMgmtCapAllSupported, fabricManager: true, fabricState: true, switchBehindBridge: true},
+		"b200":  {memoryManagement: memMgmtCapAllSupported, fabricManager: true, fabricState: true, switchBehindBridge: true},
+		"b300":  {memoryManagement: memMgmtCapAllSupported, fabricManager: true, fabricState: true, switchBehindBridge: true},
+		// GB families can use external NVL72 fabrics, but GB200 also has NVL4.
+		"gb200": {memoryManagement: memMgmtCapAllSupported, fabricState: true, externalFabricCandidate: true},
+		"gb300": {memoryManagement: memMgmtCapAllSupported, fabricState: true, externalFabricCandidate: true},
+		// Rubin is resolved by rubinCapabilities: its topology depends on
+		// host-link evidence that a product-name table cannot express.
 	}
 )
 
-// SupportedFMByGPUProduct returns the GPU fabric manager support status
-// based on the GPU product name. This only reflects the legacy nv-fabricmanager
-// daemon that listens on port 6666 on compute nodes and does not cover NVOS/
-// NVSM-based fabric state telemetry available on newer systems like GB200.
+func capabilitiesByGPUProduct(gpuProductName string) capabilities {
+	// Name-only callers (product-name overrides and name-based helpers) have no
+	// host-link evidence; keep them on the same Rubin rules as the NVML path.
+	if IsRubin(gpuProductName, "") {
+		return rubinCapabilities(HostLinkUnknown)
+	}
+	p := strings.ToLower(gpuProductName)
+	longestName := ""
+	var caps capabilities
+	for name, candidate := range gpuProductCapabilities {
+		if len(name) > len(longestName) && strings.Contains(p, name) {
+			longestName, caps = name, candidate
+		}
+	}
+	return withoutNonSwitchFabric(gpuProductName, caps)
+}
+
+func withoutNonSwitchFabric(name string, caps capabilities) capabilities {
+	p := strings.ToLower(name)
+	// PCIe and NVL4 variants retain memory recovery without NVSwitch fabrics.
+	// https://docs.nvidia.com/multi-node-nvlink-systems/nvfupd-guide/examples/gb200NVL.html
+	if strings.Contains(p, "pcie") || strings.Contains(p, "nvl4") {
+		caps.fabricManager, caps.fabricState, caps.externalFabricCandidate, caps.switchBehindBridge = false, false, false, false
+	}
+	return caps
+}
+
+// SupportedFMByGPUProduct reports support for the on-node nv-fabricmanager
+// daemon. This is separate from NVML fabric telemetry on NVOS-managed racks.
 func SupportedFMByGPUProduct(gpuProductName string) bool {
-	p := strings.ToLower(gpuProductName)
-	// PCIe variants of H100/H200 do not use NVSwitches and thus do not require/support
-	// the NVIDIA Fabric Manager, which is designed for NVSwitch systems (e.g., HGX/DGX SXM).
-	// Ref: https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html
-	// "The NVIDIA Fabric Manager for NVSwitch Systems User Guide"
-	if strings.Contains(p, "pcie") {
-		return false
-	}
-	longestName, supported := "", false
-	for k, v := range gpuProductToFMSupported {
-		if !strings.Contains(p, k) {
-			continue
-		}
-		if len(longestName) < len(k) {
-			longestName = k
-			supported = v
-		}
-	}
-	return supported
+	return capabilitiesByGPUProduct(gpuProductName).fabricManager
 }
 
-// SupportFabricStateByGPUProduct reports whether the GPU surface exposes NVML
-// fabric state telemetry (nvmlDeviceGetGpuFabricInfo*). This is available on
-// Hopper + NVSwitch systems (e.g., H100, H200) where GPUs are registered with NVIDIA
-// Fabric Manager, as well as on newer NVOS-managed systems like GB200.
-//
-// The nvmlDeviceGetGpuFabricInfo API is specifically designed for Hopper architecture GPUs
-// with NVSwitch, allowing monitoring of GPU registration status with the NVLink fabric.
-// GPU fabric registration status is exposed through the NVML APIs and nvidia-smi.
-//
-// References:
-//   - NVML API: https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html
-//     "On Hopper + NVSwitch systems, GPU is registered with the NVIDIA Fabric Manager.
-//     This API reports the current state of the GPU in the NVLink fabric."
-//   - Fabric Manager Guide: https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html
-//     Documents H100/H200 fabric state monitoring and registration process
+// SupportFabricStateByGPUProduct reports support for NVML GPU fabric telemetry.
 func SupportFabricStateByGPUProduct(gpuProductName string) bool {
-	p := strings.ToLower(gpuProductName)
-	// PCIe variants of H100/H200 do not use NVSwitches and thus do not support
-	// the fabric state API, which queries NVSwitch fabric registration status.
-	// Calling this API on PCIe cards returns "Not Supported".
-	// Ref: https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html
-	if strings.Contains(p, "pcie") {
-		return false
-	}
-	// GH200 (Grace Hopper Superchip) fabric state support depends on NVSwitch presence.
-	// - Standalone GH200: Uses NVLink-C2C for CPU-GPU, NO NVSwitch, fabric state returns "Not Supported"
-	// - DGX GH200: Uses NVLink Switch System for multi-node GPU-GPU, HAS NVSwitch
-	// Since we cannot determine NVSwitch presence from product name alone, we return false
-	// here and let component-level NVSwitch detection (via lspci) handle it.
-	// IMPORTANT: This check must come BEFORE the "h200" check because "gh200" contains "h200".
-	// Ref: https://www.nvidia.com/en-us/data-center/grace-hopper-superchip/
-	// Ref: https://www.nvidia.com/en-in/data-center/dgx-gh200/
-	if strings.Contains(p, "gh200") {
-		return false
-	}
-	return UsesExternalNVLinkFabric(p) ||
-		strings.Contains(p, "h100") ||
-		strings.Contains(p, "h200")
+	return capabilitiesByGPUProduct(gpuProductName).fabricState
 }
 
-// SupportedMemoryMgmtCapsByGPUProduct returns the GPU memory error management capabilities
-// based on the GPU product name.
-// ref. https://docs.nvidia.com/deploy/a100-gpu-mem-error-mgmt/index.html#supported-gpus
+// HasExternalFabricByGPUProduct requires an explicit NVL72 topology in the name.
+// A bare GB200 name cannot distinguish NVL4 from an NVL72 compute tray.
+func HasExternalFabricByGPUProduct(gpuProductName string) bool {
+	return MayHaveExternalFabricByGPUProduct(gpuProductName) && strings.Contains(strings.ToLower(gpuProductName), "nvl72")
+}
+
+// MayHaveExternalFabricByGPUProduct permits probing rack telemetry without a
+// local NVSwitch. It does not establish that the system has an external fabric.
+func MayHaveExternalFabricByGPUProduct(gpuProductName string) bool {
+	return capabilitiesByGPUProduct(gpuProductName).externalFabricCandidate
+}
+
+// SupportedMemoryMgmtCapsByGPUProduct returns memory error management capabilities.
+// Product policy is intentional: some unsupported GPUs return successful NVML
+// remapped-row queries, so API success alone is not sufficient feature detection.
 func SupportedMemoryMgmtCapsByGPUProduct(gpuProductName string) MemoryErrorManagementCapabilities {
-	p := strings.ToLower(gpuProductName)
-	longestName, memCaps := "", MemoryErrorManagementCapabilities{}
-	for k, v := range gpuProductToMemMgmtCaps {
-		if !strings.Contains(p, k) {
-			continue
-		}
-		if len(longestName) < len(k) {
-			longestName = k
-			memCaps = v
-		}
-	}
-	return memCaps
+	return capabilitiesByGPUProduct(gpuProductName).memoryManagement
 }
 
 // Contains information about the GPU's memory error management capabilities.
@@ -174,9 +193,10 @@ type MemoryErrorManagementCapabilities struct {
 	Message string `json:"message,omitempty"`
 }
 
-// UsesExternalNVLinkFabric identifies compute trays whose switches live outside
-// the host. Missing local NVSwitch PCI devices cannot disable their checks.
-func UsesExternalNVLinkFabric(name string) bool {
-	p := strings.ToLower(name)
-	return strings.Contains(p, "gb200") || strings.Contains(p, "gb300")
+// MayHaveNonPCIFabricByGPUProduct allows NVML probing when switches are external
+// or accessed through CX7 bridges rather than enumerated as host PCIe devices.
+// https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html#nvidia-hgx-b200-b300-gpu-baseboard
+func MayHaveNonPCIFabricByGPUProduct(name string) bool {
+	caps := capabilitiesByGPUProduct(name)
+	return caps.externalFabricCandidate || caps.switchBehindBridge
 }
