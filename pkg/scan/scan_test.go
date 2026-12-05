@@ -19,8 +19,8 @@ import (
 	"github.com/leptonai/gpud/components/all"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
-	"github.com/leptonai/gpud/pkg/providers"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
+	"github.com/leptonai/gpud/pkg/providers"
 )
 
 // mockCheckResult implements the components.CheckResult interface for testing
