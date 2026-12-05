@@ -1,11 +1,8 @@
 package persistencemode
 
 import (
+	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 
@@ -17,10 +14,10 @@ import (
 // Implements "DCGM_FR_PERSISTENCE_MODE" in DCGM.
 // ref. https://github.com/NVIDIA/DCGM/blob/903d745504f50153be8293f8566346f9de3b3c93/nvvs/plugin_src/software/Software.cpp#L526-L553
 //
-// Persistence mode controls whether the NVIDIA driver stays loaded when no active clients are connected to the GPU.
+// Persistence mode keeps the GPU initialized between clients.
 // ref. https://developer.nvidia.com/management-library-nvml
 //
-// Once all clients have closed the device file, the GPU state will be unloaded unless persistence mode is enabled.
+// Once all clients have closed the device file, the driver can tear down the GPU state.
 // ref. https://docs.nvidia.com/deploy/driver-persistence/index.html
 //
 // NVIDIA Persistence Daemon provides a more robust implementation of persistence mode on Linux.
@@ -76,59 +73,16 @@ func GetPersistenceMode(uuid string, dev device.Device) (PersistenceMode, error)
 	if ret != nvml.SUCCESS {
 		return mode, fmt.Errorf("failed to get device persistence mode: %v", nvml.ErrorString(ret))
 	}
-	mode.Enabled = pm == nvml.FEATURE_ENABLED
+	switch pm {
+	case nvml.FEATURE_ENABLED:
+		mode.Enabled = true
+	case nvml.FEATURE_DISABLED:
+		// Only an explicit disabled value is eligible for the daemon check.
+	default:
+		return mode, fmt.Errorf("unexpected NVML persistence mode: %d", pm)
+	}
 
 	return mode, nil
 }
 
-// daemonPersistenceModes returns the GPU minor numbers that a live
-// nvidia-persistenced process currently holds open. NVIDIA's daemon
-// implementation opens a GPU device when persistence is enabled and closes
-// it when disabled; those handles are the mechanism that keeps driver state
-// loaded. Reading them from proc therefore observes current per-GPU state
-// without executing nvidia-smi or inferring state from startup arguments.
-func daemonPersistenceModes(procRoot string) (map[int]bool, error) {
-	entries, err := os.ReadDir(procRoot)
-	if err != nil {
-		return nil, err
-	}
-	modes := make(map[int]bool)
-	foundDaemon := false
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
-			continue
-		}
-		pidRoot := filepath.Join(procRoot, entry.Name())
-		cmdline, err := os.ReadFile(filepath.Join(pidRoot, "cmdline"))
-		if err != nil || filepath.Base(strings.SplitN(string(cmdline), "\x00", 2)[0]) != "nvidia-persistenced" {
-			continue
-		}
-		foundDaemon = true
-		fds, err := os.ReadDir(filepath.Join(pidRoot, "fd"))
-		if err != nil {
-			return nil, fmt.Errorf("failed to read nvidia-persistenced file descriptors for pid %s: %w", entry.Name(), err)
-		}
-		for _, fd := range fds {
-			target, err := os.Readlink(filepath.Join(pidRoot, "fd", fd.Name()))
-			if err != nil {
-				return nil, fmt.Errorf("failed to read nvidia-persistenced file descriptor %s for pid %s: %w", fd.Name(), entry.Name(), err)
-			}
-			target = strings.TrimSuffix(target, " (deleted)")
-			if !strings.HasPrefix(target, "/dev/nvidia") {
-				continue
-			}
-			name := filepath.Base(target)
-			minor, err := strconv.Atoi(strings.TrimPrefix(name, "nvidia"))
-			if err == nil && name == "nvidia"+strconv.Itoa(minor) {
-				modes[minor] = true
-			}
-		}
-	}
-	if foundDaemon {
-		return modes, nil
-	}
-	return nil, fmt.Errorf("nvidia-persistenced process not found")
-}
+var errDaemonNotFound = errors.New("nvidia-persistenced process not found")

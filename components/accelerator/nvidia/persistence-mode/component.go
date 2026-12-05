@@ -17,6 +17,7 @@ import (
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/log"
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
@@ -25,6 +26,8 @@ import (
 
 // Name is the ID of the NVIDIA persistence mode component.
 const Name = "accelerator-nvidia-persistence-mode"
+
+const checkInterval = 30 * time.Second
 
 const (
 	// EventNamePersistenceModeDisabled is emitted when persistence mode is detected as disabled.
@@ -54,6 +57,9 @@ type component struct {
 
 	eventBucket eventstore.Bucket
 
+	checkMu    sync.Mutex
+	inspection inspectionWindow
+
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
 }
@@ -62,16 +68,15 @@ type component struct {
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	c := &component{
-		ctx:    cctx,
-		cancel: ccancel,
-		getTimeNowFunc: func() time.Time {
-			return time.Now().UTC()
-		},
+		ctx:                        cctx,
+		cancel:                     ccancel,
+		getTimeNowFunc:             time.Now,
 		nvmlInstance:               gpudInstance.NVMLInstance,
 		getPersistenceModeFunc:     GetPersistenceMode,
 		daemonPersistenceModesFunc: daemonPersistenceModes,
 		procRoot:                   "/proc",
 	}
+	c.inspection.restore(cctx, gpudInstance.DBRW, host.BootID())
 
 	if gpudInstance.EventStore != nil {
 		var err error
@@ -105,7 +110,7 @@ func (c *component) IsSupported() bool {
 
 func (c *component) Start() error {
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
 
 		for {
@@ -153,12 +158,22 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
 	log.Logger.Infow("checking nvidia gpu persistence mode")
 
+	now := c.getTimeNowFunc()
+	var disabled []string
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		ts: now.UTC(),
 	}
 	defer func() {
+		if c.inspection.observe(c.ctx, now, disabled) {
+			cr.suggestedActions = &apiv1.SuggestedActions{
+				Description:   "GPU persistence mode has been disabled for at least one hour. Check the driver and nvidia-persistenced. If the host requires persistence, run nvidia-smi -i <GPU UUID> -pm 1 as root for each affected GPU and verify recovery.",
+				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection},
+			}
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -238,27 +253,32 @@ func (c *component) Check() components.CheckResult {
 	daemonModesChecked := false
 	for i := range cr.PersistenceModes {
 		pm := &cr.PersistenceModes[i]
-		if !pm.Supported || pm.Enabled || pm.minorNumber < 0 {
+		if !pm.Supported || pm.Enabled {
 			continue
 		}
 		if !daemonModesChecked && c.daemonPersistenceModesFunc != nil {
 			daemonModes, daemonModesErr = c.daemonPersistenceModesFunc(c.procRoot)
 			daemonModesChecked = true
 			if daemonModesErr != nil {
-				log.Logger.Debugw("failed to inspect nvidia-persistenced device handles; retaining NVML result", "error", daemonModesErr)
+				log.Logger.Debugw("nvidia-persistenced device scan", "error", daemonModesErr)
 			}
 		}
-		if c.daemonPersistenceModesFunc == nil || daemonModesErr != nil {
+		if errors.Is(daemonModesErr, errDaemonNotFound) {
+			disabled = append(disabled, pm.UUID)
 			continue
 		}
-		if daemonModes[pm.minorNumber] {
-			rawEnabled := pm.Enabled
-			pm.NVMLReportedEnabled = &rawEnabled
-			pm.Enabled = true
-			pm.EffectiveStateSource = "nvidia-persistenced"
-			log.Logger.Infow("verified daemon-managed persistence from open GPU device handle",
-				"uuid", pm.UUID, "busID", pm.BusID, "minorNumber", pm.minorNumber)
+		if !daemonModes[pm.minorNumber] {
+			if daemonModesChecked && daemonModesErr == nil && pm.minorNumber >= 0 {
+				disabled = append(disabled, pm.UUID)
+			}
+			continue
 		}
+		rawEnabled := pm.Enabled
+		pm.NVMLReportedEnabled = &rawEnabled
+		pm.Enabled = true
+		pm.EffectiveStateSource = "nvidia-persistenced"
+		log.Logger.Infow("verified daemon-managed persistence from open GPU device handle",
+			"uuid", pm.UUID, "busID", pm.BusID, "minorNumber", pm.minorNumber)
 	}
 
 	notEnabled := []string{}
