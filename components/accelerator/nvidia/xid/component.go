@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"runtime"
 	"sort"
@@ -513,6 +512,7 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 }
 
 func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration) {
+	replay := collectorReplay{started: time.Now()}
 	ticker := time.NewTicker(updatePeriod)
 	defer ticker.Stop()
 	for {
@@ -665,19 +665,15 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				event.ExtraInfo[EventKeyErrorXidData] = strconv.FormatInt(int64(xidErr.Xid), 10)
 			}
 			sameEvent, err := c.eventBucket.Find(c.ctx, event)
-			if err == nil && sameEvent == nil && event.ExtraInfo[eventKeyKmsgBootID] != "" {
-				// Older producers stored the same kernel occurrence without boot ID.
-				// Retain their exact-match deduplication across an upgrade.
-				legacy := event
-				legacy.ExtraInfo = maps.Clone(event.ExtraInfo)
-				delete(legacy.ExtraInfo, eventKeyKmsgBootID)
-				sameEvent, err = c.eventBucket.Find(c.ctx, legacy)
+			seen := sameEvent != nil
+			if err == nil && !seen && xidErr.Xid == 154 {
+				seen, err = replay.contains(c, message)
 			}
 			if err != nil {
 				logger.Errorw("failed to check event existence", "error", err)
 				continue
 			}
-			if sameEvent != nil {
+			if seen {
 				logger.Infow("find the same event, skip inserting it")
 				continue
 			}

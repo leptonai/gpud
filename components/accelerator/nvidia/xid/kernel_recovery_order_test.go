@@ -13,6 +13,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/host"
 	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
@@ -101,33 +102,65 @@ func TestRecoverySequenceDoesNotCrossBoots(t *testing.T) {
 	}
 }
 
-func TestKernelRecoveryReplayBeforeBootIdentityWasStored(t *testing.T) {
-	first, _ := newTestComponentWithNVSentinel(t, nil)
-	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
-	request := rawkmsg.Message{
-		SequenceNumber: 1, Timestamp: metav1.NewTime(at),
-		Message: recoveryLine("0000:01:00", "0x2 (OS Reboot)"),
-	}
-	input := make(chan rawkmsg.Message, 1)
-	go first.start(input, time.Hour)
-	input <- request
-	original := waitForRecoveryBatch(t, first, at.Add(-time.Second), 1)[0]
-	delete(original.ExtraInfo, eventKeyKmsgBootID)
+func TestKernelRecoveryReplayAcrossCollectors(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
+			bootID := host.BootID()
+			if bootID == "" {
+				if rollback {
+					t.Skip("native replay requires the current Linux boot ID")
+				}
+				bootID = "boot"
+			}
+			first, _ := newTestComponentWithNVSentinel(t, nil)
+			first.experimentalHealthValidation = rollback
+			at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+			request := rawkmsg.Message{
+				SequenceNumber: 1, Timestamp: metav1.NewTime(at),
+				Message: recoveryLine("0000:01:00", "0x2 (OS Reboot)"),
+			}
+			if rollback {
+				request.BootID = bootID
+			}
+			input := make(chan rawkmsg.Message, 1)
+			go first.start(input, time.Hour)
+			input <- request
+			original := waitForRecoveryBatch(t, first, at.Add(-time.Second), 1)[0]
 
-	upgraded, _ := newTestComponentWithNVSentinel(t, nil)
-	require.NoError(t, upgraded.eventBucket.Insert(t.Context(), original))
-	replay := make(chan rawkmsg.Message, 2)
-	upgraded.experimentalHealthValidation = true
-	go upgraded.start(replay, time.Hour)
-	request.BootID = "boot"
-	replay <- request
-	replay <- rawkmsg.Message{
-		BootID: "boot", SequenceNumber: 2, Timestamp: metav1.NewTime(at),
-		Message: recoveryLine("0000:01:00", "0x0 (None)"),
+			next, _ := newTestComponentWithNVSentinel(t, nil)
+			next.experimentalHealthValidation = !rollback
+			require.NoError(t, next.eventBucket.Insert(t.Context(), original))
+			replay := make(chan rawkmsg.Message, 2)
+			go next.start(replay, time.Hour)
+			request.BootID = bootID
+			if rollback {
+				request.BootID = ""
+			}
+			// The native watcher estimates boot time using integer seconds of uptime.
+			request.Timestamp = metav1.NewTime(at.Add(-350 * time.Millisecond))
+			reader := collectorReplay{started: time.Now()}
+			for _, change := range []func(*rawkmsg.Message){
+				func(m *rawkmsg.Message) { m.SequenceNumber++ },
+				func(m *rawkmsg.Message) { m.Message = recoveryLine("0000:02:00", "0x2 (OS Reboot)") },
+				func(m *rawkmsg.Message) { m.Timestamp = metav1.NewTime(at.Add(-time.Minute)) },
+			} {
+				other := request
+				change(&other)
+				seen, err := reader.contains(next, other)
+				require.NoError(t, err)
+				require.False(t, seen, "a distinct recovery record must survive a collector switch")
+			}
+			replay <- request
+			replay <- rawkmsg.Message{
+				BootID: request.BootID, SequenceNumber: 2, Timestamp: metav1.NewTime(at.Add(time.Second)),
+				Message: recoveryLine("0000:01:00", "0x0 (None)"),
+			}
+			require.Eventually(t, func() bool {
+				events, err := next.eventBucket.Get(t.Context(), at.Add(-2*time.Second))
+				return err == nil && len(events) == 2 && next.LastHealthStates()[0].Health == apiv1.HealthStateTypeHealthy &&
+					slices.ContainsFunc(events, func(ev eventstore.Event) bool { return ev.ExtraInfo[eventKeyKmsgSequence] == "2" })
+			}, 2*time.Second, 10*time.Millisecond, "a replay must preserve the original record and allow the later None")
+			assert.Nil(t, next.LastHealthStates()[0].SuggestedActions)
+		})
 	}
-	require.Eventually(t, func() bool {
-		events, err := upgraded.eventBucket.Get(t.Context(), at.Add(-time.Second))
-		return err == nil && len(events) == 2 && upgraded.LastHealthStates()[0].Health == apiv1.HealthStateTypeHealthy
-	}, 2*time.Second, 10*time.Millisecond, "upgrading must not duplicate a retained request or prevent its later None")
-	assert.Nil(t, upgraded.LastHealthStates()[0].SuggestedActions)
 }

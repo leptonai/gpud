@@ -42,7 +42,9 @@ apply to both modes.
   action for a previously partially parsed event. Experimental Xid 154 recovery
   uses boot identity and kernel sequence to order repeated transitions. When
   order is ambiguous it retains stronger guidance. GPUd still applies its own
-  recovery actions and treats originating faults independently.
+  recovery actions and treats originating faults independently. When switching
+  collectors, GPUd matches replayed Xid 154 records from the current boot by
+  kernel sequence and raw message, allowing two seconds of timestamp variation.
 - InfiniBand device metadata is retained for HCAs with no InfiniBand ports.
   Optional unreadable or unsupported counters stay absent. A zero counter
   remains zero. Required-field failures fail the check. Counter values must fit
