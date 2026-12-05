@@ -170,7 +170,7 @@ func (c *component) Check() components.CheckResult {
 	defer func() {
 		if c.inspection.observe(c.ctx, now, disabled) {
 			cr.suggestedActions = &apiv1.SuggestedActions{
-				Description:   "GPU persistence mode has been disabled for at least one hour. Inspect the driver and nvidia-persistenced, enable persistence mode on affected GPUs, and verify recovery.",
+				Description:   "GPU persistence mode has been disabled for at least one hour. Check the driver and nvidia-persistenced. If the host requires persistence, run nvidia-smi -i <GPU UUID> -pm 1 as root for each affected GPU and verify recovery.",
 				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection},
 			}
 		}
