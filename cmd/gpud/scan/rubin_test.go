@@ -41,7 +41,7 @@ func TestScanRubinExplicitNICInventory(t *testing.T) {
 						require.Equal(t, tc.want, infiniband.GetDefaultExpectedPortStates())
 						return nil, context.Canceled // Stop after inspecting the real scan configuration.
 					}}}).Build()
-					err := cmdScan("error", 0, tc.config, "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false)
+					err := cmdScan("plain", "error", 0, tc.config, "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false)
 					require.ErrorIs(t, err, context.Canceled)
 					require.True(t, checked)
 				})

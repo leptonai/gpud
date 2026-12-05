@@ -3,16 +3,24 @@ package scan
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/components"
+	"github.com/leptonai/gpud/components/all"
+	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
+	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
+	"github.com/leptonai/gpud/pkg/providers"
+	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 )
 
 // mockCheckResult implements the components.CheckResult interface for testing
@@ -166,4 +174,79 @@ func TestPrintSummary(t *testing.T) {
 			assert.Equal(t, tt.expectedOutput, output)
 		})
 	}
+}
+
+func TestWriteJSONScanReport(t *testing.T) {
+	check := &mockCheckResult{
+		componentName:   "memory-repair",
+		summary:         "GPU requires reset",
+		healthStateType: apiv1.HealthStateTypeUnhealthy,
+		queryError:      "NVML query failed",
+		actions: &apiv1.SuggestedActions{
+			Description:   "reset required",
+			RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+		},
+	}
+	report := jsonScanReport{
+		MachineInfo: &apiv1.MachineInfo{},
+		Components:  []jsonScanComponent{toJSONScanComponent(check)},
+	}
+
+	var stdout bytes.Buffer
+	require.NoError(t, writeJSONScanReport(&stdout, report))
+	require.True(t, json.Valid(stdout.Bytes()))
+
+	var decoded jsonScanReport
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &decoded))
+	require.Len(t, decoded.Components, 1)
+	got := decoded.Components[0]
+	assert.Equal(t, "memory-repair", got.Component)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, got.Health)
+	assert.Equal(t, "GPU requires reset", got.Summary)
+	require.Len(t, got.States, 1)
+	assert.Equal(t, "NVML query failed", got.States[0].Error)
+	require.NotNil(t, got.States[0].SuggestedActions)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, got.States[0].SuggestedActions.RepairActions)
+}
+
+func TestWriteJSONScanReportEmptyComponents(t *testing.T) {
+	var stdout bytes.Buffer
+	require.NoError(t, writeJSONScanReport(&stdout, jsonScanReport{
+		Components: []jsonScanComponent{},
+	}))
+	assert.Contains(t, stdout.String(), `"components":[]`)
+	assert.True(t, json.Valid(stdout.Bytes()))
+}
+
+func TestScanJSONOutputContainsOnlyJSON(t *testing.T) {
+	mockey.PatchConvey("one-shot scan JSON output", t, func() {
+		mockey.Mock(nvidianvml.New).Return(nvidianvml.NewNoOp(), nil).Build()
+		mockey.Mock(pkgfirmware.RefreshWithin).Return(true).Build()
+		mockey.Mock(pkgmachineinfo.GetMachineInfo).Return(&apiv1.MachineInfo{}, nil).Build()
+		mockey.Mock(all.All).Return([]all.Component{}).Build()
+
+		originalProvider := getProvider
+		getProvider = func(context.Context, string) *providers.Info { return nil }
+		defer func() { getProvider = originalProvider }()
+
+		oldStdout := os.Stdout
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+		defer func() { os.Stdout = oldStdout }()
+		defer func() { _ = r.Close() }()
+
+		scanErr := Scan(context.Background(), WithJSONOutput(true))
+		require.NoError(t, w.Close())
+		require.NoError(t, scanErr)
+
+		var buf bytes.Buffer
+		_, err = buf.ReadFrom(r)
+		require.NoError(t, err)
+		require.True(t, json.Valid(buf.Bytes()), buf.String())
+		var report jsonScanReport
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &report))
+		assert.NotNil(t, report.MachineInfo)
+		assert.Empty(t, report.Components)
+	})
 }

@@ -24,7 +24,15 @@ import (
 )
 
 func CreateCommand() func(*cli.Context) error {
-	return func(cliContext *cli.Context) error {
+	return func(cliContext *cli.Context) (retErr error) {
+		outputFormat, err := common.ParseOutputFormat(cliContext.String("output-format"))
+		if err != nil {
+			return err
+		}
+		defer func() {
+			retErr = common.WrapOutputError(outputFormat, "scan_failed", retErr)
+		}()
+
 		eventsRetentionPeriod := cliContext.Duration("events-retention-period")
 		if eventsRetentionPeriod <= 0 {
 			eventsRetentionPeriod = config.DefaultEventsRetentionPeriod.Duration
@@ -54,6 +62,7 @@ func CreateCommand() func(*cli.Context) error {
 		}
 
 		return cmdScan(
+			outputFormat,
 			cliContext.String("log-level"),
 			cliContext.Int("gpu-count"),
 			cliContext.String("infiniband-expected-port-states"),
@@ -79,6 +88,7 @@ func CreateCommand() func(*cli.Context) error {
 }
 
 func cmdScan(
+	outputFormat string,
 	logLevel string,
 	gpuCount int,
 	infinibandExpectedPortStates string,
@@ -104,10 +114,17 @@ func cmdScan(
 	if err != nil {
 		return err
 	}
-	log.SetLogger(log.CreateLogger(zapLvl, ""))
+	if outputFormat == common.OutputFormatJSON {
+		log.SetLogger(nil)
+	} else {
+		log.SetLogger(log.CreateLogger(zapLvl, ""))
+	}
 
 	log.Logger.Debugw("starting scan command")
 	var opts []scan.OpOption
+	if outputFormat == common.OutputFormatJSON {
+		opts = append(opts, scan.WithJSONOutput(true))
+	}
 
 	if gpuCount > 0 {
 		componentsnvidiagpucounts.SetDefaultExpectedGPUCounts(componentsnvidiagpucounts.ExpectedGPUCounts{

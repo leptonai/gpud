@@ -180,6 +180,7 @@ func TestAppHasOutputFormatFlag(t *testing.T) {
 	wantCommands := map[string]bool{
 		"machine-info": false,
 		"metadata":     false,
+		"scan":         false,
 	}
 
 	for _, cmd := range app.Commands {
