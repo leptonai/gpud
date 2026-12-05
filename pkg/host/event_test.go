@@ -53,6 +53,7 @@ func (c *countingEventStore) disableCallCount() int {
 
 func newTestRebootStore(es eventstore.Store) *rebootEventStore {
 	return &rebootEventStore{
+		retention:  eventstore.DefaultRetention,
 		eventStore: es,
 	}
 }
@@ -1126,4 +1127,66 @@ func TestGetRebootEventsFiltering(t *testing.T) {
 			assert.Equal(t, EventNameReboot, events[i].Name, "All events should be reboot events")
 		}
 	})
+}
+
+func TestRecordBootWithOtherOSEvents(t *testing.T) {
+	ctx := t.Context()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	store, err := eventstore.New(dbRW, dbRO, 0)
+	require.NoError(t, err)
+	recorder := newTestRebootStore(store)
+	t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+	bucket, err := recorder.getBucket()
+	require.NoError(t, err)
+
+	boot := time.Now().UTC().Truncate(time.Second)
+	previous := boot.Add(-time.Hour)
+	record := func(ts time.Time) {
+		t.Helper()
+		require.NoError(t, recordEvent(ctx, recorder, boot.Add(time.Minute), func() time.Time { return ts }))
+	}
+	record(previous)
+	for _, ts := range []time.Time{boot.Add(-10 * time.Second), boot.Add(10 * time.Second)} {
+		require.NoError(t, bucket.Insert(ctx, eventstore.Event{Time: ts, Name: "kernel_panic"}))
+	}
+	record(boot)
+	record(boot.Add(20 * time.Second))    // Same boot with clock jitter.
+	record(previous.Add(2 * time.Minute)) // Older than a recorded boot.
+
+	boots, err := recorder.GetRebootEvents(ctx, previous.Add(-time.Second))
+	require.NoError(t, err)
+	require.Len(t, boots, 2)
+	assert.True(t, boots[0].Time.Equal(boot))
+	assert.True(t, boots[1].Time.Equal(previous))
+}
+
+func TestRecordBootWithConfiguredRetention(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name      string
+		retention time.Duration
+		bootAge   time.Duration
+		want      int
+	}{
+		{"within fourteen days", 14 * day, 5 * day, 1},
+		{"outside one day", day, 2 * day, 0},
+		{"at cutoff", 5 * day, 5 * day, 0},
+		{"purging disabled", 0, 5 * day, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			t.Cleanup(cleanup)
+			store, err := eventstore.New(dbRW, dbRO, tc.retention)
+			require.NoError(t, err)
+			recorder := NewRebootEventStoreWithRetention(store, tc.retention).(*rebootEventStore)
+			t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+			require.NoError(t, recordEvent(t.Context(), recorder, now, func() time.Time { return now.Add(-tc.bootAge) }))
+			require.NoError(t, recordEvent(t.Context(), recorder, now, func() time.Time { return time.Time{} }))
+			events, err := recorder.GetRebootEvents(t.Context(), time.Time{}.Add(-time.Minute))
+			require.NoError(t, err)
+			assert.Len(t, events, tc.want)
+		})
+	}
 }

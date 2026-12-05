@@ -216,7 +216,7 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 		return nil, fmt.Errorf("failed to open events database: %w", err)
 	}
 
-	rebootEventStore := pkghost.NewRebootEventStore(eventStore)
+	rebootEventStore := pkghost.NewRebootEventStoreWithRetention(eventStore, eventsRetentionPeriod)
 
 	// only record once when we create the server instance
 	cctx, ccancel := context.WithTimeout(ctx, time.Minute)
