@@ -250,3 +250,115 @@ func TestScanJSONOutputContainsOnlyJSON(t *testing.T) {
 		assert.Empty(t, report.Components)
 	})
 }
+
+// scanJSONTestComponent replaces the health check methods used by Scan.
+// Other Component methods are not called by the one-shot scan path.
+type scanJSONTestComponent struct {
+	components.Component
+	supported bool
+	result    components.CheckResult
+}
+
+func (c *scanJSONTestComponent) IsSupported() bool {
+	return c.supported
+}
+
+func (c *scanJSONTestComponent) Check() components.CheckResult {
+	return c.result
+}
+
+func TestScanJSONOutputPreservesComponentResults(t *testing.T) {
+	mockey.PatchConvey("scan emits only JSON with component results", t, func() {
+		mockey.Mock(nvidianvml.New).Return(nvidianvml.NewNoOp(), nil).Build()
+		mockey.Mock(pkgfirmware.RefreshWithin).Return(true).Build()
+		mockey.Mock(pkgmachineinfo.GetMachineInfo).Return(&apiv1.MachineInfo{}, nil).Build()
+
+		healthy := &mockCheckResult{
+			componentName:   "healthy-check",
+			summary:         "All checks passed",
+			healthStateType: apiv1.HealthStateTypeHealthy,
+			stringOutput:    "human-readable details should not be printed",
+		}
+		unhealthy := &mockCheckResult{
+			componentName:   "memory-repair",
+			summary:         "GPU requires reset",
+			healthStateType: apiv1.HealthStateTypeUnhealthy,
+			stringOutput:    "unhealthy human-readable details should not be printed",
+			queryError:      "NVML query failed",
+			actions: &apiv1.SuggestedActions{
+				Description:   "reset required",
+				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+			},
+		}
+		mockey.Mock(all.All).Return([]all.Component{
+			{
+				Name: "healthy-check",
+				InitFunc: func(*components.GPUdInstance) (components.Component, error) {
+					return &scanJSONTestComponent{supported: true, result: healthy}, nil
+				},
+			},
+			{
+				Name: "memory-repair",
+				InitFunc: func(*components.GPUdInstance) (components.Component, error) {
+					return &scanJSONTestComponent{supported: true, result: unhealthy}, nil
+				},
+			},
+			{
+				Name: "unsupported-check",
+				InitFunc: func(*components.GPUdInstance) (components.Component, error) {
+					return &scanJSONTestComponent{supported: false, result: healthy}, nil
+				},
+			},
+		}).Build()
+
+		originalProvider := getProvider
+		getProvider = func(context.Context, string) *providers.Info { return nil }
+		defer func() { getProvider = originalProvider }()
+
+		originalStdout := os.Stdout
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+		defer func() { os.Stdout = originalStdout }()
+		defer func() { _ = r.Close() }()
+
+		scanErr := Scan(context.Background(), WithJSONOutput(true))
+		require.NoError(t, w.Close())
+		require.NoError(t, scanErr)
+
+		var stdout bytes.Buffer
+		_, err = stdout.ReadFrom(r)
+		require.NoError(t, err)
+		// json.Valid rejects log prefixes, extra JSON documents, and trailing text.
+		require.True(t, json.Valid(stdout.Bytes()), stdout.String())
+		assert.NotContains(t, stdout.String(), cmdcommon.CheckMark)
+		assert.NotContains(t, stdout.String(), cmdcommon.WarningSign)
+		assert.NotContains(t, stdout.String(), "human-readable details should not be printed")
+
+		var report jsonScanReport
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &report))
+		require.NotNil(t, report.MachineInfo)
+		require.Len(t, report.Components, 2, "unsupported components must be skipped")
+
+		gotHealthy := report.Components[0]
+		assert.Equal(t, "healthy-check", gotHealthy.Component)
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, gotHealthy.Health)
+		assert.Equal(t, "All checks passed", gotHealthy.Summary)
+		require.Len(t, gotHealthy.States, 1)
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, gotHealthy.States[0].Health)
+
+		gotUnhealthy := report.Components[1]
+		assert.Equal(t, "memory-repair", gotUnhealthy.Component)
+		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, gotUnhealthy.Health)
+		assert.Equal(t, "GPU requires reset", gotUnhealthy.Summary)
+		require.Len(t, gotUnhealthy.States, 1)
+		state := gotUnhealthy.States[0]
+		assert.Equal(t, "memory-repair", state.Component)
+		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+		assert.Equal(t, "GPU requires reset", state.Reason)
+		assert.Equal(t, "NVML query failed", state.Error)
+		require.NotNil(t, state.SuggestedActions)
+		assert.Equal(t, "reset required", state.SuggestedActions.Description)
+		assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, state.SuggestedActions.RepairActions)
+	})
+}
