@@ -36,15 +36,23 @@ var _ RebootEventStore = &rebootEventStore{}
 type rebootEventStore struct {
 	getBootTime func() time.Time
 	eventStore  eventstore.Store
+	retention   time.Duration
 
 	bucketMu    sync.Mutex
 	eventBucket eventstore.Bucket
 }
 
 func NewRebootEventStore(eventStore eventstore.Store) RebootEventStore {
+	return NewRebootEventStoreWithRetention(eventStore, eventstore.DefaultRetention)
+}
+
+// NewRebootEventStoreWithRetention skips boot observations older than or equal
+// to retention. A nonpositive retention disables this age check.
+func NewRebootEventStoreWithRetention(eventStore eventstore.Store, retention time.Duration) RebootEventStore {
 	return &rebootEventStore{
 		getBootTime: BootTime,
 		eventStore:  eventStore,
+		retention:   retention,
 	}
 }
 
@@ -85,9 +93,11 @@ func (s *rebootEventStore) Close() error {
 func recordEvent(ctx context.Context, store *rebootEventStore, now time.Time, getLastRebootTime func() time.Time) error {
 	currentBootTime := getLastRebootTime()
 
-	// if now - event time > retention, then skip
-	if now.Sub(currentBootTime) >= eventstore.DefaultRetention {
-		log.Logger.Debugw("skipping reboot event", "time_since", time.Since(currentBootTime), "retention", eventstore.DefaultRetention)
+	if currentBootTime.IsZero() {
+		return nil
+	}
+	if store.retention > 0 && now.Sub(currentBootTime) >= store.retention {
+		log.Logger.Debugw("skipping reboot event", "time_since", now.Sub(currentBootTime), "retention", store.retention)
 		return nil
 	}
 
@@ -113,29 +123,17 @@ func recordEvent(ctx context.Context, store *rebootEventStore, now time.Time, ge
 		return nil
 	}
 
-	prevRebootEvent, err := bucket.Latest(ctx)
+	// The OS bucket also contains kernel messages. Only another boot can make
+	// this observation stale or fall within the one-minute deduplication window.
+	cutoff := currentBootTime.Add(-time.Minute)
+	boots, err := store.GetRebootEvents(ctx, cutoff)
 	if err != nil {
 		return err
 	}
-
-	// no previous reboot event
-	if prevRebootEvent == nil {
-		return bucket.Insert(ctx, curRebootEvent)
-	}
-
-	// previous reboot event happened after the current reboot event
-	// thus do not insert the outdated reboot event
-	if !prevRebootEvent.Time.IsZero() && prevRebootEvent.Time.After(currentBootTime) {
+	if len(boots) > 0 && boots[0].Time.After(cutoff) {
 		return nil
 	}
 
-	// reboot already recorded in the last minute, thus skip
-	elapsed := currentBootTime.Sub(prevRebootEvent.Time)
-	if elapsed > 0 && elapsed < time.Minute {
-		return nil
-	}
-
-	// reboot not recorded in the last minute, thus record
 	return bucket.Insert(ctx, curRebootEvent)
 }
 
