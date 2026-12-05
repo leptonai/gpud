@@ -720,6 +720,11 @@ sudo rm /etc/systemd/system/gpud.service
 					Name:  "log-level,l",
 					Usage: "set the logging level [debug, info, warn, error, fatal, panic, dpanic]",
 				},
+				&cli.StringFlag{
+					Name:  "output-format",
+					Usage: "set the output format [plain, json]",
+					Value: gpudcommon.OutputFormatPlain,
+				},
 
 				&cli.DurationFlag{
 					Name:  "events-retention-period",

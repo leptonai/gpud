@@ -10,6 +10,7 @@ type Op struct {
 	infinibandClassRootDir       string
 	infinibandExpectedPortStates *infinibandtypes.ExpectedPortStates
 	debug                        bool
+	jsonOutput                   bool
 	failureInjector              *components.FailureInjector
 }
 
@@ -45,6 +46,13 @@ func WithInfinibandClassRootDir(p string) OpOption {
 func WithFailureInjector(injector *components.FailureInjector) OpOption {
 	return func(op *Op) {
 		op.failureInjector = injector
+	}
+}
+
+// WithJSONOutput emits a JSON scan report instead of the plain-text report.
+func WithJSONOutput(b bool) OpOption {
+	return func(op *Op) {
+		op.jsonOutput = b
 	}
 }
 

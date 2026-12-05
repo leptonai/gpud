@@ -24,7 +24,7 @@ import (
 // TestCmdScan_InvalidLogLevel tests cmdScan with an invalid log level.
 func TestCmdScan_InvalidLogLevel(t *testing.T) {
 	mockey.PatchConvey("scan command invalid log level", t, func() {
-		err := cmdScan(
+		err := cmdScan("plain",
 			"invalid-level",
 			0,     // gpuCount
 			"",    // infinibandExpectedPortStates
@@ -54,7 +54,7 @@ func TestCmdScan_InvalidLogLevel(t *testing.T) {
 // TestCmdScan_InvalidInfinibandJSON tests cmdScan with invalid infiniband JSON.
 func TestCmdScan_InvalidInfinibandJSON(t *testing.T) {
 	mockey.PatchConvey("scan command invalid infiniband JSON", t, func() {
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"not-valid-json", // infinibandExpectedPortStates
@@ -67,7 +67,7 @@ func TestCmdScan_InvalidInfinibandJSON(t *testing.T) {
 // TestCmdScan_InvalidNvlinkJSON tests cmdScan with invalid nvlink JSON.
 func TestCmdScan_InvalidNvlinkJSON(t *testing.T) {
 	mockey.PatchConvey("scan command invalid nvlink JSON", t, func() {
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"",               // infinibandExpectedPortStates
@@ -81,7 +81,7 @@ func TestCmdScan_InvalidNvlinkJSON(t *testing.T) {
 // TestCmdScan_InvalidNFSJSON tests cmdScan with invalid NFS checker config JSON.
 func TestCmdScan_InvalidNFSJSON(t *testing.T) {
 	mockey.PatchConvey("scan command invalid NFS JSON", t, func() {
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"",               // infinibandExpectedPortStates
@@ -100,7 +100,7 @@ func TestCmdScan_ScanError(t *testing.T) {
 			return errors.New("scan failed: NVML not available")
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false,
 		)
@@ -118,7 +118,7 @@ func TestCmdScan_Success(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false,
 		)
@@ -134,7 +134,7 @@ func TestCmdScan_WithGPUCount(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			8, // gpuCount
 			"", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false,
@@ -150,7 +150,7 @@ func TestCmdScan_WithXIDRebootThresholdPositive(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "",
 			false, // containerdSocketMissing
@@ -169,7 +169,7 @@ func TestCmdScan_WithXIDRebootThresholdNonPositive(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "",
 			false, // containerdSocketMissing
@@ -188,7 +188,7 @@ func TestCmdScan_WithTemperatureMarginThreshold(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false,
 			10,   // temperatureMarginThresholdCelsius
@@ -205,7 +205,7 @@ func TestCmdScan_WithDebugLevel(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"debug",
 			0, "", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false,
 		)
@@ -224,7 +224,7 @@ func TestCmdScan_ValidLogLevels(t *testing.T) {
 					return nil
 				}).Build()
 
-				err := cmdScan(
+				err := cmdScan("plain",
 					level,
 					0, "", "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false,
 				)
@@ -241,7 +241,7 @@ func TestCmdScan_WithGPUUUIDs(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,                       // gpuCount
 			"",                      // infinibandExpectedPortStates
@@ -271,7 +271,7 @@ func TestCmdScan_WithValidInfinibandJSON(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			`{}`, // valid infiniband JSON (empty object)
@@ -288,7 +288,7 @@ func TestCmdScan_WithValidNvlinkJSON(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"",   // infinibandExpectedPortStates
@@ -306,7 +306,7 @@ func TestCmdScan_WithValidNFSJSON(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"",   // infinibandExpectedPortStates
@@ -325,7 +325,7 @@ func TestCmdScan_WithInfinibandClassRootDir(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"info",
 			0,
 			"",
@@ -345,7 +345,7 @@ func TestCmdScan_WithAllConfigOptions(t *testing.T) {
 			return nil
 		}).Build()
 
-		err := cmdScan(
+		err := cmdScan("plain",
 			"debug",
 			4,                       // gpuCount
 			`{}`,                    // infinibandExpectedPortStates

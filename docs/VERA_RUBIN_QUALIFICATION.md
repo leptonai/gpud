@@ -65,7 +65,8 @@ sudo bash ./scripts/qualify-vera-rubin.sh \
 
 The explicit InfiniBand inventory takes precedence over product defaults,
 including an explicit `{}` to disable that threshold. Generic names have no
-implicit NIC inventory. `scan` uses text output; JSON is available through
+implicit NIC inventory. `scan` defaults to text output; JSON is available through
+`scan --output-format json`. Inventory JSON is also available through
 `machine-info --output-format json`.
 
 ## Qualify health policy before enabling remediation
