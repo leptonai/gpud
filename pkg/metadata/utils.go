@@ -26,6 +26,10 @@ func ReadToken(ctx context.Context, dbRO *sql.DB) (string, error) {
 
 // DeleteAllMetadata purges all metadata entries from the primary metadata table.
 func DeleteAllMetadata(ctx context.Context, dbRW *sql.DB) error {
+	return deleteAllMetadata(ctx, dbRW)
+}
+
+func deleteAllMetadata(ctx context.Context, dbRW metadataWriter) error {
 	start := time.Now()
 	_, err := dbRW.ExecContext(ctx, fmt.Sprintf(`
 DELETE FROM %s`, tableNameGPUdMetadata))

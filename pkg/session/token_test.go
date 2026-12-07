@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgsqlite "github.com/leptonai/gpud/pkg/sqlite"
 )
@@ -144,7 +146,7 @@ func TestProcessUpdateToken(t *testing.T) {
 			}
 			response := &Response{}
 
-			s.processUpdateToken(payload, response)
+			s.processUpdateToken(t.Context(), payload, response)
 
 			if tt.expectError {
 				if response.Error == "" {
@@ -172,6 +174,51 @@ func TestProcessUpdateToken(t *testing.T) {
 			if actualToken != tt.expectedToken {
 				t.Errorf("expected in-memory token %q, got %q", tt.expectedToken, actualToken)
 			}
+		})
+	}
+}
+
+func TestTokenRotationDuringLoginHandoff(t *testing.T) {
+	for _, field := range []string{"", pkgmetadata.MetadataKeyToken, pkgmetadata.MetadataKeyMachineID,
+		pkgmetadata.MetadataKeyEndpoint, pkgmetadata.MetadataKeyMachineProof, pkgmetadata.MetadataKeyLoginID,
+		pkgmetadata.MetadataKeyControlPlaneLoginSuccess} {
+		t.Run("changed_"+field, func(t *testing.T) {
+			ctx := t.Context()
+			db, ro, cleanup := pkgsqlite.OpenTestDB(t)
+			defer cleanup()
+			require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+			endpoint := "login.example"
+			login := map[string]string{
+				pkgmetadata.MetadataKeyMachineID: "first", pkgmetadata.MetadataKeyEndpoint: endpoint,
+				pkgmetadata.MetadataKeyToken: "original", pkgmetadata.MetadataKeyMachineProof: "proof",
+			}
+			require.NoError(t, pkgmetadata.SetMetadataBatch(ctx, db, login))
+			expected, err := pkgmetadata.ReadSessionCredentials(ctx, ro)
+			require.NoError(t, err)
+			s := &Session{
+				ctx: ctx, dbRW: db, machineID: "first", machineProof: "proof",
+				token: "original", storedLogin: &expected,
+				checkServerHealthFunc: func(context.Context, *cookiejar.Jar, string) error {
+					if field != "" {
+						login[field] = "replacement"
+						require.NoError(t, pkgmetadata.SetMetadataBatch(ctx, db, login))
+					}
+					return nil
+				},
+			}
+			response := &Response{}
+			s.processUpdateToken(ctx, Request{Token: "rotation"}, response)
+			if field == "" {
+				require.Empty(t, response.Error)
+				login[pkgmetadata.MetadataKeyToken] = "rotation"
+				require.Equal(t, "rotation", s.getToken())
+			} else {
+				require.Contains(t, response.Error, "credentials changed")
+				require.Equal(t, "original", s.getToken())
+			}
+			stored, err := pkgmetadata.ReadAllMetadata(ctx, ro)
+			require.NoError(t, err)
+			require.Equal(t, login, stored)
 		})
 	}
 }
@@ -218,7 +265,7 @@ func TestProcessUpdateTokenReconnectUsesJitteredDelay(t *testing.T) {
 	defer releaseConnection()
 
 	response := &Response{}
-	s.processUpdateToken(Request{Token: "new-token"}, response)
+	s.processUpdateToken(t.Context(), Request{Token: "new-token"}, response)
 	if response.Error != "" {
 		t.Fatalf("unexpected error: %s", response.Error)
 	}
@@ -325,7 +372,7 @@ func TestProcessUpdateToken_NoDatabase(t *testing.T) {
 	}
 	response := &Response{}
 
-	s.processUpdateToken(payload, response)
+	s.processUpdateToken(t.Context(), payload, response)
 
 	if response.Error == "" {
 		t.Error("expected error when database is not available")
@@ -405,7 +452,7 @@ func TestTokenConcurrency(t *testing.T) {
 				Token: "token-" + string(rune('0'+n)),
 			}
 			response := &Response{}
-			s.processUpdateToken(payload, response)
+			s.processUpdateToken(t.Context(), payload, response)
 			done <- true
 		}(i)
 	}

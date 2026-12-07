@@ -2,15 +2,19 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -89,7 +93,8 @@ func TestNew_DBInMemory_SeedsSessionCredentialsBeforeAddressValidation(t *testin
 	// Force NVML into deterministic mock mode so this test doesn't depend on host GPU/driver state.
 	t.Setenv(nvmllib.EnvMockAllSuccess, "true")
 
-	// Use an invalid address so New() returns before starting listener/FIFO goroutines.
+	// Supply a listener and an invalid advertised address to fail after seeding
+	// credentials, before starting listener/FIFO goroutines.
 	cfg := &config.Config{
 		Address:                "invalid address",
 		DataDir:                tmpDir,
@@ -103,15 +108,32 @@ func TestNew_DBInMemory_SeedsSessionCredentialsBeforeAddressValidation(t *testin
 		SessionEndpoint:     "https://api.example.com",
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	require.Nil(t, s)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create local GPUd server endpoint")
 }
 
-func TestReadMachineProof(t *testing.T) {
+func TestUsesLoginState(t *testing.T) {
+	dir := t.TempDir()
+	login := config.StateFilePath(dir)
+	require.NoError(t, os.WriteFile(login, nil, 0600))
+	alias := filepath.Join(dir, "alias.db")
+	require.NoError(t, os.Symlink(login, alias))
+	separate := filepath.Join(dir, "runtime.db")
+	require.NoError(t, os.WriteFile(separate, nil, 0600))
+	s := &Server{dataDir: dir, stateFile: login}
+	require.True(t, s.usesLoginState())
+	s.stateFile = alias
+	require.True(t, s.usesLoginState())
+	s.stateFile = separate
+	require.False(t, s.usesLoginState())
+	s.stateFile, s.dbInMemory = login, true
+	require.False(t, s.usesLoginState())
+}
+
+func TestReadSessionCredentials(t *testing.T) {
 	ctx := context.Background()
-	assert.Empty(t, (&Server{}).readMachineProof(ctx))
 
 	stateFile := filepath.Join(t.TempDir(), "state.db")
 	dbRW, err := sqlite.Open(stateFile)
@@ -120,13 +142,19 @@ func TestReadMachineProof(t *testing.T) {
 	require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, dbRW))
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineProof, "machine-proof"))
 
+	// Nullable metadata outside the login fields must not block the session.
+	_, err = dbRW.ExecContext(ctx, "INSERT INTO gpud_metadata(key, value) VALUES ('unused', NULL)")
+	require.NoError(t, err)
+
 	dbRO, err := sqlite.Open(stateFile, sqlite.WithReadOnly(true))
 	require.NoError(t, err)
-	s := &Server{dbRO: dbRO}
-	assert.Equal(t, "machine-proof", s.readMachineProof(ctx))
+	creds, err := pkgmetadata.ReadSessionCredentials(ctx, dbRO)
+	require.NoError(t, err)
+	assert.Equal(t, "machine-proof", creds.MachineProof)
 
 	require.NoError(t, dbRO.Close())
-	assert.Empty(t, s.readMachineProof(ctx))
+	_, err = pkgmetadata.ReadSessionCredentials(ctx, dbRO)
+	require.Error(t, err)
 }
 
 func TestGenerateSelfSignedCert(t *testing.T) {
@@ -180,23 +208,38 @@ func TestCreateURL(t *testing.T) {
 }
 
 func TestWriteToken(t *testing.T) {
-	// Create a temporary file to use as a FIFO (we won't actually make it a FIFO for testing)
-	tempFile, err := os.CreateTemp("", "gpud-token-test")
-	require.NoError(t, err, "Should create temp file without error")
-	defer func() {
-		_ = os.Remove(tempFile.Name())
-	}()
-	require.NoError(t, tempFile.Close())
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux named FIFO polling")
+	}
+	path := filepath.Join(t.TempDir(), "token.fifo")
+	s := &Server{fifoPath: path}
+	pipe, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	defer s.Stop()
+	info, err := pipe.Stat()
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), info.Mode().Perm())
+	require.NoError(t, WriteToken("test-token", path))
+	buffer := make([]byte, 128)
+	n, err := pipe.Read(buffer)
+	require.NoError(t, err)
+	require.Equal(t, "test-token", string(buffer[:n]))
+}
 
-	// Test writing a token
-	token := "test-token-123"
-	err = WriteToken(token, tempFile.Name())
-	require.NoError(t, err, "Should write token without error")
-
-	// Verify the token was written
-	data, err := os.ReadFile(tempFile.Name())
-	require.NoError(t, err, "Should read file without error")
-	assert.Equal(t, token, string(data), "Written token should match expected value")
+func TestTokenHandoffRequiresLiveFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.fifo")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	require.ErrorIs(t, WriteToken("test-token", path), syscall.ENXIO)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.WriteFile(path, []byte("existing data"), 0600))
+	s := &Server{fifoPath: path}
+	_, err := s.openTokenFIFO(path)
+	require.ErrorContains(t, err, "not a FIFO")
+	require.ErrorContains(t, WriteToken("test-token", path), "not a FIFO")
+	s.Stop()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "existing data", string(data))
 }
 
 func TestServerStop(t *testing.T) {
@@ -321,7 +364,7 @@ func TestNewNVSentinelDisabledDoesNotCreateSource(t *testing.T) {
 		},
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	require.Nil(t, s)
 	require.Error(t, err)
 	// The error comes from address validation, not from NVSentinel.
@@ -353,7 +396,7 @@ func TestNewNVSentinelEnabledWithCustomDedupWindow(t *testing.T) {
 		},
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	// New will fail at address validation, but the NVSentinel source should have been created.
 	require.Nil(t, s)
 	require.Error(t, err)
@@ -386,7 +429,7 @@ func TestNewNVSentinelEnabledWithInvalidSocketPath(t *testing.T) {
 		},
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	require.Nil(t, s)
 	require.Error(t, err)
 	// The relative socket path is caught by config.Validate() before New() reaches
@@ -420,7 +463,7 @@ func TestNewNVSentinelEnabledWithDefaultSocketPath(t *testing.T) {
 		},
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	require.Nil(t, s)
 	require.Error(t, err)
 	// The error should come from nvsentinel.New trying to create the default
@@ -454,7 +497,7 @@ func TestNewNVSentinelWithCustomDedupWindowApplied(t *testing.T) {
 		},
 	}
 
-	s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+	s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, newTestListener(t))
 	require.Nil(t, s)
 	require.Error(t, err)
 	// The error comes from address validation, proving the NVSentinel init
@@ -614,10 +657,9 @@ func TestUpdateToken(t *testing.T) {
 
 	// Create a server with a minimal setup
 	s := &Server{
-		machineID:      "test-uid",
-		dbRW:           db,
-		dbRO:           db,
-		epControlPlane: "https://example.com",
+		machineID: "test-uid",
+		dbRW:      db,
+		dbRO:      db,
 	}
 	userToken := &UserToken{}
 
@@ -629,42 +671,90 @@ func TestUpdateToken(t *testing.T) {
 }
 
 func TestStartListener(t *testing.T) {
-	// For this test, we'll just verify that the function correctly handles
-	// shutdown with nil arguments, since fully testing HTTP server startup
-	// would be more complex.
-
-	s := &Server{}
-
-	// Create minimal test config
-	cfg := &config.Config{
-		Address: "localhost:0", // Use port 0 to find a free port automatically
-	}
-
-	// Create a router with minimal setup
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-
-	// Generate a self-signed cert
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := &Server{listener: listener}
 	cert, err := s.generateSelfSignedCert()
 	require.NoError(t, err)
-
-	// Call startListener in a goroutine - we expect it to try to start
-	// the server and then exit when the server fails to bind
+	s.httpServer = &http.Server{
+		Handler:   http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }),
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+	}
+	t.Cleanup(s.Stop)
 	done := make(chan struct{})
 	go func() {
-		s.startListener(nil, nil, cfg, router, cert)
-		close(done)
+		defer close(done)
+		s.startListener(&config.Config{Address: listener.Addr().String()})
 	}()
 
-	// Give it a second to run and likely fail
+	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // Self-signed test certificate.
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	resp, err := client.Get("https://" + listener.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+
+	s.Stop()
+	s.Stop() // Safe when both the command and serving goroutine stop the server.
 	select {
 	case <-done:
-		// This is expected since we used a minimal config and nil syncer
-	case <-time.After(3 * time.Second):
-		// If we get here, the function likely didn't fail as expected,
-		// but we don't want to block the test forever
-		t.Log("startListener didn't exit as expected, but this might be due to test environment differences")
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTPS server did not stop")
 	}
+	replacement, err := net.Listen("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, replacement.Close())
+}
+
+func TestNewWithListenerReleasesOnError(t *testing.T) {
+	for _, canceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", canceled), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() { _ = listener.Close() }()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if canceled {
+				cancel()
+			}
+			s, err := NewWithListener(ctx, log.NewNopAuditLogger(), &config.Config{}, nil, listener)
+			require.Nil(t, s)
+			require.Error(t, err)
+			if canceled {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorContains(t, err, "failed to validate config")
+			}
+			replacement, err := net.Listen("tcp", listener.Addr().String())
+			require.NoError(t, err)
+			require.NoError(t, replacement.Close())
+		})
+	}
+}
+
+func TestMissingConfigReleasesListener(t *testing.T) {
+	s, err := New(t.Context(), log.NewNopAuditLogger(), nil, nil)
+	require.Error(t, err)
+	require.Nil(t, s)
+
+	listener := newTestListener(t)
+	s, err = NewWithListener(t.Context(), log.NewNopAuditLogger(), nil, nil, listener)
+	require.Error(t, err)
+	require.Nil(t, s)
+	replacement, err := net.Listen("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, replacement.Close())
+}
+
+func TestNewRejectsOccupiedListener(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	cfg := &config.Config{Address: listener.Addr().String(), MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute}}
+	s, err := New(context.Background(), log.NewNopAuditLogger(), cfg, nil)
+	require.Nil(t, s)
+	require.ErrorContains(t, err, "failed to acquire listener")
 }
 
 // TestSeedSessionCredentialsInMemoryDB tests that when the server is configured with
@@ -900,4 +990,120 @@ func TestDefaultBehaviorNotAffected_EmptySessionCredentials(t *testing.T) {
 				"Seeding condition should match expected for: %s", tc.name)
 		})
 	}
+}
+
+// newTestListener lets constructor tests exercise later initialization failures
+// independently of binding the advertised address.
+func newTestListener(t *testing.T) net.Listener {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	return listener
+}
+
+func TestNewWithListenerReleasesOnDatabaseFailure(t *testing.T) {
+	listener := newTestListener(t)
+	cfg := &config.Config{
+		Address:                listener.Addr().String(),
+		DataDir:                t.TempDir(),
+		State:                  filepath.Join(t.TempDir(), "missing", "state.db"),
+		MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
+	}
+	s, err := NewWithListener(context.Background(), log.NewNopAuditLogger(), cfg, nil, listener)
+	require.Nil(t, s)
+	require.ErrorContains(t, err, "failed to create metadata table")
+	replacement, err := net.Listen("tcp", listener.Addr().String())
+	require.NoError(t, err)
+	require.NoError(t, replacement.Close())
+}
+
+func TestStartListenerAfterStop(t *testing.T) {
+	listener := newTestListener(t)
+	s := &Server{listener: listener}
+	cert, err := s.generateSelfSignedCert()
+	require.NoError(t, err)
+	s.httpServer = &http.Server{TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}}}
+	s.Stop()
+	// A shutdown racing with the serving goroutine must not exit the process.
+	s.startListener(&config.Config{Address: listener.Addr().String()})
+}
+
+func TestStoppedServerCannotReplaceSuccessorFIFO(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux named FIFO polling")
+	}
+	path := filepath.Join(t.TempDir(), "gpud.fifo")
+	s := &Server{fifoPath: path}
+	pipe, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	readErr := make(chan error, 1)
+	go func() { _, err := pipe.Read(make([]byte, 1)); readErr <- err }()
+	s.Stop()
+	select {
+	case err := <-readErr:
+		require.ErrorIs(t, err, os.ErrClosed)
+	case <-time.After(time.Second):
+		t.Fatal("token reader did not stop")
+	}
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+
+	_, err = s.openTokenFIFO(path)
+	require.ErrorIs(t, err, context.Canceled)
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+func TestStopPreservesReplacedFIFO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gpud.fifo")
+	s := &Server{fifoPath: path}
+	_, err := s.openTokenFIFO(path)
+	require.NoError(t, err)
+	t.Cleanup(s.Stop)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	before, err := os.Stat(path)
+	require.NoError(t, err)
+	s.Stop()
+	after, err := os.Stat(path)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(before, after))
+}
+
+// A FIFO reload can read the old token immediately before the live session
+// finishes rotating it. Replaying that snapshot must keep the rotated session.
+func TestReplaceSessionAfterStaleFIFOSnapshot(t *testing.T) {
+	ctx := t.Context()
+	db, ro, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+	stale := pkgmetadata.SessionCredentials{MachineID: "machine", Endpoint: "127.0.0.1:1", Token: "before"}
+	current := stale
+	current.Token = "after"
+	require.NoError(t, current.Store(ctx, db))
+	s := &Server{dataDir: t.TempDir(), gpudInstance: &components.GPUdInstance{}, componentsRegistry: components.NewRegistry(nil),
+		dbRW: db, dbRO: ro, autoUpdateExitCode: -1}
+	defer s.Stop()
+	require.True(t, s.replaceSession(ctx, current, nil))
+	active := s.session
+	require.True(t, s.replaceSession(ctx, stale, nil))
+	require.Same(t, active, s.session)
+}
+
+func TestNewWithListenerUsesBoundPortForLocalRequests(t *testing.T) {
+	t.Setenv(nvmllib.EnvMockAllSuccess, "true")
+	listener := newTestListener(t)
+	cfg := &config.Config{
+		Address: "localhost:1", DataDir: t.TempDir(), Components: []string{"none"},
+		MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
+	}
+	s, err := NewWithListener(t.Context(), log.NewNopAuditLogger(), cfg, nil, listener)
+	require.NoError(t, err)
+	defer s.Stop()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	require.Equal(t, "https://localhost:"+port, s.epLocalGPUdServer)
 }

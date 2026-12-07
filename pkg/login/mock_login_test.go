@@ -5,6 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -179,9 +184,7 @@ func TestLogin_ReadMachineIDError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(_ context.Context, db *sql.DB) (string, error) {
-			return "", errors.New("failed to read machine id")
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, errors.New("failed to read machine id")).Build()
 
 		ctx := context.Background()
 		cfg := LoginConfig{
@@ -221,9 +224,7 @@ func TestLogin_MachineIDAlreadyAssigned(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{MachineID: "existing-machine-id", Token: "existing-token", Endpoint: "https://example.com"}, nil).Build()
 
 		ctx := context.Background()
 		cfg := LoginConfig{
@@ -262,9 +263,7 @@ func TestLogin_MachineIDAlreadyAssignedWithSameNodeLabelsSkips(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{MachineID: "existing-machine-id", Token: "existing-token", Endpoint: "https://example.com"}, nil).Build()
 
 		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
 			if key == pkgmetadata.MetadataKeyLastSentNodeLabels {
@@ -317,9 +316,7 @@ func TestLogin_MachineIDAlreadyAssignedWithChangedNodeLabelsRelogsIn(t *testing.
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{MachineID: "existing-machine-id", Token: "existing-token", Endpoint: "https://example.com"}, nil).Build()
 
 		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
 			if key == pkgmetadata.MetadataKeyLastSentNodeLabels {
@@ -352,10 +349,8 @@ func TestLogin_MachineIDAlreadyAssignedWithChangedNodeLabelsRelogsIn(t *testing.
 		}).Build()
 
 		recordedNodeLabels := ""
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(_ context.Context, _ *sql.DB, key, value string) error {
-			if key == pkgmetadata.MetadataKeyLastSentNodeLabels {
-				recordedNodeLabels = value
-			}
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(_ context.Context, _ *sql.DB, _ string, values map[string]string) error {
+			recordedNodeLabels = values[pkgmetadata.MetadataKeyLastSentNodeLabels]
 			return nil
 		}).Build()
 
@@ -414,18 +409,12 @@ func TestLogin_RefreshSessionTokenRelogsIn(t *testing.T) {
 			return nil
 		}).Build()
 
-		// a machine id is already persisted...
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
-
 		storedProof := ""
+		storedToken := "existing-token"
+		storedEndpoint := "https://example.com"
 		var proofReadErr error
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
-			if key == pkgmetadata.MetadataKeyMachineProof {
-				return storedProof, proofReadErr
-			}
-			return "", nil
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).To(func(context.Context, *sql.DB) (pkgmetadata.SessionCredentials, error) {
+			return pkgmetadata.SessionCredentials{MachineID: "existing-machine-id", MachineProof: storedProof, Token: storedToken, Endpoint: storedEndpoint}, proofReadErr
 		}).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
@@ -447,10 +436,8 @@ func TestLogin_RefreshSessionTokenRelogsIn(t *testing.T) {
 			return &apiv1.LoginResponse{MachineID: "existing-machine-id", Token: "fresh-session-token"}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(_ context.Context, _ *sql.DB, key, value string) error {
-			if key == pkgmetadata.MetadataKeyToken {
-				tokenPersisted = value
-			}
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(_ context.Context, _ *sql.DB, _ string, values map[string]string) error {
+			tokenPersisted = values[pkgmetadata.MetadataKeyToken]
 			return nil
 		}).Build()
 
@@ -489,6 +476,21 @@ func TestLogin_RefreshSessionTokenRelogsIn(t *testing.T) {
 		require.NoError(t, Login(ctx, cfg))
 		assert.False(t, requestSent)
 
+		// A machine ID can be set locally before enrollment. A login with a
+		// registration token must obtain the missing session token.
+		cfg.RecoveryTokenFile = ""
+		storedToken = ""
+		require.NoError(t, Login(ctx, cfg))
+		assert.True(t, requestSent)
+		assert.Equal(t, "existing-machine-id", receivedMachineID)
+		requestSent = false
+
+		// Standalone login must also repair a missing control-plane endpoint.
+		storedToken, storedEndpoint = "existing-token", ""
+		require.NoError(t, Login(ctx, cfg))
+		assert.True(t, requestSent, "a session cannot use a saved token without an endpoint")
+		requestSent = false
+
 		// A storage error must not trigger recovery as if the proof were missing.
 		storedProof = ""
 		proofReadErr = errors.New("cannot read proof from storage")
@@ -517,15 +519,9 @@ func TestLogin_ReloginSendsStoredMachineProof(t *testing.T) {
 		mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error {
 			return nil
 		}).Build()
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
-			if key == pkgmetadata.MetadataKeyMachineProof {
-				return "stored-proof", nil
-			}
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{
+			MachineID: "existing-machine-id", MachineProof: "stored-proof",
+		}, nil).Build()
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return nvidianvml.NewNoOp(), nil
 		}).Build()
@@ -539,7 +535,7 @@ func TestLogin_ReloginSendsStoredMachineProof(t *testing.T) {
 			sentProof = machineProof
 			return &apiv1.LoginResponse{MachineID: "existing-machine-id", Token: "session-token", MachineProof: "new-proof"}, nil
 		}).Build()
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(context.Context, *sql.DB, string, string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(context.Context, *sql.DB, string, map[string]string) error {
 			return nil
 		}).Build()
 		mockey.Mock(config.FifoFilePath).To(func(string) string {
@@ -587,9 +583,7 @@ func TestLogin_MachineIDAlreadyAssignedWithChangedNodeLabelsAndMismatchedOverrid
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "existing-machine-id", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{MachineID: "existing-machine-id", Token: "existing-token", Endpoint: "https://example.com"}, nil).Build()
 
 		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
 			if key == pkgmetadata.MetadataKeyLastSentNodeLabels {
@@ -635,111 +629,64 @@ func TestLogin_MachineIDAlreadyAssignedWithChangedNodeLabelsAndMismatchedOverrid
 	})
 }
 
-func TestReconcileMachineID_OverwriteDeleteMetadataError(t *testing.T) {
-	mockey.PatchConvey("machine id overwrite reports metadata cleanup failure", t, func() {
-		mockey.Mock(pkgmetadata.DeleteAllMetadata).To(func(context.Context, *sql.DB) error {
-			return errors.New("metadata cleanup failed")
-		}).Build()
-
-		machineID, err := reconcileMachineID(context.Background(), &sql.DB{}, "stale-machine-id", "new-machine-id", true)
-		require.Error(t, err)
-		assert.Equal(t, "stale-machine-id", machineID)
-		assert.ErrorContains(t, err, "failed to clear persisted login identity for machine-id overwrite")
-	})
-}
-
-// TestLogin_MachineIDOverwriteChecksInWithRequestedMachineID verifies the --machine-id-overwrite path:
-// when the supplied machine ID differs from the persisted one, gpud clears the stale
-// login identity and checks in using the requested machine ID. This is the
-// container/DaemonSet recovery path for a node that rejoined with a new machine
-// object while /var/lib/gpud still held the old identity.
-func TestLogin_MachineIDOverwriteChecksInWithRequestedMachineID(t *testing.T) {
-	mockey.PatchConvey("machine id overwrite clears stale identity and checks in with requested machine", t, func() {
-		mockDB := &sql.DB{}
-		deleteAllCalled := false
-		requestSent := false
-		newMachineIDPersisted := false
-
-		mockey.Mock(config.ResolveDataDir).To(func(_ string) (string, error) {
-			return "/tmp/test", nil
-		}).Build()
-
-		mockey.Mock(sqlite.Open).To(func(_ string, _ ...sqlite.OpOption) (*sql.DB, error) {
-			return mockDB, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.CreateTableMetadata).To(func(context.Context, *sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error {
-			return nil
-		}).Build()
-
-		// stale identity is persisted on disk
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "stale-machine-id", nil
-		}).Build()
-
-		// the overwrite path clears the whole persisted login identity
-		mockey.Mock(pkgmetadata.DeleteAllMetadata).To(func(context.Context, *sql.DB) error {
-			deleteAllCalled = true
-			return nil
-		}).Build()
-
-		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
-			return nvidianvml.NewNoOp(), nil
-		}).Build()
-
-		mockey.Mock((nvidianvml.Instance).Shutdown).To(func() error {
-			return nil
-		}).Build()
-
-		var receivedMachineID string
-		mockey.Mock(pkgmachineinfo.CreateLoginRequestWithOverrides).To(func(_, machineID, _, _, _, _ string, _ nvidianvml.Instance) (*apiv1.LoginRequest, error) {
-			receivedMachineID = machineID
-			return &apiv1.LoginRequest{Network: &apiv1.MachineNetwork{}}, nil
-		}).Build()
-
-		mockey.Mock(sendLoginRequest).To(func(context.Context, string, apiv1.LoginRequest, string, string) (*apiv1.LoginResponse, error) {
-			requestSent = true
-			return &apiv1.LoginResponse{MachineID: "new-machine-id", Token: "new-session-token"}, nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(_ context.Context, _ *sql.DB, key, value string) error {
-			if key == pkgmetadata.MetadataKeyMachineID && value == "new-machine-id" {
-				newMachineIDPersisted = true
-			}
-			return nil
-		}).Build()
-
-		mockey.Mock(config.FifoFilePath).To(func(_ string) string {
-			return "/tmp/test/fifo"
-		}).Build()
-
-		mockey.Mock(serverRunning).To(func() bool {
-			return false
-		}).Build()
-
-		ctx := context.Background()
-		cfg := LoginConfig{
-			Token:              "test-token",
-			Endpoint:           "https://example.com",
-			DataDir:            "/tmp/test",
-			MachineID:          "new-machine-id",
-			MachineIDOverwrite: true,
-		}
-
-		err := Login(ctx, cfg)
+func TestMachineIDOverwriteCommitsOnlyAfterLogin(t *testing.T) {
+	mockey.PatchConvey("failed re-registration preserves the active login", t, func() {
+		dir := t.TempDir()
+		db, err := sqlite.Open(config.StateFilePath(dir))
 		require.NoError(t, err)
-		assert.True(t, deleteAllCalled, "stale identity should be cleared")
-		assert.True(t, requestSent, "a fresh login request should be sent")
-		assert.Equal(t, "new-machine-id", receivedMachineID, "the login request must use the requested machine ID, not the stale one")
-		assert.True(t, newMachineIDPersisted, "the new machine ID should be persisted")
+		defer func() { _ = db.Close() }()
+		ctx := t.Context()
+		original := map[string]string{
+			pkgmetadata.MetadataKeyMachineID:    "old-machine",
+			pkgmetadata.MetadataKeyToken:        "old-token",
+			pkgmetadata.MetadataKeyMachineProof: "old-proof",
+		}
+		require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+		require.NoError(t, pkgmetadata.SetMetadataBatch(ctx, db, original))
+		mockey.Mock(nvidianvml.New).Return(nvidianvml.NewNoOp(), nil).Build()
+		accept := false
+		issuedToken := ""
+		mockey.Mock(pkgmachineinfo.CreateLoginRequestWithOverrides).To(func(_, id, _, _, _, _ string, _ nvidianvml.Instance) (*apiv1.LoginRequest, error) {
+			require.Equal(t, "new-machine", id)
+			return &apiv1.LoginRequest{MachineID: id, Network: &apiv1.MachineNetwork{}}, nil
+		}).Build()
+		mockey.Mock(sendLoginRequest).To(func(_ context.Context, _ string, req apiv1.LoginRequest, proof, _ string) (*apiv1.LoginResponse, error) {
+			require.Equal(t, "new-machine", req.MachineID)
+			require.Empty(t, proof)
+			if accept {
+				return &apiv1.LoginResponse{MachineID: "new-machine", Token: issuedToken}, nil
+			}
+			return nil, errors.New("registration rejected")
+		}).Build()
+		cfg := LoginConfig{DataDir: dir, MachineID: "new-machine", MachineIDOverwrite: true, Token: "test", StartingServer: true}
+		err = Login(ctx, cfg)
+		require.ErrorContains(t, err, "registration rejected")
+		current, err := pkgmetadata.ReadAllMetadata(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, original, current)
+		accept = true
+		require.ErrorContains(t, Login(ctx, cfg), "empty session token")
+		current, err = pkgmetadata.ReadAllMetadata(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, original, current)
+		issuedToken = "new-token"
+		require.NoError(t, Login(ctx, cfg))
+		current, err = pkgmetadata.ReadAllMetadata(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, "new-machine", current[pkgmetadata.MetadataKeyMachineID])
+		require.Equal(t, "new-token", current[pkgmetadata.MetadataKeyToken])
+		require.NotContains(t, current, pkgmetadata.MetadataKeyMachineProof)
+
+		// A partially restored database can have a proof with no owning identity.
+		// A proofless registration for a new machine must not inherit it.
+		require.NoError(t, pkgmetadata.SetMetadataBatch(ctx, db, map[string]string{
+			pkgmetadata.MetadataKeyMachineID: "", pkgmetadata.MetadataKeyMachineProof: "orphaned-proof",
+		}))
+		require.NoError(t, Login(ctx, cfg))
+		creds, err := pkgmetadata.ReadSessionCredentials(ctx, db)
+		require.NoError(t, err)
+		require.Equal(t, "new-machine", creds.MachineID)
+		require.Empty(t, creds.MachineProof)
 	})
 }
 
@@ -782,9 +729,7 @@ func TestLogin_CreateNVMLInstanceError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return nil, errors.New("nvml not found")
@@ -831,9 +776,7 @@ func TestLogin_CreateLoginRequestError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -852,7 +795,7 @@ func TestLogin_CreateLoginRequestError(t *testing.T) {
 			return nil, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(context.Context, *sql.DB, string, string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(context.Context, *sql.DB, string, map[string]string) error {
 			persistCalled = true
 			return nil
 		}).Build()
@@ -890,7 +833,7 @@ func TestLogin_WithContainerdConfig(t *testing.T) {
 		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error { return nil }).Build()
 		mockey.Mock(pkgmetadata.CreateTableMetadata).To(func(context.Context, *sql.DB) error { return nil }).Build()
 		mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error { return nil }).Build()
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) { return "", nil }).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) { return mockNVML, nil }).Build()
 		mockey.Mock((nvidianvml.Instance).Shutdown).To(func() error { return nil }).Build()
 		mockey.Mock(pkgmachineinfo.CreateLoginRequestWithOverrides).To(func(_, _, _, _, _, _ string, _ nvidianvml.Instance) (*apiv1.LoginRequest, error) {
@@ -944,9 +887,7 @@ func TestLogin_SendRequestError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1008,9 +949,7 @@ func TestLogin_SendRequestErrorWithResponse(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1083,9 +1022,7 @@ func TestLogin_SetMetadataEndpointError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1106,14 +1043,9 @@ func TestLogin_SetMetadataEndpointError(t *testing.T) {
 			}, nil
 		}).Build()
 
-		// First SetMetadata call (endpoint) fails
-		callCount := 0
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
-			callCount++
-			if callCount == 1 {
-				return errors.New("failed to set endpoint")
-			}
-			return nil
+		// The credential transaction fails.
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
+			return errors.New("failed to record endpoint")
 		}).Build()
 
 		ctx := context.Background()
@@ -1156,9 +1088,7 @@ func TestLogin_Success(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1185,8 +1115,8 @@ func TestLogin_Success(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
-			if key == pkgmetadata.MetadataKeyMachineProof {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
+			if value, ok := values[pkgmetadata.MetadataKeyMachineProof]; ok {
 				assert.Equal(t, "machine-proof", value)
 				machineProofPersisted = true
 			}
@@ -1240,9 +1170,7 @@ func TestLogin_SuccessWithPublicPrivateIPOverride(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1270,7 +1198,7 @@ func TestLogin_SuccessWithPublicPrivateIPOverride(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
@@ -1326,9 +1254,7 @@ func TestLogin_SuccessWithServerRunning(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1349,16 +1275,18 @@ func TestLogin_SuccessWithServerRunning(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
+		fifo := filepath.Join(t.TempDir(), "token.fifo")
 		mockey.Mock(config.FifoFilePath).To(func(dataDir string) string {
-			return "/tmp/test/fifo"
+			return fifo
 		}).Build()
 
+		serviceActive := true
 		mockey.Mock(serverRunning).To(func() bool {
-			return true
+			return serviceActive
 		}).Build()
 
 		writeTokenCalled := false
@@ -1377,6 +1305,31 @@ func TestLogin_SuccessWithServerRunning(t *testing.T) {
 		err := Login(ctx, cfg)
 		require.NoError(t, err)
 		assert.True(t, writeTokenCalled, "expected WriteToken to be called")
+		writeTokenCalled = false
+		cfg.StartingServer = true
+		require.NoError(t, Login(ctx, cfg))
+		assert.False(t, writeTokenCalled, "startup reads credentials from state")
+
+		t.Run("foreground daemon", func(t *testing.T) {
+			if runtime.GOOS != "linux" {
+				t.Skip("requires Linux named FIFO polling")
+			}
+			serviceActive = false
+			cfg.StartingServer = false
+			require.NoError(t, syscall.Mkfifo(fifo, 0600))
+			reader, err := os.OpenFile(fifo, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+			require.NoError(t, err)
+			defer func() { _ = reader.Close() }()
+			require.NoError(t, Login(ctx, cfg))
+			var received [64]byte
+			n, err := reader.Read(received[:])
+			require.NoError(t, err)
+			require.Equal(t, "session-token", string(received[:n]))
+			require.NoError(t, os.Chmod(fifo, 0644))
+			require.NoError(t, Login(ctx, cfg))
+			_, err = reader.Read(received[:])
+			require.ErrorIs(t, err, io.EOF)
+		})
 	})
 }
 
@@ -1406,9 +1359,7 @@ func TestLogin_SuccessWithValidationResults(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1433,7 +1384,7 @@ func TestLogin_SuccessWithValidationResults(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
@@ -1563,9 +1514,7 @@ func TestLogin_WithMachineIDAndNodeGroup(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1589,7 +1538,7 @@ func TestLogin_WithMachineIDAndNodeGroup(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
@@ -1645,9 +1594,7 @@ func TestLogin_NVMLShutdownError(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1669,7 +1616,7 @@ func TestLogin_NVMLShutdownError(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
@@ -1719,9 +1666,7 @@ func TestLogin_WithGPUCount(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1744,7 +1689,7 @@ func TestLogin_WithGPUCount(t *testing.T) {
 			}, nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.SetMetadata).To(func(ctx context.Context, db *sql.DB, key, value string) error {
+		mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(ctx context.Context, db *sql.DB, _ string, values map[string]string) error {
 			return nil
 		}).Build()
 
@@ -1796,9 +1741,7 @@ func TestLogin_SendRequestWithDeprecatedErrorField(t *testing.T) {
 			return nil
 		}).Build()
 
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
+		mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 
 		mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
 			return mockNVML, nil
@@ -1956,9 +1899,7 @@ func TestLogin_RegionOverride(t *testing.T) {
 				mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error {
 					return nil
 				}).Build()
-				mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-					return "", nil
-				}).Build()
+				mockey.Mock(pkgmetadata.ReadSessionCredentials).Return(pkgmetadata.SessionCredentials{}, nil).Build()
 				mockey.Mock(pkgmetadata.ReadMetadata).To(func(context.Context, *sql.DB, string) (string, error) {
 					return "", nil
 				}).Build()
@@ -1991,7 +1932,7 @@ func TestLogin_RegionOverride(t *testing.T) {
 					}, nil
 				}).Build()
 
-				mockey.Mock(pkgmetadata.SetMetadata).To(func(context.Context, *sql.DB, string, string) error {
+				mockey.Mock(pkgmetadata.SetMachineMetadata).To(func(context.Context, *sql.DB, string, map[string]string) error {
 					return nil
 				}).Build()
 				mockey.Mock(config.FifoFilePath).To(func(string) string {
@@ -2016,99 +1957,6 @@ func TestLogin_RegionOverride(t *testing.T) {
 				}
 				require.NotNil(t, receivedRequest.Location)
 				assert.Equal(t, tc.wantRegion, receivedRequest.Location.Region)
-			})
-		})
-	}
-}
-
-// TestLogin_RecordMetadataError verifies that a failure to persist any of the
-// post-login metadata fields aborts the login with a descriptive error.
-func TestLogin_RecordMetadataError(t *testing.T) {
-	tests := []struct {
-		name       string
-		failKey    string
-		wantErrSub string
-	}{
-		{"machine ID record fails", pkgmetadata.MetadataKeyMachineID, "failed to record machine ID"},
-		{"session token record fails", pkgmetadata.MetadataKeyToken, "failed to record session token"},
-		{"machine proof record fails", pkgmetadata.MetadataKeyMachineProof, "failed to record machine proof"},
-		{"public IP record fails", pkgmetadata.MetadataKeyPublicIP, "failed to record public IP"},
-		{"private IP record fails", pkgmetadata.MetadataKeyPrivateIP, "failed to record private IP"},
-		{"login success record fails", pkgmetadata.MetadataKeyControlPlaneLoginSuccess, "failed to record login success"},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			mockey.PatchConvey("set metadata fails for "+tc.name, t, func() {
-				mockDB := &sql.DB{}
-				mockNVML := nvidianvml.NewNoOp()
-
-				mockey.Mock(config.ResolveDataDir).To(func(string) (string, error) {
-					return "/tmp/test", nil
-				}).Build()
-
-				mockey.Mock(sqlite.Open).To(func(string, ...sqlite.OpOption) (*sql.DB, error) {
-					return mockDB, nil
-				}).Build()
-
-				mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-					return nil
-				}).Build()
-
-				mockey.Mock(pkgmetadata.CreateTableMetadata).To(func(context.Context, *sql.DB) error {
-					return nil
-				}).Build()
-
-				mockey.Mock(sessionstates.CreateTable).To(func(context.Context, *sql.DB) error {
-					return nil
-				}).Build()
-
-				mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-					return "", nil
-				}).Build()
-
-				mockey.Mock(nvidianvml.New).To(func() (nvidianvml.Instance, error) {
-					return mockNVML, nil
-				}).Build()
-
-				mockey.Mock((nvidianvml.Instance).Shutdown).To(func() error {
-					return nil
-				}).Build()
-
-				mockey.Mock(pkgmachineinfo.CreateLoginRequestWithOverrides).To(func(_, _, _, _, _, _ string, _ nvidianvml.Instance) (*apiv1.LoginRequest, error) {
-					return &apiv1.LoginRequest{Network: &apiv1.MachineNetwork{}}, nil
-				}).Build()
-
-				mockey.Mock(sendLoginRequest).To(func(context.Context, string, apiv1.LoginRequest, string, string) (*apiv1.LoginResponse, error) {
-					return &apiv1.LoginResponse{
-						MachineID:    "machine-123",
-						Token:        "session-token",
-						MachineProof: "machine-proof",
-					}, nil
-				}).Build()
-
-				mockey.Mock(pkgmetadata.SetMetadata).To(func(_ context.Context, _ *sql.DB, key, _ string) error {
-					if key == tc.failKey {
-						return errors.New("db write failed")
-					}
-					return nil
-				}).Build()
-
-				mockey.Mock(config.FifoFilePath).To(func(string) string {
-					return "/tmp/test/fifo"
-				}).Build()
-
-				mockey.Mock(serverRunning).To(func() bool {
-					return false
-				}).Build()
-
-				err := Login(context.Background(), LoginConfig{
-					Token:    "test-token",
-					Endpoint: "https://example.com",
-					DataDir:  "/tmp/test",
-				})
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tc.wantErrSub)
 			})
 		})
 	}

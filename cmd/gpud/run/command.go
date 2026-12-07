@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"runtime"
@@ -83,6 +84,10 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 
+	if runtime.GOOS != "linux" {
+		return fmt.Errorf("gpud run on %q not supported", runtime.GOOS)
+	}
+
 	logLevel := cliContext.String("log-level")
 	logFile := cliContext.String("log-file")
 	zapLvl, err := log.ParseLogLevel(logLevel)
@@ -138,6 +143,44 @@ func Command(cliContext *cli.Context) error {
 	refreshSessionToken := cliContext.Bool("refresh-session-token")
 	controlPlaneLoginSucceeded := false
 
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	start := time.Now()
+
+	signals := make(chan os.Signal, 2048)
+	serverC := make(chan gpudserver.ServerStopper, 1)
+
+	log.Logger.Infof("starting gpud %v", version.Version)
+
+	done := gpudserver.HandleSignals(rootCtx, rootCancel, signals, serverC, func(ctx context.Context) error {
+		if pkgsystemd.SystemctlExists() {
+			if err := pkgsystemd.NotifyStopping(ctx); err != nil {
+				log.Logger.Errorw("notify stopping failed")
+			}
+		}
+		return nil
+	})
+
+	// start the signal handler as soon as we can to make sure that
+	// we don't miss any signals during boot
+	signal.Notify(signals, gpudserver.DefaultSignalsToHandle...)
+	defer signal.Stop(signals)
+
+	// Keep the actual socket reserved through login and server initialization.
+	// A bind-and-close probe would let concurrent starts both reach login.
+	listenAddress := cliContext.String("listen-address")
+	if listenAddress == "" {
+		listenAddress = fmt.Sprintf(":%d", config.DefaultGPUdPort)
+	}
+	listener, err := (&net.ListenConfig{}).Listen(rootCtx, "tcp", listenAddress)
+	if err != nil {
+		return fmt.Errorf("failed to acquire listener before login: %w", err)
+	}
+	// Cancellation interrupts login through rootCtx. Keep ownership until
+	// startup has actually returned, including any pending state writes.
+	defer func() { _ = listener.Close() }()
+
 	if cliContext.Bool("require-nvidia-driver") && (cliContext.IsSet("token") || controlPlaneLoginRegistrationToken != "") {
 		if err := ensureNVIDIADriver(); err != nil {
 			return err
@@ -151,10 +194,11 @@ func Command(cliContext *cli.Context) error {
 		log.Logger.Debugw("attempting control plane login")
 
 		// Create login configuration from CLI context
-		loginCtx, loginCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		loginCtx, loginCancel := context.WithTimeout(rootCtx, 2*time.Minute)
 		defer loginCancel()
 
 		loginCfg := login.LoginConfig{
+			StartingServer:      true,
 			Token:               controlPlaneLoginRegistrationToken,
 			Endpoint:            controlPlaneEndpoint,
 			MachineID:           machineIDForOverride,
@@ -183,18 +227,12 @@ func Command(cliContext *cli.Context) error {
 		log.Logger.Infow("no gpud run --token provided, skipping login")
 	}
 
-	if runtime.GOOS != "linux" {
-		fmt.Printf("gpud run on %q not supported\n", runtime.GOOS)
-		os.Exit(1)
-	}
-
 	if zapLvl.Level() > zap.DebugLevel { // e.g., info, warn, error
 		gin.SetMode(gin.ReleaseMode)
 	} else {
 		gin.SetMode(gin.DebugMode)
 	}
 
-	listenAddress := cliContext.String("listen-address")
 	pprof := cliContext.Bool("pprof")
 
 	enableAutoUpdate := cliContext.Bool("enable-auto-update")
@@ -391,18 +429,16 @@ func Command(cliContext *cli.Context) error {
 		}),
 	}
 
-	configOpts = append(configOpts, getSessionCredentialsOptions(dbInMemory, dataDir, controlPlaneEndpoint)...)
+	configOpts = append(configOpts, getSessionCredentialsOptions(rootCtx, dbInMemory, dataDir, controlPlaneEndpoint)...)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(rootCtx, time.Minute)
 	cfg, err := config.DefaultConfig(ctx, configOpts...)
 	cancel()
 	if err != nil {
 		return err
 	}
 
-	if listenAddress != "" {
-		cfg.Address = listenAddress
-	}
+	cfg.Address = listenAddress
 	if pprof {
 		cfg.Pprof = true
 	}
@@ -455,7 +491,7 @@ func Command(cliContext *cli.Context) error {
 	// Persist overrides to metadata for subsequent sessions.
 	// Skip when using in-memory database as data won't persist across restarts.
 	if !cfg.DBInMemory && (controlPlaneEndpoint != "" || machineIDForOverride != "") {
-		mctx, mcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		mctx, mcancel := context.WithTimeout(rootCtx, 10*time.Second)
 		defer mcancel()
 
 		if err := persistMetadataOverrides(mctx, cfg.State, controlPlaneEndpoint, machineIDForOverride, shouldOverwriteMachineID, controlPlaneLoginSucceeded); err != nil {
@@ -463,28 +499,6 @@ func Command(cliContext *cli.Context) error {
 		}
 	}
 
-	rootCtx, rootCancel := context.WithCancel(context.Background())
-	defer rootCancel()
-
-	start := time.Now()
-
-	signals := make(chan os.Signal, 2048)
-	serverC := make(chan gpudserver.ServerStopper, 1)
-
-	log.Logger.Infof("starting gpud %v", version.Version)
-
-	done := gpudserver.HandleSignals(rootCtx, rootCancel, signals, serverC, func(ctx context.Context) error {
-		if pkgsystemd.SystemctlExists() {
-			if err := pkgsystemd.NotifyStopping(ctx); err != nil {
-				log.Logger.Errorw("notify stopping failed")
-			}
-		}
-		return nil
-	})
-
-	// start the signal handler as soon as we can to make sure that
-	// we don't miss any signals during boot
-	signal.Notify(signals, gpudserver.DefaultSignalsToHandle...)
 	m, err := gpudmanager.New(cfg.DataDir)
 	if err != nil {
 		return err
@@ -493,8 +507,12 @@ func Command(cliContext *cli.Context) error {
 		return err
 	}
 
-	server, err := gpudserver.New(rootCtx, auditLogger, cfg, m)
+	server, err := gpudserver.NewWithListener(rootCtx, auditLogger, cfg, m, listener)
 	if err != nil {
+		return err
+	}
+	defer server.Stop()
+	if err := rootCtx.Err(); err != nil {
 		return err
 	}
 	serverC <- server
@@ -554,38 +572,28 @@ func persistMetadataOverrides(ctx context.Context, stateFile, controlPlaneEndpoi
 		return fmt.Errorf("failed to ensure metadata table: %w", err)
 	}
 
-	if controlPlaneEndpoint != "" {
-		if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyEndpoint, controlPlaneEndpoint); err != nil {
-			return fmt.Errorf("failed to set endpoint metadata: %w", err)
-		}
-		log.Logger.Infow("overriding endpoint from flag", "endpoint", controlPlaneEndpoint)
-	}
-
-	if machineIDForOverride == "" {
-		return nil
-	}
-
-	prevMachineID, err := pkgmetadata.ReadMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineID)
+	prevMachineID, err := pkgmetadata.ReadMachineID(ctx, dbRW)
 	if err != nil {
 		return fmt.Errorf("failed to read persisted machine-id: %w", err)
 	}
-	if err := validateMachineIDOverride(prevMachineID, machineIDForOverride, machineIDOverwrite, controlPlaneLoginSucceeded); err != nil {
-		return err
-	}
 
-	// A successful control-plane login persists the machine ID returned by the
-	// control plane. Do not overwrite that authoritative result with the CLI
-	// value. The no-login path keeps the historical behavior of recording an
-	// initial machine-id override locally.
-	if prevMachineID == machineIDForOverride || controlPlaneLoginSucceeded {
+	values := make(map[string]string)
+	if machineIDForOverride != "" {
+		if err := validateMachineIDOverride(prevMachineID, machineIDForOverride, machineIDOverwrite, controlPlaneLoginSucceeded); err != nil {
+			return err
+		}
+		// Login already persisted the identity returned by the control plane.
+		if prevMachineID == "" && !controlPlaneLoginSucceeded {
+			values[pkgmetadata.MetadataKeyMachineID] = machineIDForOverride
+		}
+	}
+	if controlPlaneEndpoint != "" {
+		values[pkgmetadata.MetadataKeyEndpoint] = controlPlaneEndpoint
+	}
+	if len(values) == 0 {
 		return nil
 	}
-
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineID, machineIDForOverride); err != nil {
-		return fmt.Errorf("failed to set machine-id metadata: %w", err)
-	}
-	log.Logger.Infow("overriding machine id from flag", "machineID", machineIDForOverride)
-	return nil
+	return pkgmetadata.SetMachineMetadata(ctx, dbRW, prevMachineID, values)
 }
 
 func parseRetentionPeriods(cliContext *cli.Context) (metricsRetentionPeriod, eventsRetentionPeriod time.Duration) {

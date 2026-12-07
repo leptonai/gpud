@@ -127,12 +127,14 @@ func (c *component) Check() components.CheckResult {
 		c.lastMu.Unlock()
 	}()
 
-	if c.nvmlInstance == nil {
+	inst, release := nvidianvml.Acquire(c.nvmlInstance)
+	defer release()
+	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
 		return cr
 	}
-	if !c.nvmlInstance.NVMLExists() {
+	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
 		return cr
@@ -140,7 +142,7 @@ func (c *component) Check() components.CheckResult {
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
-	if err := c.nvmlInstance.InitError(); err != nil {
+	if err := inst.InitError(); err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -150,7 +152,7 @@ func (c *component) Check() components.CheckResult {
 		}
 		return cr
 	}
-	if c.nvmlInstance.ProductName() == "" {
+	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
 		return cr
@@ -162,7 +164,7 @@ func (c *component) Check() components.CheckResult {
 	hbmTempThresholdExceeded := make([]string, 0)
 	marginThresholdExceeded := make([]string, 0)
 
-	devs := c.nvmlInstance.Devices()
+	devs := inst.Devices()
 	for uuid, dev := range devs {
 		temp, err := c.getTemperatureFunc(uuid, dev)
 		if err != nil {

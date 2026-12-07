@@ -5,7 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"time"
+
+	"github.com/google/uuid"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
@@ -34,9 +37,9 @@ type LoginConfig struct {
 	NodeGroup string // optional
 
 	// MachineIDOverwrite, when true, allows an explicitly-supplied MachineID that
-	// differs from the locally-persisted one to replace it: the persisted login
-	// identity (machine ID + session token, in the metadata table) is discarded
-	// and the next login checks in using the supplied MachineID. Health/system
+	// differs from the locally-persisted one to replace it. The next login
+	// checks in using the supplied MachineID and replaces the persisted identity
+	// and session token after registration succeeds. Health/system
 	// state (reboot history, events) in other tables is preserved.
 	//
 	// When false (the default), a differing MachineID is rejected with an error
@@ -55,6 +58,10 @@ type LoginConfig struct {
 	// which GPUd does not persist. Keep this false outside BYOK deployments that
 	// inject a valid registration token on every start.
 	RefreshSessionToken bool
+
+	// StartingServer skips the live token handoff. The caller already owns the
+	// listening socket and will load these credentials from persistent state.
+	StartingServer bool
 
 	DataDir string
 
@@ -79,6 +86,28 @@ type LoginConfig struct {
 	// Region overrides the login region and skips provider-region IMDS and DERP lookup.
 	Region     string
 	Containerd configcommon.ContainerdConfig
+}
+
+// reconcileMachineID decides whether login should reuse the stored identity.
+// A requested replacement registers without the previous proof. The previous
+// login stays usable until the replacement is accepted and committed.
+func reconcileMachineID(prevMachineID, requestedMachineID string, overwrite bool) (string, error) {
+	if prevMachineID == "" || requestedMachineID == "" || requestedMachineID == prevMachineID {
+		return prevMachineID, nil
+	}
+
+	if !overwrite {
+		return prevMachineID, fmt.Errorf(
+			"persisted machine ID %q differs from requested machine ID %q; "+
+				"pass --machine-id-overwrite to discard the persisted login identity and "+
+				"check in with the requested machine (use this only if you intend to change the machine identity)",
+			prevMachineID, requestedMachineID,
+		)
+	}
+
+	log.Logger.Warnw("registering a replacement machine identity",
+		"persistedMachineID", prevMachineID, "requestedMachineID", requestedMachineID)
+	return "", nil
 }
 
 // Login performs the login operation with the control plane.
@@ -115,57 +144,6 @@ type LoginConfig struct {
 //   - ID Generation Error: "failed to generate id"
 //   - Machine Creation Error: "failed to add machine"
 //   - Login Finalization Error: "failed to login, please try again"
-//
-// reconcileMachineID reconciles an explicitly-supplied machine ID against the
-// one already persisted in the local state DB, returning the machine ID that
-// the rest of the login flow should treat as "previous".
-//
-// In the container/DaemonSet pattern, /var/lib/gpud is a node-scoped hostPath
-// that outlives the machine object: when a node is deleted from its node group
-// and rejoined, it receives a new requestedMachineID (for the new machine object,
-// e.g. from the node label) while the OLD machine ID is still persisted on disk. Without
-// this check, gpud would "skip login" on the stale ID and run under a mismatched
-// identity (the persisted session token belongs to the old machine) -- so the
-// node never joins.
-//
-// Behavior:
-//   - No persisted ID, no supplied ID, or they already match -> no-op (returns
-//     the persisted ID unchanged). This is the non-container path and is
-//     completely unaffected.
-//   - Supplied ID differs and overwrite=false -> fail loudly rather than
-//     silently retarget the persisted identity.
-//   - Supplied ID differs and overwrite=true  -> discard the persisted login
-//     identity (metadata table only) and return "" so the caller checks in with
-//     the requested machine ID. Reboot/event history lives in separate tables
-//     and is intentionally NOT touched.
-func reconcileMachineID(ctx context.Context, dbRW *sql.DB, prevMachineID, requestedMachineID string, overwrite bool) (string, error) {
-	if prevMachineID == "" || requestedMachineID == "" || requestedMachineID == prevMachineID {
-		return prevMachineID, nil
-	}
-
-	if !overwrite {
-		return prevMachineID, fmt.Errorf(
-			"persisted machine ID %q differs from requested machine ID %q; "+
-				"pass --machine-id-overwrite to discard the persisted login identity and "+
-				"check in with the requested machine (use this only if you intend to change the machine identity)",
-			prevMachineID, requestedMachineID,
-		)
-	}
-
-	// Loud, auditable: we are dropping a previously-registered identity.
-	log.Logger.Warnw("!!! MACHINE ID OVERWRITE !!! discarding persisted login identity and checking in with requested machine ID",
-		"persistedMachineID", prevMachineID,
-		"requestedMachineID", requestedMachineID,
-	)
-	fmt.Printf("%s machine ID changed: overwriting %s -> %s (discarding persisted login identity)\n",
-		cmdcommon.WarningSign, prevMachineID, requestedMachineID)
-
-	if err := pkgmetadata.DeleteAllMetadata(ctx, dbRW); err != nil {
-		return prevMachineID, fmt.Errorf("failed to clear persisted login identity for machine-id overwrite: %w", err)
-	}
-	return "", nil
-}
-
 func Login(ctx context.Context, cfg LoginConfig) error {
 	if cfg.Token == "" {
 		return ErrEmptyToken
@@ -225,7 +203,7 @@ func Login(ctx context.Context, cfg LoginConfig) error {
 	log.Logger.Debugw("successfully created session states table")
 
 	log.Logger.Debugw("reading machine ID")
-	prevMachineID, err := pkgmetadata.ReadMachineID(ctx, dbRO)
+	stored, err := pkgmetadata.ReadSessionCredentials(ctx, dbRO)
 	if err != nil {
 		return err
 	}
@@ -234,7 +212,7 @@ func Login(ctx context.Context, cfg LoginConfig) error {
 	// Reconcile an explicitly-supplied machine ID against the persisted one
 	// before deciding whether to skip login. See reconcileMachineID for the
 	// container/DaemonSet rationale.
-	prevMachineID, err = reconcileMachineID(ctx, dbRW, prevMachineID, cfg.MachineID, cfg.MachineIDOverwrite)
+	prevMachineID, err := reconcileMachineID(stored.MachineID, cfg.MachineID, cfg.MachineIDOverwrite)
 	if err != nil {
 		return err
 	}
@@ -246,19 +224,14 @@ func Login(ctx context.Context, cfg LoginConfig) error {
 			return fmt.Errorf("failed to read previous node labels: %w", err)
 		}
 		refresh := shouldRefreshLogin || cfg.RefreshSessionToken
-		if refresh || cfg.RecoveryTokenFile != "" {
-			machineProof, err = pkgmetadata.ReadMetadata(ctx, dbRO, pkgmetadata.MetadataKeyMachineProof)
-			if err != nil {
-				return fmt.Errorf("failed to read machine proof: %w", err)
-			}
-		}
+		machineProof = stored.MachineProof
 		needsRecovery := cfg.RecoveryTokenFile != "" && machineProof == ""
-		if !refresh && !needsRecovery {
+		if stored.Complete() && !refresh && !needsRecovery {
 			fmt.Printf("machine ID %s already assigned (skipping login)\n", prevMachineID)
 			return nil
 		}
 
-		// reconcileMachineID has already rejected or cleared a different local identity.
+		// reconcileMachineID has already matched the persisted identity.
 		cfg.MachineID = prevMachineID
 		log.Logger.Infow("re-running login for already-assigned machine",
 			"machineID", prevMachineID,
@@ -349,76 +322,34 @@ func Login(ctx context.Context, cfg LoginConfig) error {
 		}
 		return err
 	}
+	if loginResp.Token == "" {
+		return errors.New("login response contains an empty session token")
+	}
 	log.Logger.Debugw("successfully sent login request", "duration", time.Since(loginSentAt))
 
-	// persist only after the successful login
-	log.Logger.Debugw("recording endpoint")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyEndpoint, cfg.Endpoint); err != nil {
-		return fmt.Errorf("failed to record endpoint: %w", err)
+	// A live daemon can reload credentials as soon as login commits. Publish
+	// the token, endpoint, machine identity and proof in one transaction.
+	values := map[string]string{
+		pkgmetadata.MetadataKeyLoginID:                  uuid.NewString(),
+		pkgmetadata.MetadataKeyEndpoint:                 cfg.Endpoint,
+		pkgmetadata.MetadataKeyMachineID:                loginResp.MachineID,
+		pkgmetadata.MetadataKeyToken:                    loginResp.Token,
+		pkgmetadata.MetadataKeyPublicIP:                 req.Network.PublicIP,
+		pkgmetadata.MetadataKeyPrivateIP:                req.Network.PrivateIP,
+		pkgmetadata.MetadataKeyControlPlaneLoginSuccess: fmt.Sprint(time.Now().Unix()),
 	}
-	log.Logger.Debugw("successfully recorded endpoint")
-
-	log.Logger.Debugw("recording machine ID")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineID, loginResp.MachineID); err != nil {
-		return fmt.Errorf("failed to record machine ID: %w", err)
-	}
-	log.Logger.Debugw("successfully recorded machine ID")
-
-	// here we persist the session token (not the user-specified machine registration token)
-	// which has been generated by the DGXC Lepton control plane on its successful login
-	// we persist here for future re-use in the session to the control plane
-	log.Logger.Debugw("recording session token")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyToken, loginResp.Token); err != nil {
-		return fmt.Errorf("failed to record session token: %w", err)
-	}
-	log.Logger.Debugw("successfully recorded session token")
-
 	if loginResp.MachineProof != "" {
-		if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineProof, loginResp.MachineProof); err != nil {
-			return fmt.Errorf("failed to record machine proof: %w", err)
-		}
+		values[pkgmetadata.MetadataKeyMachineProof] = loginResp.MachineProof
 	}
-
-	log.Logger.Debugw("recording public IP")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyPublicIP, req.Network.PublicIP); err != nil {
-		return fmt.Errorf("failed to record public IP: %w", err)
-	}
-	log.Logger.Debugw("successfully recorded public IP")
-
-	log.Logger.Debugw("recording private IP")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyPrivateIP, req.Network.PrivateIP); err != nil {
-		return fmt.Errorf("failed to record private IP: %w", err)
-	}
-	log.Logger.Debugw("successfully recorded private IP")
-
 	if cfg.NodeLabels != nil {
-		log.Logger.Debugw("recording last sent node labels")
-		if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyLastSentNodeLabels, desiredNodeLabelsJSON); err != nil {
-			return fmt.Errorf("failed to record last sent node labels: %w", err)
-		}
-		log.Logger.Debugw("successfully recorded last sent node labels")
+		values[pkgmetadata.MetadataKeyLastSentNodeLabels] = desiredNodeLabelsJSON
+	}
+	if err := pkgmetadata.SetMachineMetadata(ctx, dbRW, stored.MachineID, values); err != nil {
+		return fmt.Errorf("failed to persist login: %w", err)
 	}
 
-	log.Logger.Debugw("getting fifo file")
-	fifoFile := config.FifoFilePath(dataDir)
-	log.Logger.Debugw("successfully got fifo file")
-
-	log.Logger.Debugw("recording login success")
-	if err := pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyControlPlaneLoginSuccess, fmt.Sprintf("%d", time.Now().Unix())); err != nil {
-		return fmt.Errorf("failed to record login success: %w", err)
-	}
-	log.Logger.Debugw("successfully recorded login success")
-
-	// for GPUd >= v0.5, we assume "gpud login" first
-	// and then "gpud up"
-	// we still need this in case "gpud up" and then "gpud login" afterwards
-	if serverRunning() {
-		log.Logger.Debugw("server is running, writing token to fifo file")
-		if err := server.WriteToken(loginResp.Token, fifoFile); err != nil {
-			log.Logger.Debugw("failed to write token -- login before first gpud run/up", "error", err)
-		} else {
-			log.Logger.Debugw("successfully wrote token to fifo file")
-		}
+	if !cfg.StartingServer {
+		notifyRunningServer(loginResp.Token, config.FifoFilePath(dataDir))
 	}
 
 	if len(loginResp.ValidationResults) > 0 {
@@ -453,6 +384,19 @@ func shouldRefreshLoginForNodeLabels(ctx context.Context, dbRO *sql.DB, desiredN
 	}
 
 	return prevNodeLabelsJSON != desiredNodeLabelsJSON, nil
+}
+
+func notifyRunningServer(token, path string) {
+	var err error
+	if serverRunning() {
+		// Allow an active service time to create its FIFO during startup.
+		err = server.WriteToken(token, path)
+	} else {
+		err = server.TryWriteToken(token, path)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		log.Logger.Debugw("could not notify daemon of login", "error", err)
+	}
 }
 
 func serverRunning() bool {

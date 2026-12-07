@@ -138,7 +138,7 @@ func (s *Session) processRequest(ctx context.Context, reqID string, payload Requ
 		s.processGetPluginSpecs(response)
 
 	case "updateToken":
-		s.processUpdateToken(payload, response)
+		s.processUpdateToken(ctx, payload, response)
 
 	case "getToken":
 		s.processGetToken(response)
@@ -317,11 +317,11 @@ func (s *Session) sendResponse(reqID, method string, response *Response) {
 	)
 }
 
-// trySendResponse attempts to write to s.writer while guarding against shutdown races. When the session
-// stops it closes s.writer; without the recover below an in-flight asynchronous write (triggered by
-// LEP-2083) would panic and crash the session worker. Returning false lets the caller skip audit logging
-// for responses that never made it onto the wire.
+// trySendResponse reports whether the response entered the outgoing queue.
 func (s *Session) trySendResponse(body Body) (sent bool) {
+	if s.ctx.Err() != nil {
+		return false
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			log.Logger.Warnw(

@@ -262,12 +262,14 @@ func (c *component) Check() components.CheckResult {
 	}
 	defer c.finishCheck(cr)
 
-	if c.nvmlInstance == nil {
+	inst, release := nvidianvml.Acquire(c.nvmlInstance)
+	defer release()
+	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
 		return cr
 	}
-	if !c.nvmlInstance.NVMLExists() {
+	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
 		return cr
@@ -275,7 +277,7 @@ func (c *component) Check() components.CheckResult {
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
-	if err := c.nvmlInstance.InitError(); err != nil {
+	if err := inst.InitError(); err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -285,7 +287,7 @@ func (c *component) Check() components.CheckResult {
 		}
 		return cr
 	}
-	if c.nvmlInstance.ProductName() == "" {
+	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
 		return cr
@@ -334,14 +336,14 @@ func (c *component) Check() components.CheckResult {
 		}
 	}
 
-	devs := c.nvmlInstance.Devices()
-	caps := c.nvmlInstance.Capabilities()
+	devs := inst.Devices()
+	caps := inst.Capabilities()
 	// Physical architecture is diagnostic metadata; capabilities honor overrides.
 	isRubin := caps.Rubin
 	var fabricReport *fabric.Report
 	// Rubin may expose a single GPU from a rack even without C2C telemetry.
 	// Probe registration before deciding whether a fabric is present.
-	if (len(devs) > 1 || isRubin) && c.nvmlInstance.FabricStateSupported() {
+	if (len(devs) > 1 || isRubin) && inst.FabricStateSupported() {
 		report := fabric.Collect(devs)
 		switchDetected := false
 		if report.AllUnsupported && c.checkNVSwitchExistsFunc != nil {
@@ -372,7 +374,7 @@ func (c *component) Check() components.CheckResult {
 	// the obvious "zero GPUs have active NVLink" case. If some GPUs are active
 	// and some are not, operators must still configure ExpectedLinkStates to make
 	// partial degradation fail health checks.
-	cr.SystemExpectedNVLink = len(devs) > 1 && (c.nvmlInstance.FabricManagerSupported() || c.nvmlInstance.FabricStateSupported())
+	cr.SystemExpectedNVLink = len(devs) > 1 && (inst.FabricManagerSupported() || inst.FabricStateSupported())
 	if isRubin {
 		// Rubin's family-wide FabricState capability permits a query; it does
 		// not prove NVLink connectivity on PCIe-only development systems. The
