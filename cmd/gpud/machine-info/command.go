@@ -95,20 +95,16 @@ func Command(cliContext *cli.Context) error {
 		machineInfo.RenderTable(os.Stdout)
 	}
 
-	pubIP, _ := netutil.PublicIP()
-	providerInfo := pkgmachineinfo.GetProvider(pubIP)
-	if providerInfo == nil {
-		if outputFormat == gpudcommon.OutputFormatPlain {
-			fmt.Printf("%s failed to find provider (%v)\n", cmdcommon.WarningSign, err)
-		}
-	} else {
+	egressIP, _ := netutil.PublicIP()
+	providerInfo := pkgmachineinfo.GetProvider(egressIP)
+	if providerInfo != nil {
 		var nicInfo *apiv1.MachineNICInfo
 		if machineInfo != nil {
 			nicInfo = machineInfo.NICInfo
 		}
 		publicIPForPrivateSelection := providerInfo.PublicIP
 		if publicIPForPrivateSelection == "" {
-			publicIPForPrivateSelection = pubIP
+			publicIPForPrivateSelection = egressIP
 		}
 		providerInfo.PrivateIP = pkgmachineinfo.SelectPrivateIP(providerInfo.PrivateIP, publicIPForPrivateSelection, nicInfo)
 		// Match LoginRequest behavior: when provider metadata cannot provide
@@ -118,10 +114,6 @@ func Command(cliContext *cli.Context) error {
 				providerInfo.Region = loc.Region
 			}
 		}
-		if outputFormat == gpudcommon.OutputFormatPlain {
-			fmt.Printf("%s successfully found provider %s\n", cmdcommon.CheckMark, providerInfo.Provider)
-			providerInfo.RenderTable(os.Stdout)
-		}
 	}
 
 	if outputFormat == gpudcommon.OutputFormatJSON {
@@ -129,9 +121,25 @@ func Command(cliContext *cli.Context) error {
 			"machine_id":   machineID,
 			"machine_info": machineInfo,
 			"provider":     providerInfo,
+			"egress_ip":    egressIP,
 		}
 		return wrapErr("failed_to_write_json_output", gpudcommon.WriteJSON(payload))
 	}
 
+	if providerInfo == nil || providerInfo.Provider == "unknown" {
+		fmt.Printf("%s failed to find provider\n", cmdcommon.WarningSign)
+	} else {
+		fmt.Printf("%s successfully found provider %s\n", cmdcommon.CheckMark, providerInfo.Provider)
+	}
+	providerInfo.RenderTable(os.Stdout)
+	if providerInfo == nil || providerInfo.PublicIP == "" {
+		fmt.Println("Public IP assignment: unverified")
+	}
+	if egressIP == "" {
+		fmt.Println("Observed egress IP: unavailable")
+	} else {
+		fmt.Printf("Observed egress IP: %s\n", egressIP)
+	}
+	fmt.Println("Inbound reachability: not checked")
 	return nil
 }
