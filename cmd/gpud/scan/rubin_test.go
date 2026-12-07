@@ -9,7 +9,6 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
-	"github.com/leptonai/gpud/components/accelerator/nvidia/infiniband"
 	"github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 	"github.com/leptonai/gpud/components/all"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
@@ -19,8 +18,6 @@ import (
 )
 
 func TestScanRubinExplicitNICInventory(t *testing.T) {
-	saved := infiniband.GetDefaultExpectedPortStates()
-	t.Cleanup(func() { infiniband.SetDefaultExpectedPortStates(saved) })
 	for _, product := range []string{"NVIDIA Graphics Device", "NVIDIA Vera Rubin NVL72"} {
 		for _, tc := range []struct {
 			name, config string
@@ -36,9 +33,9 @@ func TestScanRubinExplicitNICInventory(t *testing.T) {
 					mockey.Mock(pkgmachineinfo.GetMachineInfo).Return(&apiv1.MachineInfo{GPUInfo: &apiv1.MachineGPUInfo{Product: product, Architecture: "rubin"}}, nil).Build()
 					mockey.Mock(pkgmachineinfo.GetProviderWithContext).To(func(context.Context, string) *providers.Info { return nil }).Build()
 					checked := false
-					mockey.Mock(all.All).Return([]all.Component{{Name: "threshold-probe", InitFunc: func(*components.GPUdInstance) (components.Component, error) {
+					mockey.Mock(all.All).Return([]all.Component{{Name: "threshold-probe", InitFunc: func(instance *components.GPUdInstance) (components.Component, error) {
 						checked = true
-						require.Equal(t, tc.want, infiniband.GetDefaultExpectedPortStates())
+						require.Equal(t, tc.want, *instance.InfinibandExpectedPortStates)
 						return nil, context.Canceled // Stop after inspecting the real scan configuration.
 					}}}).Build()
 					err := cmdScan(nil, "error", 0, tc.config, "", "", "", "", "", "", "", "", "", "", "", "", false, 0, false, 0, false)

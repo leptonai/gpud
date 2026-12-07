@@ -226,6 +226,10 @@ func TestScanJSONOmitsGPUProcessDiagnostics(t *testing.T) {
 	assert.NotContains(t, out.String(), "extra_info")
 	assert.Equal(t, check.queryError, report.Components[0].States[0].Error)
 
+	check.extraInfo["gpu_uuids"] = `["GPU-a"]`
+	check.extraInfo["workload"] = "fixture-secret"
+	assert.Equal(t, map[string]string{"gpu_uuids": `["GPU-a"]`}, toJSONScanComponent(check).States[0].ExtraInfo)
+	assert.Contains(t, check.extraInfo["data"], "fixture-secret")
 	check.componentName = "another-component"
 	assert.Equal(t, check.extraInfo, toJSONScanComponent(check).States[0].ExtraInfo)
 }

@@ -96,3 +96,17 @@ func init() {
 		metricMarginCelsius,
 	)
 }
+
+func setTemperatureGauge(gauge *prometheus.GaugeVec, uuid string, value float64, available bool) {
+	if available {
+		gauge.WithLabelValues(uuid).Set(value)
+	} else {
+		gauge.DeleteLabelValues(uuid)
+	}
+}
+
+func clearTemperatureGauges(uuid string) {
+	for _, gauge := range []*prometheus.GaugeVec{metricCurrentCelsius, metricCurrentHBMCelsius, metricThresholdSlowdownCelsius, metricThresholdMemMaxCelsius, metricMarginCelsius, metricSlowdownUsedPercent, metricMemMaxUsedPercent} {
+		gauge.DeleteLabelValues(uuid)
+	}
+}

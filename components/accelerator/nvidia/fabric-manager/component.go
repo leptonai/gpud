@@ -107,6 +107,7 @@ import (
 	"github.com/leptonai/gpud/pkg/log"
 	netutil "github.com/leptonai/gpud/pkg/netutil"
 	"github.com/leptonai/gpud/pkg/nvidia/driverroot"
+	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvidiapci "github.com/leptonai/gpud/pkg/nvidia/pci"
@@ -310,12 +311,16 @@ func (c *component) Check() components.CheckResult {
 	log.Logger.Infow("checking nvidia fabric manager")
 
 	cr := &checkResult{
-		ts: time.Now(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         time.Now(),
 	}
 	if c.getTimeNowFunc != nil {
 		cr.ts = c.getTimeNowFunc()
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -324,17 +329,20 @@ func (c *component) Check() components.CheckResult {
 	if c.nvmlInstance == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !c.nvmlInstance.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := c.nvmlInstance.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -347,6 +355,7 @@ func (c *component) Check() components.CheckResult {
 	if c.nvmlInstance.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
@@ -407,6 +416,7 @@ func (c *component) Check() components.CheckResult {
 				cr.health = apiv1.HealthStateTypeHealthy
 				cr.reason = fmt.Sprintf("detected %d NVIDIA GPU device(s); skipping fabric state check", count)
 				cr.FabricStateReason = cr.reason
+				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 				return cr
 			}
 		}
@@ -424,19 +434,28 @@ func (c *component) Check() components.CheckResult {
 			cr.health = apiv1.HealthStateTypeHealthy
 			cr.reason = c.nvmlInstance.ProductName() + ": NVSwitch not detected, skipping fabric state check"
 			cr.FabricStateReason = cr.reason
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 			return cr
 		}
 
 		report := c.collectFabricStateFunc()
 		cr.FabricStates = report.Entries
+		cr.affectedGPUUUIDs = report.AffectedGPUUUIDs
+		if report.Evaluated != nil {
+			cr.Evaluation = report.Evaluation
+		}
 
 		if report.AllUnsupported && !c.testingMode && c.checkNVSwitchExistsFunc != nil &&
 			fabric.Report(report).UnsupportedWithoutFabric(caps.ExplicitNVL72, c.checkNVSwitchExistsFunc()) {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 			cr.FabricStateSupported = false
 			cr.health = apiv1.HealthStateTypeHealthy
 			cr.reason = c.nvmlInstance.ProductName() + ": fabric telemetry unsupported and no NVSwitch detected; skipping fabric state check"
 			cr.FabricStateReason = cr.reason
 			return cr
+		}
+		if externalFabric && !isRubin && (report.ObservedFault || (report.Err == nil && !report.AllUnsupported)) {
+			cr.faultScope = apiv1.FaultScopeNVLinkDomain
 		}
 		if report.Err != nil {
 			// Preserve the query error in the health API as well as its reason;
@@ -449,6 +468,9 @@ func (c *component) Check() components.CheckResult {
 		}
 		health, reason, err := c.fabricRegistration.Evaluate(c.ctx, cr.ts, report.Pending, report.Failed || (!report.Healthy && !report.Pending))
 		if report.Pending || err != nil {
+			if err != nil && !report.ObservedFault {
+				cr.faultScope = ""
+			}
 			cr.health = health
 			cr.reason = reason + ": " + report.Reason
 			cr.err = errors.Join(report.Err, err)
@@ -524,6 +546,9 @@ func (c *component) Check() components.CheckResult {
 // fmRequired combines product support with fabric evidence gathered by Check.
 func (c *component) checkLocalFabricManager(cr *checkResult, fmRequired, nonPCIFabric bool) *checkResult {
 	if !fmRequired {
+		if !cr.FabricStateSupported {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
+		}
 		cr.FabricManagerActive = false
 
 		// Preserve the independently observed fabric health.
@@ -544,6 +569,9 @@ func (c *component) checkLocalFabricManager(cr *checkResult, fmRequired, nonPCIF
 			cr.health = apiv1.HealthStateTypeHealthy
 		}
 		cr.reason = appendReason(cr.reason, "NVSwitch not detected, skipping fabric manager check")
+		if !cr.FabricStateSupported {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
+		}
 
 		// no reason to proceed the fabric-manager activeness checks
 		return cr
@@ -748,6 +776,11 @@ const (
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
+	affectedGPUUUIDs []string
+	faultScope       apiv1.FaultScope
+
+	apiv1.Evaluation
+
 	// FabricManagerActive is true if the fabric manager is active.
 	// By default, it checks the "nv-fabricmanager" default listening port 6666.
 	FabricManagerActive bool `json:"fabric_manager_active"`
@@ -831,16 +864,18 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
+		Evaluation:       cr.Evaluation,
 		Time:             metav1.NewTime(cr.ts),
 		Component:        Name,
 		Name:             Name,
@@ -852,5 +887,16 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 
 	b, _ := json.Marshal(cr)
 	state.ExtraInfo = map[string]string{"data": string(b)}
+	if cr.FabricStateSupported {
+		entries, _ := json.Marshal(cr.FabricStates)
+		state.ExtraInfo["fabric_states"] = string(entries)
+	}
+	if cr.faultScope == apiv1.FaultScopeNVLinkDomain && !errors.Is(cr.err, nvmlerrors.ErrGPULost) && !errors.Is(cr.err, nvmlerrors.ErrGPURequiresReset) {
+		state.FaultScope = cr.faultScope
+	}
+	if state.FaultScope == apiv1.FaultScopeNVLinkDomain && state.Health == apiv1.HealthStateTypeUnhealthy {
+		state.SuggestedActions = &apiv1.SuggestedActions{RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeCheckSharedFabric}}
+	}
+	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
 	return apiv1.HealthStates{state}
 }

@@ -76,6 +76,7 @@ func TestUnsupportedFabricApplicability(t *testing.T) {
 		skip   bool
 	}{
 		{"unsupported states", []device.FabricState{unsupported, unsupported}, []error{nil, nil}, true},
+		{"undefined status before completion", []device.FabricState{unsupported, {State: nvml.GPU_FABRIC_STATE_NOT_SUPPORTED, Status: nvml.ERROR_GPU_IS_LOST}}, []error{nil, nil}, true},
 		{"unsupported APIs", []device.FabricState{{}, {}}, []error{nvml.ERROR_NOT_SUPPORTED, nvml.ERROR_NOT_SUPPORTED}, true},
 		{"mixed support", []device.FabricState{unsupported, {State: nvml.GPU_FABRIC_STATE_COMPLETED}}, []error{nil, nil}, false},
 		{"query failure", []device.FabricState{unsupported, {}}, []error{nil, nvmlerrors.ErrGPULost}, false},

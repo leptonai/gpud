@@ -1,12 +1,14 @@
 package nvlink
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	"github.com/leptonai/gpud/components/accelerator/nvidia/fabric"
 	"github.com/leptonai/gpud/pkg/log"
 )
 
@@ -38,6 +40,34 @@ func (c *component) updateCurrentState() error {
 	return nil
 }
 
+func (cr *checkResult) recordRackLinkEvent(explicitRack bool) {
+	if isDeviceRecoveryError(cr.err) {
+		cr.reason += "; " + postRxDetectFailureMessage
+		return
+	}
+	if cr.health == apiv1.HealthStateTypeHealthy {
+		cr.reason = postRxDetectFailureMessage
+	} else {
+		cr.reason = postRxDetectFailureMessage + "; " + cr.reason
+	}
+	cr.health = apiv1.HealthStateTypeUnhealthy
+	cr.ExternalFabric = cr.ExternalFabric || explicitRack
+	cr.suggestedActions = fabric.SuggestedActions(nil, cr.health)
+}
+
+func (cr *checkResult) recordKmsgReadError(err error) {
+	cr.err = errors.Join(cr.err, fmt.Errorf("failed to read kmsg: %w", err))
+	cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+	if cr.health == apiv1.HealthStateTypeUnhealthy {
+		cr.reason += "; failed to read kmsg"
+		return
+	}
+	cr.reason = "failed to read kmsg"
+	cr.health = apiv1.HealthStateTypeUnhealthy
+	cr.ExternalFabric = false
+	cr.suggestedActions = nil
+}
+
 func (c *component) beginCheck(cr *checkResult) {
 	c.lastMu.Lock()
 	if c.checksInFlight == nil {
@@ -48,6 +78,9 @@ func (c *component) beginCheck(cr *checkResult) {
 }
 
 func (c *component) finishCheck(cr *checkResult) {
+	if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+	}
 	completedAt := c.getTimeNowFunc()
 	c.lastMu.Lock()
 	c.lastCheckResult = cr

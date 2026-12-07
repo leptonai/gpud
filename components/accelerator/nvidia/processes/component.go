@@ -122,9 +122,13 @@ func (c *component) Check() components.CheckResult {
 	log.Logger.Infow("checking nvidia gpu processes")
 
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         c.getTimeNowFunc(),
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -134,18 +138,21 @@ func (c *component) Check() components.CheckResult {
 		c.recordGetProcessesError(false)
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !c.nvmlInstance.NVMLExists() {
 		c.recordGetProcessesError(false)
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := c.nvmlInstance.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		c.recordGetProcessesError(false)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
@@ -160,10 +167,14 @@ func (c *component) Check() components.CheckResult {
 		c.recordGetProcessesError(false)
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
 	devs := c.nvmlInstance.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 	uuids := make([]string, 0, len(devs))
 	for uuid := range devs {
 		uuids = append(uuids, uuid)
@@ -171,14 +182,23 @@ func (c *component) Check() components.CheckResult {
 	sort.Strings(uuids)
 
 	var genericErr error
-	var genericErrUUID string
+	var unsupportedUUIDs []string
 	for _, uuid := range uuids {
 		dev := devs[uuid]
 		procs, err := c.getProcessesFunc(uuid, dev)
 		if err != nil {
+			if procs.UtilizationError != "" {
+				// Process enumeration succeeded independently of the utilization query.
+				cr.Processes = append(cr.Processes, procs)
+				metricRunningProcesses.WithLabelValues(uuid).Set(float64(len(procs.RunningProcesses)))
+			} else {
+				metricRunningProcesses.DeleteLabelValues(uuid)
+			}
 			if errors.Is(err, nvmlerrors.ErrGPURequiresReset) {
 				c.recordGetProcessesError(false)
+				cr.affectedGPUUUIDs = []string{uuid}
 				cr.err = err
+				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 				cr.health = apiv1.HealthStateTypeUnhealthy
 				cr.reason = nvmlerrors.ErrGPURequiresReset.Error()
 				cr.suggestedActions = &apiv1.SuggestedActions{
@@ -193,7 +213,9 @@ func (c *component) Check() components.CheckResult {
 
 			if errors.Is(err, nvmlerrors.ErrGPULost) {
 				c.recordGetProcessesError(false)
+				cr.affectedGPUUUIDs = []string{uuid}
 				cr.err = err
+				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 				cr.health = apiv1.HealthStateTypeUnhealthy
 				cr.reason = nvmlerrors.ErrGPULost.Error()
 				cr.suggestedActions = &apiv1.SuggestedActions{
@@ -208,8 +230,8 @@ func (c *component) Check() components.CheckResult {
 
 			if genericErr == nil {
 				genericErr = err
-				genericErrUUID = uuid
 			}
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			log.Logger.Warnw("error getting processes", "uuid", uuid, "error", err)
 			// Keep scanning other GPUs so a transient query error on one GPU does
 			// not hide a later GPU lost/reset error in the same component check;
@@ -219,11 +241,20 @@ func (c *component) Check() components.CheckResult {
 
 		cr.Processes = append(cr.Processes, procs)
 
+		if !procs.GetComputeRunningProcessesSupported {
+			unsupportedUUIDs = append(unsupportedUUIDs, uuid)
+			metricRunningProcesses.DeleteLabelValues(uuid)
+			continue
+		}
 		metricRunningProcesses.With(prometheus.Labels{"uuid": uuid}).Set(float64(len(procs.RunningProcesses)))
 	}
 
 	if genericErr != nil {
 		cr.err = genericErr
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		if len(cr.Processes) > 0 {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		}
 		// Count one generic process-query failure per complete component check,
 		// regardless of how many GPUs returned that generic error.
 		consecutive := c.recordGetProcessesError(true)
@@ -234,13 +265,13 @@ func (c *component) Check() components.CheckResult {
 				consecutive,
 				getProcessesErrorConsecutiveThreshold,
 			)
-			log.Logger.Warnw(cr.reason, "uuid", genericErrUUID, "error", genericErr)
+			log.Logger.Warnw(cr.reason, "uuids", cr.affectedGPUUUIDs, "error", genericErr)
 			return cr
 		}
 
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("error getting processes (failed continuously for %d checks)", getProcessesErrorConsecutiveThreshold)
-		log.Logger.Warnw(cr.reason, "uuid", genericErrUUID, "error", genericErr)
+		log.Logger.Warnw(cr.reason, "uuids", cr.affectedGPUUUIDs, "error", genericErr)
 		return cr
 	}
 
@@ -249,6 +280,14 @@ func (c *component) Check() components.CheckResult {
 	c.recordGetProcessesError(false)
 	cr.health = apiv1.HealthStateTypeHealthy
 	cr.reason = fmt.Sprintf("all %d GPU(s) were checked, no process issue found", len(devs))
+	if unsupported := len(unsupportedUUIDs); unsupported > 0 {
+		cr.affectedGPUUUIDs = unsupportedUUIDs
+		cr.reason = fmt.Sprintf("compute process enumeration unsupported on %d/%d GPUs", unsupported, len(devs))
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		if unsupported == len(devs) {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
+		}
+	}
 
 	return cr
 }
@@ -269,7 +308,10 @@ func (c *component) recordGetProcessesError(failed bool) int {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
-	Processes []Processes `json:"processes,omitempty"`
+	apiv1.Evaluation
+
+	Processes        []Processes `json:"processes,omitempty"`
+	affectedGPUUUIDs []string
 
 	// timestamp of the last check
 	ts time.Time
@@ -336,22 +378,24 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
-		Time:      metav1.NewTime(cr.ts),
-		Component: Name,
-		Name:      Name,
-		Reason:    cr.reason,
-		Error:     cr.getError(),
-		Health:    cr.health,
+		Evaluation: cr.Evaluation,
+		Time:       metav1.NewTime(cr.ts),
+		Component:  Name,
+		Name:       Name,
+		Reason:     cr.reason,
+		Error:      cr.getError(),
+		Health:     cr.health,
 	}
 
 	// propagate suggested actions to health state if present
@@ -363,5 +407,6 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		b, _ := json.Marshal(cr)
 		state.ExtraInfo = map[string]string{"data": string(b)}
 	}
+	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
 	return apiv1.HealthStates{state}
 }

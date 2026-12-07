@@ -41,11 +41,13 @@ func TestPluginProfileDetachDoesNotRestartRepeatedly(t *testing.T) {
 func TestHandleSetPluginSpecsRequest(t *testing.T) {
 	session, registry, _, _, reader, writer := setupTestSessionWithoutFaultInjector()
 
-	// Mock save function
-	saveFunc := func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {
-		return true, nil // Return true to indicate update
+	// A changed spec schedules a real daemon exit. Exercise the request and
+	// response with an already-applied spec; the handler tests cover restart selection.
+	var saved pkgcustomplugins.Specs
+	session.savePluginSpecsFunc = func(_ context.Context, specs pkgcustomplugins.Specs) (bool, error) {
+		saved = specs
+		return false, nil
 	}
-	session.savePluginSpecsFunc = saveFunc
 
 	// Start the session in a separate goroutine
 	go session.serve()
@@ -87,6 +89,8 @@ func TestHandleSetPluginSpecsRequest(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check the response
+	require.Len(t, saved, 1)
+	require.Equal(t, "test-plugin", saved[0].PluginName)
 	assert.Equal(t, "test-set-plugin-specs", resp.ReqID)
 	assert.Empty(t, response.Error)
 

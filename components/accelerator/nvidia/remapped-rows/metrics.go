@@ -52,3 +52,10 @@ func init() {
 		metricRemappingFailed,
 	)
 }
+
+func boolGaugeValue(set bool) float64 {
+	if set {
+		return 1
+	}
+	return 0
+}

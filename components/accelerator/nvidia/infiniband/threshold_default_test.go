@@ -19,15 +19,15 @@ func TestSupportsInfinibandPortRate(t *testing.T) {
 	}{
 		{
 			name:           "GB200 GPU",
-			gpuProductName: "NVIDIA GB200 GPU",
-			wantPorts:      8,
+			gpuProductName: "NVIDIA GB200 NVL72",
+			wantPorts:      4,
 			wantRate:       400,
 			wantErr:        false,
 		},
 		{
 			name:           "GB200 lowercase",
 			gpuProductName: "nvidia gb200 gpu",
-			wantPorts:      8,
+			wantPorts:      4,
 			wantRate:       400,
 			wantErr:        false,
 		},
@@ -153,5 +153,25 @@ func TestExpectedPortStatesIsZero(t *testing.T) {
 			result := tt.eps.IsZero()
 			assert.Equal(t, tt.expected, result, "IsZero() returned unexpected result")
 		})
+	}
+}
+
+func TestGB300DefaultRequiresInfiniBandIntent(t *testing.T) {
+	_, err := SupportsInfinibandPortRate("NVIDIA GB300 NVL72")
+	require.ErrorIs(t, err, ErrNoExpectedPortStates)
+	yes, no := true, false
+	for _, tc := range []struct {
+		configured  types.ExpectedPortStates
+		ports, rate int
+	}{
+		{types.ExpectedPortStates{Enabled: &yes}, 4, 800},
+		{types.ExpectedPortStates{}, 0, 0},
+		{types.ExpectedPortStates{Enabled: &no, AtLeastPorts: 8, AtLeastRate: 400}, 0, 0},
+		{types.ExpectedPortStates{Enabled: &yes, AtLeastPorts: 2, AtLeastRate: 400}, 2, 400},
+		{types.ExpectedPortStates{Enabled: &yes, AtLeastPorts: 2}, 2, 0},
+	} {
+		got := resolveExpectedPortStates("NVIDIA GB300", tc.configured)
+		require.Equal(t, tc.ports, got.AtLeastPorts)
+		require.Equal(t, tc.rate, got.AtLeastRate)
 	}
 }

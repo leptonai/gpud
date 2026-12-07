@@ -1,7 +1,10 @@
 package temperature
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -20,8 +23,11 @@ type Temperature struct {
 	//  e.g., "0000:0f:00.0"
 	BusID string `json:"bus_id"`
 
-	CurrentCelsiusGPUCore uint32 `json:"current_celsius_gpu_core"`
-	CurrentCelsiusHBM     uint32 `json:"current_celsius_hbm"`
+	HBMReadError          string            `json:"hbm_read_error,omitempty"`
+	ThresholdReadErrors   map[string]string `json:"threshold_read_errors,omitempty"`
+	GPUCoreReadError      string            `json:"gpu_core_read_error,omitempty"`
+	CurrentCelsiusGPUCore uint32            `json:"current_celsius_gpu_core"`
+	CurrentCelsiusHBM     uint32            `json:"current_celsius_hbm"`
 
 	// HBMTemperatureSupported indicates whether NVML provided a memory temperature reading.
 	HBMTemperatureSupported bool `json:"hbm_temperature_supported"`
@@ -69,10 +75,46 @@ func (temp Temperature) GetUsedPercentGPUMax() (float64, error) {
 	return strconv.ParseFloat(temp.UsedPercentGPUMax, 64)
 }
 
-// NVML_TEMPERATURE_MEM is not exposed in go-nvml v0.13.0-1 yet.
-// Use the nvml.h enum value to query memory (HBM/GDDR) temperature when supported.
-// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1g92d1c5182a14dd4be7090e3c1480b121
-const temperatureSensorMemory nvml.TemperatureSensors = 1
+// memoryTemperature reads NVML's memory field. Temperature sensor 1 is the
+// hottest point on the GPU die and cannot be used as the memory reading.
+func memoryTemperature(dev device.Device) (uint32, error) {
+	fields := []nvml.FieldValue{{FieldId: nvml.FI_DEV_MEMORY_TEMP}}
+	if ret := dev.GetFieldValues(fields); ret != nvml.SUCCESS {
+		return 0, ret
+	}
+	f := fields[0]
+	if ret := nvml.Return(f.NvmlReturn); ret != nvml.SUCCESS {
+		return 0, ret
+	}
+	var value uint64
+	switch nvml.ValueType(f.ValueType) {
+	case nvml.VALUE_TYPE_UNSIGNED_INT:
+		return binary.NativeEndian.Uint32(f.Value[:]), nil
+	case nvml.VALUE_TYPE_UNSIGNED_SHORT:
+		return uint32(binary.NativeEndian.Uint16(f.Value[:])), nil
+	case nvml.VALUE_TYPE_SIGNED_INT:
+		value = uint64(int32(binary.NativeEndian.Uint32(f.Value[:])))
+	case nvml.VALUE_TYPE_UNSIGNED_LONG, nvml.VALUE_TYPE_UNSIGNED_LONG_LONG, nvml.VALUE_TYPE_SIGNED_LONG_LONG:
+		value = binary.NativeEndian.Uint64(f.Value[:])
+	default:
+		return 0, fmt.Errorf("unexpected value type %d for NVML memory temperature", f.ValueType)
+	}
+	if value > math.MaxUint32 {
+		return 0, fmt.Errorf("NVML memory temperature outside uint32 range")
+	}
+	return uint32(value), nil
+}
+
+// Unsupported absolute limits are expected on devices that expose relative T.Limit thresholds.
+func (temp *Temperature) recordThresholdError(name string, ret nvml.Return) {
+	if ret == nvml.ERROR_NOT_SUPPORTED {
+		return
+	}
+	if temp.ThresholdReadErrors == nil {
+		temp.ThresholdReadErrors = make(map[string]string)
+	}
+	temp.ThresholdReadErrors[name] = nvml.ErrorString(ret)
+}
 
 // GetTemperature returns the temperature readings and thresholds for a device.
 func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
@@ -86,6 +128,7 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 	if ret == nvml.SUCCESS {
 		temp.CurrentCelsiusGPUCore = tempCur
 	} else {
+		temp.GPUCoreReadError = nvml.ErrorString(ret)
 		log.Logger.Warnw("failed to get device temperature", "error", nvml.ErrorString(ret))
 		if nvmlerrors.IsGPULostError(ret) {
 			return temp, nvmlerrors.ErrGPULost
@@ -95,23 +138,20 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 		}
 	}
 
-	// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1g92d1c5182a14dd4be7090e3c1480b121
-	tempCurHBM, ret := dev.GetTemperature(temperatureSensorMemory)
-	if ret == nvml.SUCCESS {
+	tempCurHBM, err := memoryTemperature(dev)
+	switch {
+	case err == nil:
 		temp.CurrentCelsiusHBM = tempCurHBM
 		temp.HBMTemperatureSupported = true
-	} else {
-		if ret == nvml.ERROR_NOT_SUPPORTED || ret == nvml.ERROR_INVALID_ARGUMENT {
-			log.Logger.Debugw("device HBM temperature not supported", "error", nvml.ErrorString(ret))
-		} else {
-			log.Logger.Warnw("failed to get device HBM temperature", "error", nvml.ErrorString(ret))
-		}
-		if nvmlerrors.IsGPULostError(ret) {
-			return temp, nvmlerrors.ErrGPULost
-		}
-		if nvmlerrors.IsGPURequiresReset(ret) {
-			return temp, nvmlerrors.ErrGPURequiresReset
-		}
+	case errors.Is(err, nvml.ERROR_GPU_IS_LOST):
+		return temp, nvmlerrors.ErrGPULost
+	case errors.Is(err, nvml.ERROR_RESET_REQUIRED):
+		return temp, nvmlerrors.ErrGPURequiresReset
+	case errors.Is(err, nvml.ERROR_NOT_SUPPORTED):
+		log.Logger.Debugw("device memory temperature not supported", "error", err)
+	default:
+		temp.HBMReadError = err.Error()
+		log.Logger.Warnw("failed to get device memory temperature", "error", err)
 	}
 
 	// nvmlDeviceGetMarginTemperature returns the thermal margin (°C) to the nearest
@@ -153,6 +193,7 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 		if nvmlerrors.IsGPURequiresReset(ret) {
 			return temp, nvmlerrors.ErrGPURequiresReset
 		}
+		temp.recordThresholdError("shutdown", ret)
 		temp.UsedPercentShutdown = "0.0"
 	}
 
@@ -173,6 +214,7 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 		if nvmlerrors.IsGPURequiresReset(ret) {
 			return temp, nvmlerrors.ErrGPURequiresReset
 		}
+		temp.recordThresholdError("slowdown", ret)
 		temp.UsedPercentSlowdown = "0.0"
 	}
 
@@ -197,6 +239,7 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 		if nvmlerrors.IsGPURequiresReset(ret) {
 			return temp, nvmlerrors.ErrGPURequiresReset
 		}
+		temp.recordThresholdError("memory_max", ret)
 		temp.UsedPercentMemMax = "0.0"
 	}
 
@@ -214,6 +257,10 @@ func GetTemperature(uuid string, dev device.Device) (Temperature, error) {
 		if nvmlerrors.IsGPULostError(ret) {
 			return temp, nvmlerrors.ErrGPULost
 		}
+		if nvmlerrors.IsGPURequiresReset(ret) {
+			return temp, nvmlerrors.ErrGPURequiresReset
+		}
+		temp.recordThresholdError("gpu_max", ret)
 		temp.UsedPercentGPUMax = "0.0"
 	}
 

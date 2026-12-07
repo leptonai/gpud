@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
-	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,21 +70,12 @@ func createMockDevice(uuid string, runningProcs []nvml.ProcessInfo) device.Devic
 		GetUUIDFunc: func() (string, nvml.Return) {
 			return uuid, nvml.SUCCESS
 		},
-		GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
-			pid32, ok := uint32FromUint64(pid)
-			if !ok {
-				return nil, nvml.ERROR_INVALID_ARGUMENT
+		GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			var samples []nvml.ProcessUtilizationSample
+			for _, proc := range runningProcs {
+				samples = append(samples, nvml.ProcessUtilizationSample{Pid: proc.Pid, TimeStamp: 123456789, SmUtil: 50, MemUtil: 30})
 			}
-			return []nvml.ProcessUtilizationSample{
-				{
-					Pid:       pid32,
-					TimeStamp: 123456789,
-					SmUtil:    50,
-					MemUtil:   30,
-					EncUtil:   0,
-					DecUtil:   0,
-				},
-			}, nvml.SUCCESS
+			return samples, nvml.SUCCESS
 		},
 	}
 
@@ -179,48 +171,25 @@ func TestStartAndClose(t *testing.T) {
 }
 
 func TestStart_TickerRechecks(t *testing.T) {
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-	ticks := make(chan time.Time, 1)
-	ticker.C = ticks
-	durations := make(chan time.Duration, 1)
-	patch := mockey.Mock(time.NewTicker).To(func(d time.Duration) *time.Ticker {
-		durations <- d
-		return ticker
-	}).Build()
-	defer patch.UnPatch()
-
-	checks := make(chan struct{}, 2)
-	instance := &mockNVMLInstance{
-		nvmlExists: true,
-		devicesFunc: func() map[string]device.Device {
-			checks <- struct{}{}
-			return map[string]device.Device{}
-		},
-	}
-	comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: instance})
-	require.NoError(t, err)
-	defer func() { assert.NoError(t, comp.Close()) }()
-	require.NoError(t, comp.Start())
-
-	select {
-	case duration := <-durations:
-		assert.Equal(t, time.Minute, duration)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for ticker creation")
-	}
-	waitCheck := func() {
-		t.Helper()
-		select {
-		case <-checks:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for process check")
-		}
-	}
-	waitCheck()
-	ticks <- time.Now()
-	waitCheck()
-	assert.NoError(t, comp.Close())
+	synctest.Test(t, func(t *testing.T) {
+		var checks atomic.Int32
+		instance := &mockNVMLInstance{nvmlExists: true, devicesFunc: func() map[string]device.Device {
+			checks.Add(1)
+			return nil
+		}}
+		comp, err := New(&components.GPUdInstance{RootCtx: t.Context(), NVMLInstance: instance})
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, comp.Close()) }()
+		require.NoError(t, comp.Start())
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load())
+		time.Sleep(time.Minute - time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(1), checks.Load())
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		require.Equal(t, int32(2), checks.Load())
+	})
 }
 
 func TestEvents(t *testing.T) {
@@ -275,7 +244,8 @@ func TestCheck(t *testing.T) {
 	// Set the getProcessesFunc for testing
 	c.getProcessesFunc = func(uuid string, _ device.Device) (Processes, error) {
 		return Processes{
-			UUID: uuid,
+			UUID:                                uuid,
+			GetComputeRunningProcessesSupported: true,
 			RunningProcesses: []Process{
 				{
 					PID:                1234,
@@ -389,7 +359,7 @@ func TestCheckErrorCounterResetsAfterSuccess(t *testing.T) {
 		if shouldFail {
 			return Processes{}, testErr
 		}
-		return Processes{UUID: uuid}, nil
+		return Processes{UUID: uuid, GetComputeRunningProcessesSupported: true}, nil
 	}
 
 	for i := 1; i <= 2; i++ {
@@ -463,6 +433,7 @@ func TestCheckGenericProcessErrorDoesNotMaskLaterCriticalError(t *testing.T) {
 	data, ok := result.(*checkResult)
 	require.True(t, ok)
 	assert.Equal(t, []string{"gpu-uuid-1", "gpu-uuid-2"}, checkedUUIDs)
+	assert.JSONEq(t, `["gpu-uuid-2"]`, data.HealthStates()[0].ExtraInfo["gpu_uuids"])
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health)
 	assert.True(t, errors.Is(data.err, nvmlerrors.ErrGPULost), "error should be nvmlerrors.ErrGPULost")
 	assert.Equal(t, nvmlerrors.ErrGPULost.Error(), data.reason)
@@ -682,14 +653,16 @@ func TestCheckEdgeCases(t *testing.T) {
 		c.getProcessesFunc = func(uuid string, _ device.Device) (Processes, error) {
 			if uuid == "gpu-uuid-1" {
 				return Processes{
-					UUID: uuid,
+					UUID:                                uuid,
+					GetComputeRunningProcessesSupported: true,
 					RunningProcesses: []Process{
 						{PID: 1234, GPUUsedMemoryBytes: 100000000},
 					},
 				}, nil
 			}
 			return Processes{
-				UUID: uuid,
+				UUID:                                uuid,
+				GetComputeRunningProcessesSupported: true,
 				RunningProcesses: []Process{
 					{PID: 5678, GPUUsedMemoryBytes: 200000000},
 					{PID: 9012, GPUUsedMemoryBytes: 300000000},
@@ -762,6 +735,7 @@ func TestCheck_GPULostError(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.NotNil(t, states[0].SuggestedActions)
 	assert.Contains(t, states[0].SuggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
+	assert.JSONEq(t, `["gpu-uuid-1"]`, states[0].ExtraInfo["gpu_uuids"])
 }
 
 func TestCheck_GPURequiresResetSuggestedActions(t *testing.T) {
@@ -818,4 +792,5 @@ func TestCheck_GPURequiresResetSuggestedActions(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.NotNil(t, states[0].SuggestedActions)
 	assert.Contains(t, states[0].SuggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
+	assert.JSONEq(t, `["gpu-uuid-1"]`, states[0].ExtraInfo["gpu_uuids"])
 }
