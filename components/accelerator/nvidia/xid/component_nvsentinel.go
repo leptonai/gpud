@@ -250,7 +250,7 @@ func (c *component) nvsXidMatchesDevice(nativeKey, reportedID, reportedPCI strin
 	if nativeKey == xidDeviceKey(reportedID, c.devices) {
 		return true
 	}
-	return canonicalXidPCI(reportedPCI) != "" && nativeKey == xidDeviceKey(reportedPCI, c.devices)
+	return canonicalXidPCI(reportedPCI) != "" && nativeKey == xidDeviceKey(reportedPCI, nil)
 }
 
 // hasStoredXidTwin reports whether the bucket already holds an event for
