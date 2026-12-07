@@ -1,12 +1,14 @@
 package lib
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
 	nvinfo "github.com/NVIDIA/go-nvlib/pkg/nvlib/info"
+	nvdl "github.com/NVIDIA/go-nvml/pkg/dl"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/bytedance/mockey"
@@ -250,6 +252,36 @@ func TestFindNVMLCompanionLibraries(t *testing.T) {
 func TestPreloadNVMLCompanionLibrariesNoCompanions(t *testing.T) {
 	preloadNVMLCompanionLibraries("libnvidia-ml.so.1")
 	preloadNVMLCompanionLibraries(filepath.Join(t.TempDir(), "libnvidia-ml.so.1"))
+}
+
+func TestPreloadNVMLCompanionLibrariesContinuesAfterFailure(t *testing.T) {
+	dir := t.TempDir()
+	cuda := filepath.Join(dir, "libcuda.so.1")
+	cfg := filepath.Join(dir, "libnvidia-cfg.so.1")
+	require.NoError(t, os.WriteFile(cuda, nil, 0o644))
+	require.NoError(t, os.WriteFile(cfg, nil, 0o644))
+
+	type openCall struct {
+		name  string
+		flags int
+	}
+	mockey.PatchConvey("continue preloading after an open failure", t, func() {
+		var calls []openCall
+		mockey.Mock((*nvdl.DynamicLibrary).Open).To(func(lib *nvdl.DynamicLibrary) error {
+			calls = append(calls, openCall{name: lib.Name, flags: lib.Flags})
+			if lib.Name == cuda {
+				return errors.New("open failed")
+			}
+			return nil
+		}).Build()
+
+		preloadNVMLCompanionLibraries(filepath.Join(dir, "libnvidia-ml.so.1"))
+
+		assert.Equal(t, []openCall{
+			{name: cuda, flags: nvdl.RTLD_LAZY | nvdl.RTLD_GLOBAL},
+			{name: cfg, flags: nvdl.RTLD_LAZY | nvdl.RTLD_GLOBAL},
+		}, calls)
+	})
 }
 
 // TestFindNVMLCompanionLibrariesBrokenDirectoryListing covers the stale GPU

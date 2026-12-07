@@ -18,8 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/leptonai/gpud/pkg/log"
-	nvidiadev "github.com/leptonai/gpud/pkg/nvidia/dev"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
+	nvidiapci "github.com/leptonai/gpud/pkg/nvidia/pci"
 	"github.com/leptonai/gpud/pkg/providers"
 	pkgprovidersall "github.com/leptonai/gpud/pkg/providers/all"
 )
@@ -114,17 +114,19 @@ func TestGetSystemResourceGPUCount(t *testing.T) {
 		}
 	}()
 
-	devCnt, err := nvidiadev.CountAllDevicesFromDevDir()
-	assert.NoError(t, err)
-	gpuCnt, err := GetSystemResourceGPUCount(nvmlInstance)
-	assert.NoError(t, err)
-	assert.NotEmpty(t, gpuCnt)
-
+	devCnt := len(nvmlInstance.Devices())
 	if devCnt == 0 {
-		assert.Equal(t, "0", gpuCnt)
-	} else {
-		assert.Equal(t, strconv.Itoa(devCnt), gpuCnt)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		devices, err := nvidiapci.ListPCIGPUs(ctx)
+		if err != nil {
+			t.Logf("PCI GPU discovery failed: %v", err)
+		}
+		devCnt = len(devices)
 	}
+	gpuCnt, err := GetSystemResourceGPUCount(nvmlInstance)
+	require.NoError(t, err)
+	assert.Equal(t, strconv.Itoa(devCnt), gpuCnt)
 }
 
 func TestGetSystemResourceRootVolumeTotal(t *testing.T) {
@@ -261,12 +263,12 @@ func TestGetMachineMemoryInfo(t *testing.T) {
 
 // TestGetSystemResourceGPUCount_NoGPU tests GPU count when no GPUs are present
 func TestGetSystemResourceGPUCount_NoGPU(t *testing.T) {
-	// Create a mock NVML instance with no devices
-	mockInstance := &mockNvmlInstance{}
-
-	count, err := GetSystemResourceGPUCount(mockInstance)
-	assert.NoError(t, err)
-	assert.Equal(t, "0", count, "GPU count should be 0 when no devices are present")
+	mockey.PatchConvey("no NVML or PCI GPUs", t, func() {
+		mockey.Mock(nvidiapci.ListPCIGPUs).Return([]string(nil), nil).Build()
+		count, err := GetSystemResourceGPUCount(&mockNvmlInstance{})
+		require.NoError(t, err)
+		assert.Equal(t, "0", count, "GPU count should be 0 when no devices are present")
+	})
 }
 
 func TestGetProviderForLogin(t *testing.T) {

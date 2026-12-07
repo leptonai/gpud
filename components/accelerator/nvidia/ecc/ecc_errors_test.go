@@ -3,6 +3,7 @@ package ecc
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -49,6 +50,98 @@ func createECCErrorsDevice(
 	}
 
 	return testutil.NewMockDevice(mockDevice, "test-arch", "test-brand", "test-cuda", "test-pci")
+}
+
+func TestGetECCErrors_VolatileL2CorrectedRequiresReset(t *testing.T) {
+	reached := false
+	mockDevice := &mock.Device{
+		GetTotalEccErrorsFunc: func(nvml.MemoryErrorType, nvml.EccCounterType) (uint64, nvml.Return) {
+			return 0, nvml.SUCCESS
+		},
+		GetMemoryErrorCounterFunc: func(errorType nvml.MemoryErrorType, counterType nvml.EccCounterType, location nvml.MemoryLocation) (uint64, nvml.Return) {
+			if errorType == nvml.MEMORY_ERROR_TYPE_CORRECTED && counterType == nvml.VOLATILE_ECC && location == nvml.MEMORY_LOCATION_L2_CACHE {
+				reached = true
+				return 0, nvml.ERROR_RESET_REQUIRED
+			}
+			return 0, nvml.SUCCESS
+		},
+	}
+	dev := testutil.NewMockDevice(mockDevice, "test-arch", "test-brand", "test-cuda", "test-pci")
+	_, err := GetECCErrors("test-uuid", dev, true)
+	assert.True(t, reached, "the volatile corrected L2 query must be reached")
+	assert.ErrorIs(t, err, nvmlerrors.ErrGPURequiresReset)
+}
+
+func TestGetECCErrors_DeviceMemorySecondQuery(t *testing.T) {
+	queries := []struct {
+		name        string
+		counterType nvml.EccCounterType
+		errorType   nvml.MemoryErrorType
+	}{
+		{"aggregate/corrected", nvml.AGGREGATE_ECC, nvml.MEMORY_ERROR_TYPE_CORRECTED},
+		{"aggregate/uncorrected", nvml.AGGREGATE_ECC, nvml.MEMORY_ERROR_TYPE_UNCORRECTED},
+		{"volatile/corrected", nvml.VOLATILE_ECC, nvml.MEMORY_ERROR_TYPE_CORRECTED},
+		{"volatile/uncorrected", nvml.VOLATILE_ECC, nvml.MEMORY_ERROR_TYPE_UNCORRECTED},
+	}
+	returns := []struct {
+		name string
+		ret  nvml.Return
+	}{
+		{"not-supported", nvml.ERROR_NOT_SUPPORTED},
+		{"gpu-lost", nvml.ERROR_GPU_IS_LOST},
+		{"unknown", nvml.ERROR_UNKNOWN},
+		{"reset-required", nvml.ERROR_RESET_REQUIRED},
+	}
+
+	for _, query := range queries {
+		for _, response := range returns {
+			if query.counterType == nvml.VOLATILE_ECC && response.ret == nvml.ERROR_RESET_REQUIRED {
+				continue
+			}
+			t.Run(query.name+"/"+response.name, func(t *testing.T) {
+				matches := 0
+				mockDevice := &mock.Device{
+					GetTotalEccErrorsFunc: func(nvml.MemoryErrorType, nvml.EccCounterType) (uint64, nvml.Return) {
+						return 0, nvml.SUCCESS
+					},
+					GetMemoryErrorCounterFunc: func(errorType nvml.MemoryErrorType, counterType nvml.EccCounterType, location nvml.MemoryLocation) (uint64, nvml.Return) {
+						if counterType == query.counterType && errorType == query.errorType && location == nvml.MEMORY_LOCATION_DEVICE_MEMORY {
+							matches++
+							// NVML aliases DRAM and device memory to the same location.
+							// Let the first (DRAM) query succeed to exercise handling of
+							// an error from the second query in the current sequence.
+							if matches == 2 {
+								return 0, response.ret
+							}
+						}
+						return 0, nvml.SUCCESS
+					},
+				}
+				dev := testutil.NewMockDevice(mockDevice, "test-arch", "test-brand", "test-cuda", "test-pci")
+				result, err := GetECCErrors("test-uuid", dev, true)
+				assert.Equal(t, 2, matches, "the device-memory query must be reached")
+				switch response.ret {
+				case nvml.ERROR_NOT_SUPPORTED:
+					assert.NoError(t, err)
+					assert.False(t, result.Supported)
+				case nvml.ERROR_GPU_IS_LOST:
+					assert.ErrorIs(t, err, nvmlerrors.ErrGPULost)
+				case nvml.ERROR_RESET_REQUIRED:
+					assert.ErrorIs(t, err, nvmlerrors.ErrGPURequiresReset)
+				case nvml.ERROR_UNKNOWN:
+					require.Error(t, err)
+					counter, errorKind := "aggregate", "corrected"
+					if query.counterType == nvml.VOLATILE_ECC {
+						counter = "volatile"
+					}
+					if query.errorType == nvml.MEMORY_ERROR_TYPE_UNCORRECTED {
+						errorKind = "uncorrected"
+					}
+					assert.Contains(t, err.Error(), fmt.Sprintf("(%s, %s) failed to get gpu device memory ecc errors", counter, errorKind))
+				}
+			})
+		}
+	}
 }
 
 func TestGetECCErrors(t *testing.T) {

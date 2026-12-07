@@ -214,3 +214,52 @@ func TestRegistrationClampSaveFailureCannotGrantGrace(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT since FROM nv_fabric_registration WHERE component = ?", "test").Scan(&stored))
 	require.Equal(t, now.Format(time.RFC3339Nano), stored)
 }
+
+func TestRegistrationPersistenceEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("nil database", func(t *testing.T) {
+		var r Registration
+		require.NoError(t, r.Open(ctx, nil, "test", "boot"))
+		health, _, err := r.Evaluate(ctx, time.Now(), true, false)
+		require.NoError(t, err)
+		require.Equal(t, apiv1.HealthStateTypeDegraded, health)
+	})
+
+	t.Run("invalid persisted deadline", func(t *testing.T) {
+		db, _, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+		var r Registration
+		require.NoError(t, r.Open(ctx, db, "test", "boot"))
+		_, err := db.ExecContext(ctx, `INSERT INTO nv_fabric_registration (component, boot_id, since) VALUES (?, ?, ?)`, "test", "boot", "invalid timestamp")
+		require.NoError(t, err)
+		health, reason, err := r.Evaluate(ctx, time.Now(), true, false)
+		var parseErr *time.ParseError
+		require.ErrorAs(t, err, &parseErr)
+		require.Equal(t, apiv1.HealthStateTypeUnhealthy, health)
+		require.Equal(t, "invalid fabric registration deadline", reason)
+	})
+
+	t.Run("completion checkpoint rejected", func(t *testing.T) {
+		db, _, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+		var r Registration
+		require.NoError(t, r.Open(ctx, db, "test", "boot"))
+		now := time.Now()
+		health, _, err := r.Evaluate(ctx, now, true, false)
+		require.NoError(t, err)
+		require.Equal(t, apiv1.HealthStateTypeDegraded, health)
+		var original string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT since FROM nv_fabric_registration WHERE component = ?", "test").Scan(&original))
+		require.Equal(t, now.Format(time.RFC3339Nano), original)
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER reject_completion BEFORE INSERT ON nv_fabric_registration BEGIN SELECT RAISE(ABORT, 'completion write blocked'); END`)
+		require.NoError(t, err)
+		health, reason, err := r.Evaluate(ctx, now.Add(time.Second), false, false)
+		require.ErrorContains(t, err, "completion write blocked")
+		require.Equal(t, apiv1.HealthStateTypeUnhealthy, health)
+		require.Equal(t, "cannot persist fabric registration completion", reason)
+		var stored string
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT since FROM nv_fabric_registration WHERE component = ?", "test").Scan(&stored))
+		require.Equal(t, original, stored)
+	})
+}

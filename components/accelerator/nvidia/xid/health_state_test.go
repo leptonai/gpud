@@ -1376,3 +1376,50 @@ func Test_EventType_SubCodeMerging_DoesNotAffectMatch(t *testing.T) {
 		})
 	}
 }
+
+func TestHealthStateInvalidAndUnknownXIDDetails(t *testing.T) {
+	testCases := []struct {
+		name                string
+		xid                 uint64
+		wantFallbackMessage string
+		wantUnchangedEvent  bool
+		wantUnknownType     bool
+	}{
+		{
+			name:                "xid exceeds int range",
+			xid:                 ^uint64(0),
+			wantFallbackMessage: "XID 18446744073709551615 detected on GPU GPU-test",
+			wantUnchangedEvent:  true,
+		},
+		{
+			name:            "uncataloged XID with empty event type",
+			xid:             99999,
+			wantUnknownType: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			xidErr := xidErrorEventDetail{Xid: tc.xid, DeviceUUID: "GPU-test"}
+			if tc.wantFallbackMessage != "" {
+				assert.Equal(t, tc.wantFallbackMessage, xidErr.buildMessage(nil))
+			}
+
+			ev := eventstore.Event{
+				Name: EventNameErrorXid,
+				Time: time.Unix(1, 0),
+			}
+			result := addEventDetails(ev, &xidErr, nil)
+			if tc.wantUnchangedEvent {
+				assert.Equal(t, ev, result)
+				return
+			}
+
+			if tc.wantUnknownType {
+				assert.Equal(t, string(apiv1.EventTypeUnknown), result.Type)
+				assert.Contains(t, result.Message, "XID 99999")
+				assert.Contains(t, result.Message, "GPU GPU-test")
+			}
+		})
+	}
+}

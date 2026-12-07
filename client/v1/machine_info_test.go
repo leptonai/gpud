@@ -121,6 +121,14 @@ func TestGetMachineInfoInvalidURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "unsupported protocol scheme")
 }
 
+func TestGetMachineInfoNilContext(t *testing.T) {
+	info, err := GetMachineInfo(nil, "http://localhost") //nolint:staticcheck // Intentionally exercise the nil context error path.
+	assert.Nil(t, info)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create request")
+	assert.Contains(t, err.Error(), "nil Context")
+}
+
 func TestGetMachineInfoContextCancellation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)

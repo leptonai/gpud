@@ -2,7 +2,12 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +17,81 @@ import (
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 	pkgsqlite "github.com/leptonai/gpud/pkg/sqlite"
 )
+
+type metricsErrorDriver struct {
+	queryErr, nextErr, affectedErr error
+}
+
+func (d *metricsErrorDriver) Open(string) (driver.Conn, error) { return d, nil }
+func (d *metricsErrorDriver) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare not supported")
+}
+func (d *metricsErrorDriver) Close() error { return nil }
+func (d *metricsErrorDriver) Begin() (driver.Tx, error) {
+	return nil, errors.New("begin not supported")
+}
+func (d *metricsErrorDriver) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	if d.queryErr != nil {
+		return nil, d.queryErr
+	}
+	return metricsErrorRows{err: d.nextErr}, nil
+}
+func (d *metricsErrorDriver) ExecContext(context.Context, string, []driver.NamedValue) (driver.Result, error) {
+	return metricsErrorResult{err: d.affectedErr}, nil
+}
+
+type metricsErrorRows struct{ err error }
+
+func (r metricsErrorRows) Columns() []string {
+	return []string{columnUnixMilliseconds, columnComponentName, columnMetricName, columnMetricLabels, columnMetricValue}
+}
+func (r metricsErrorRows) Close() error              { return nil }
+func (r metricsErrorRows) Next([]driver.Value) error { return r.err }
+
+type metricsErrorResult struct{ err error }
+
+func (r metricsErrorResult) LastInsertId() (int64, error) { return 0, nil }
+func (r metricsErrorResult) RowsAffected() (int64, error) { return 0, r.err }
+
+var metricsErrorDriverSequence uint64
+
+func openMetricsErrorDB(t *testing.T, d *metricsErrorDriver) *sql.DB {
+	t.Helper()
+	name := fmt.Sprintf("metrics_error_driver_%d", atomic.AddUint64(&metricsErrorDriverSequence, 1))
+	sql.Register(name, d)
+	db, err := sql.Open(name, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+func TestSQLiteStoreDriverErrors(t *testing.T) {
+	ctx := context.Background()
+	const table = "test_metrics"
+
+	t.Run("query returns no rows", func(t *testing.T) {
+		db := openMetricsErrorDB(t, &metricsErrorDriver{queryErr: sql.ErrNoRows})
+		metrics, err := read(ctx, db, table)
+		assert.NoError(t, err)
+		assert.Nil(t, metrics)
+	})
+
+	t.Run("row iteration fails", func(t *testing.T) {
+		iterationErr := errors.New("row iteration failed")
+		db := openMetricsErrorDB(t, &metricsErrorDriver{nextErr: iterationErr})
+		metrics, err := read(ctx, db, table)
+		assert.ErrorIs(t, err, iterationErr)
+		assert.Nil(t, metrics)
+	})
+
+	t.Run("rows affected fails", func(t *testing.T) {
+		affectedErr := errors.New("rows affected failed")
+		db := openMetricsErrorDB(t, &metricsErrorDriver{affectedErr: affectedErr})
+		affected, err := purge(ctx, db, table, time.Time{})
+		assert.ErrorIs(t, err, affectedErr)
+		assert.Zero(t, affected)
+	})
+}
 
 func TestSQLiteNewStore(t *testing.T) {
 	// Setup test database
@@ -28,6 +108,41 @@ func TestSQLiteNewStore(t *testing.T) {
 	// Test with empty table name
 	_, err = NewSQLiteStore(ctx, dbRW, dbRO, "")
 	assert.Equal(t, ErrEmptyTableName, err)
+}
+
+func TestSQLiteReadInvalidPersistedRow(t *testing.T) {
+	tests := []struct {
+		name            string
+		timestamp       any
+		labels          string
+		wantSyntaxError bool
+	}{
+		{name: "invalid timestamp", timestamp: "not-a-number", labels: ""},
+		{name: "malformed labels", timestamp: int64(1), labels: "{", wantSyntaxError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbRW, dbRO, cleanup := pkgsqlite.OpenTestDB(t)
+			defer cleanup()
+
+			const tableName = "test_invalid_persisted_metric"
+			require.NoError(t, CreateTable(ctx, dbRW, tableName))
+			_, err := dbRW.ExecContext(ctx, `INSERT INTO test_invalid_persisted_metric
+				(unix_milliseconds, component_name, metric_name, metric_labels, metric_value)
+				VALUES (?, ?, ?, ?, ?)`, tt.timestamp, "component", "metric", tt.labels, 1.0)
+			require.NoError(t, err)
+
+			metrics, err := read(ctx, dbRO, tableName)
+			require.Error(t, err)
+			assert.Nil(t, metrics)
+			if tt.wantSyntaxError {
+				var syntaxErr *json.SyntaxError
+				assert.True(t, errors.As(err, &syntaxErr), "expected a JSON syntax error, got %v", err)
+			}
+		})
+	}
 }
 
 func TestSQLiteStore_Record(t *testing.T) {

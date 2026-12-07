@@ -40,3 +40,17 @@ func TestFetchInstanceType(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchInstanceType_MetadataError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/instance/machine-type", r.URL.Path)
+		assert.Equal(t, "Google", r.Header.Get("Metadata-Flavor"))
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	value, err := fetchInstanceType(context.Background(), server.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to fetch metadata: received status code 500")
+	assert.Empty(t, value)
+}

@@ -14,6 +14,13 @@ import (
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 )
 
+func TestGetMachineInfoWithContainerdInvalidConfig(t *testing.T) {
+	cfg := configcommon.ContainerdConfig{Endpoint: "tcp://localhost:1234"}
+	info, err := GetMachineInfoWithContainerd(nil, cfg)
+	require.Nil(t, info)
+	require.ErrorContains(t, err, "containerd endpoint must be unix:///absolute/socket/path")
+}
+
 func TestMachineInfoConfiguredContainerd(t *testing.T) {
 	for _, running := range []bool{false, true} {
 		name := "down"
@@ -59,5 +66,25 @@ func TestGossipConfiguredContainerd(t *testing.T) {
 		req, err := CreateGossipRequestWithContainerd("machine", nil, cfg)
 		require.NoError(t, err)
 		require.Equal(t, "containerd://2.0.0", req.MachineInfo.ContainerRuntimeVersion)
+	})
+}
+
+func TestGossipZeroContainerdConfig(t *testing.T) {
+	mockey.PatchConvey("zero configuration uses default machine info", t, func() {
+		instance := &mockNVMLInstance{}
+		info := &apiv1.MachineInfo{Hostname: "test-host"}
+		called := false
+		mockey.Mock(GetMachineInfo).To(func(got nvidianvml.Instance) (*apiv1.MachineInfo, error) {
+			require.Same(t, instance, got)
+			called = true
+			return info, nil
+		}).Build()
+
+		req, err := CreateGossipRequestWithContainerd("test-machine-id", instance, configcommon.ContainerdConfig{})
+		require.NoError(t, err)
+		require.True(t, called)
+		require.NotNil(t, req)
+		require.Equal(t, "test-machine-id", req.MachineID)
+		require.Same(t, info, req.MachineInfo)
 	})
 }

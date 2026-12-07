@@ -2,7 +2,10 @@ package kmsg
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,6 +13,16 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+func TestReadAll_MissingKmsgFile(t *testing.T) {
+	originalPath := kmsgFilePath
+	t.Cleanup(func() { kmsgFilePath = originalPath })
+	kmsgFilePath = filepath.Join(t.TempDir(), "missing-kmsg")
+
+	msgs, err := ReadAll(context.Background())
+	require.Nil(t, msgs)
+	require.True(t, errors.Is(err, os.ErrNotExist), "expected file-not-exist error, got %v", err)
+}
 
 func Test_parseLineWithTestData(t *testing.T) {
 	bootTime := time.Unix(0xb100, 0x5ea1).Round(time.Microsecond)

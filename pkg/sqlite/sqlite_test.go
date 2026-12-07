@@ -2,6 +2,11 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -151,6 +156,115 @@ func TestReadDBSize(t *testing.T) {
 			t.Error("expected error with canceled context")
 		}
 	})
+}
+
+type sizeQueryStep struct {
+	query string
+	value *int64
+	err   error
+}
+
+type sizeQueryConnector struct {
+	steps   []sizeQueryStep
+	queries []string
+}
+
+func (c *sizeQueryConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *sizeQueryConnector) Driver() driver.Driver                        { return sizeQueryDriver{} }
+func (c *sizeQueryConnector) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare not supported")
+}
+func (c *sizeQueryConnector) Close() error { return nil }
+func (c *sizeQueryConnector) Begin() (driver.Tx, error) {
+	return nil, errors.New("begin not supported")
+}
+func (c *sizeQueryConnector) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.queries = append(c.queries, query)
+	if len(c.steps) == 0 {
+		return nil, fmt.Errorf("unexpected query %q", query)
+	}
+	step := c.steps[0]
+	c.steps = c.steps[1:]
+	if query != step.query {
+		return nil, fmt.Errorf("query = %q, want %q", query, step.query)
+	}
+	if step.err != nil {
+		return nil, step.err
+	}
+	return &sizeQueryRows{value: step.value}, nil
+}
+
+type sizeQueryDriver struct{}
+
+func (sizeQueryDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("use connector")
+}
+
+type sizeQueryRows struct{ value *int64 }
+
+func (*sizeQueryRows) Columns() []string { return []string{"value"} }
+func (*sizeQueryRows) Close() error      { return nil }
+func (r *sizeQueryRows) Next(dest []driver.Value) error {
+	if r.value == nil {
+		return io.EOF
+	}
+	dest[0] = *r.value
+	r.value = nil
+	return nil
+}
+
+func TestReadDBSizeQueryResults(t *testing.T) {
+	pageCount := int64(3)
+	pageSizeErr := errors.New("page size query failed")
+	tests := []struct {
+		name        string
+		steps       []sizeQueryStep
+		wantQueries []string
+		wantError   string
+		wantErrIs   error
+	}{
+		{
+			name:        "page count has no rows",
+			steps:       []sizeQueryStep{{query: "PRAGMA page_count"}},
+			wantQueries: []string{"PRAGMA page_count"},
+			wantError:   "no page count",
+		},
+		{
+			name: "page size has no rows",
+			steps: []sizeQueryStep{
+				{query: "PRAGMA page_count", value: &pageCount},
+				{query: "PRAGMA page_size"},
+			},
+			wantQueries: []string{"PRAGMA page_count", "PRAGMA page_size"},
+			wantError:   "no page size",
+		},
+		{
+			name: "page size query fails",
+			steps: []sizeQueryStep{
+				{query: "PRAGMA page_count", value: &pageCount},
+				{query: "PRAGMA page_size", err: pageSizeErr},
+			},
+			wantQueries: []string{"PRAGMA page_count", "PRAGMA page_size"},
+			wantErrIs:   pageSizeErr,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			connector := &sizeQueryConnector{steps: tt.steps}
+			db := sql.OpenDB(connector)
+			t.Cleanup(func() { _ = db.Close() })
+
+			size, err := ReadDBSize(context.Background(), db)
+			assert.Zero(t, size)
+			if tt.wantErrIs != nil {
+				assert.ErrorIs(t, err, tt.wantErrIs)
+			} else {
+				assert.EqualError(t, err, tt.wantError)
+			}
+			assert.Equal(t, tt.wantQueries, connector.queries)
+			assert.Empty(t, connector.steps)
+		})
+	}
 }
 
 func TestCompact(t *testing.T) {

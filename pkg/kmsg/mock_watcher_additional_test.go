@@ -28,6 +28,17 @@ func (r rawConnControlError) Write(func(uintptr) bool) error {
 	return nil
 }
 
+type rawConnReadError struct {
+	err error
+}
+
+func (r rawConnReadError) Control(f func(uintptr)) error {
+	f(0)
+	return nil
+}
+func (r rawConnReadError) Read(func(uintptr) bool) error  { return r.err }
+func (r rawConnReadError) Write(func(uintptr) bool) error { return nil }
+
 func TestNewWatcher_Success_WithMockey(t *testing.T) {
 	mockey.PatchConvey("NewWatcher succeeds and closes", t, func() {
 		tmp, err := os.CreateTemp("", "kmsg")
@@ -125,6 +136,28 @@ func TestReadAll_ControlError_WithMockey(t *testing.T) {
 	})
 }
 
+func TestReadAll_RawConnReadError_WithMockey(t *testing.T) {
+	mockey.PatchConvey("readAll returns error when RawConn.Read fails", t, func() {
+		tmp, err := os.CreateTemp("", "kmsg")
+		require.NoError(t, err)
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}()
+
+		readErr := errors.New("raw connection read failed")
+		mockey.Mock((*os.File).SyscallConn).To(func(f *os.File) (syscall.RawConn, error) {
+			return rawConnReadError{err: readErr}, nil
+		}).Build()
+		mockey.Mock(syscall.SetNonblock).Return(nil).Build()
+
+		msgs, err := readAll(tmp, time.Unix(0, 0), nil)
+		require.Nil(t, msgs)
+		require.ErrorIs(t, err, readErr)
+		require.ErrorContains(t, err, "unexpected kmsg reading error")
+	})
+}
+
 func TestReadAll_SetNonblockError_WithMockey(t *testing.T) {
 	mockey.PatchConvey("readAll returns error when SetNonblock fails", t, func() {
 		tmp, err := os.CreateTemp("", "kmsg")
@@ -176,6 +209,43 @@ func TestReadAll_SuccessWithDeduper_WithMockey(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, msgs, 1)
 		require.Equal(t, "dup-message", msgs[0].Message)
+	})
+}
+
+func TestReadAll_EPIPEContinuation_WithMockey(t *testing.T) {
+	mockey.PatchConvey("readAll continues after EPIPE", t, func() {
+		tmp, err := os.CreateTemp("", "kmsg")
+		require.NoError(t, err)
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}()
+
+		mockey.Mock(syscall.SetNonblock).Return(nil).Build()
+
+		var calls int32
+		mockey.Mock(syscall.Read).To(func(fd int, p []byte) (int, error) {
+			switch atomic.AddInt32(&calls, 1) {
+			case 1:
+				return 0, syscall.EPIPE
+			case 2:
+				line := []byte("6,1,100,-;hello")
+				copy(p, line)
+				return len(line), nil
+			default:
+				return 0, syscall.EAGAIN
+			}
+		}).Build()
+
+		bootTime := time.Unix(0, 0)
+		msgs, err := readAll(tmp, bootTime, nil)
+		require.NoError(t, err)
+		require.Equal(t, int32(3), atomic.LoadInt32(&calls))
+		require.Len(t, msgs, 1)
+		require.Equal(t, 6, msgs[0].Priority)
+		require.Equal(t, 1, msgs[0].SequenceNumber)
+		require.Equal(t, "hello", msgs[0].Message)
+		require.Equal(t, metav1.NewTime(bootTime.Add(100*time.Microsecond)), msgs[0].Timestamp)
 	})
 }
 

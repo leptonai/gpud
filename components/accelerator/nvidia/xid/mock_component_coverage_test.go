@@ -69,6 +69,127 @@ func (s *stubEventBucket) Purge(_ context.Context, _ int64) (int, error) {
 }
 func (s *stubEventBucket) Close() {}
 
+type retryEventBucket struct {
+	*stubEventBucket
+	firstErr error
+	getCalls int
+}
+
+type refreshErrorBucket struct {
+	eventstore.Bucket
+	reads   chan struct{}
+	inserts chan eventstore.Event
+}
+
+func (b *refreshErrorBucket) Get(_ context.Context, _ time.Time) (eventstore.Events, error) {
+	select {
+	case b.reads <- struct{}{}:
+	default:
+	}
+	return nil, errors.New("refresh read failed")
+}
+
+func (b *refreshErrorBucket) Insert(ctx context.Context, event eventstore.Event) error {
+	if err := b.Bucket.Insert(ctx, event); err != nil {
+		return err
+	}
+	select {
+	case b.inserts <- event:
+	default:
+	}
+	return nil
+}
+
+func TestStartContinuesAfterStateRefreshError(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		period           time.Duration
+		triggerWithEvent bool
+	}{
+		{name: "ticker refresh", period: 10 * time.Millisecond},
+		{name: "extra event refresh", period: time.Hour, triggerWithEvent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestComponentWithNVSentinel(t, nil)
+			underlying := c.eventBucket
+			bucket := &refreshErrorBucket{
+				Bucket:  underlying,
+				reads:   make(chan struct{}, 1),
+				inserts: make(chan eventstore.Event, 2),
+			}
+			c.eventBucket = bucket
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				c.start(nil, tc.period)
+			}()
+			t.Cleanup(func() {
+				c.cancel()
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("event loop did not stop")
+				}
+			})
+
+			sendEvent := func(event eventstore.Event) {
+				t.Helper()
+				select {
+				case c.extraEventCh <- pendingEvent{event: &event}:
+				case <-done:
+					t.Fatalf("event loop stopped before accepting %q", event.Name)
+				case <-time.After(5 * time.Second):
+					t.Fatalf("timed out sending event %q", event.Name)
+				}
+			}
+
+			now := time.Now().UTC()
+			if tc.triggerWithEvent {
+				first := eventstore.Event{Time: now, Name: "refresh-trigger", Message: "first event"}
+				sendEvent(first)
+				select {
+				case inserted := <-bucket.inserts:
+					require.Equal(t, first.Name, inserted.Name)
+				case <-time.After(5 * time.Second):
+					t.Fatal("first event was not inserted")
+				}
+			}
+			select {
+			case <-bucket.reads:
+			case <-time.After(5 * time.Second):
+				t.Fatal("state refresh did not read the bucket")
+			}
+
+			sentinel := eventstore.Event{Time: now, Name: "after-refresh-error", Message: "later event"}
+			sendEvent(sentinel)
+			select {
+			case inserted := <-bucket.inserts:
+				require.Equal(t, sentinel.Name, inserted.Name)
+				require.Equal(t, sentinel.Message, inserted.Message)
+			case <-time.After(5 * time.Second):
+				t.Fatal("later event was not inserted after the refresh error")
+			}
+			events, err := underlying.Get(context.Background(), now.Add(-time.Hour))
+			require.NoError(t, err)
+			found := false
+			for _, event := range events {
+				if event.Name == sentinel.Name && event.Message == sentinel.Message {
+					found = true
+				}
+			}
+			assert.True(t, found, "later event must be persisted")
+		})
+	}
+}
+
+func (s *retryEventBucket) Get(ctx context.Context, since time.Time) (eventstore.Events, error) {
+	s.getCalls++
+	if s.getCalls == 1 {
+		return nil, s.firstErr
+	}
+	return s.stubEventBucket.Get(ctx, since)
+}
+
 type stubEventStore struct {
 	bucket eventstore.Bucket
 	err    error
@@ -389,6 +510,27 @@ func TestStart_RetryContextDoneBranch_WithMockey(t *testing.T) {
 	})
 }
 
+func TestStart_RetriesBucketReadFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	readErr := errors.New("transient bucket read failure")
+	watchErr := errors.New("watch failed after retry")
+	bucket := &retryEventBucket{stubEventBucket: &stubEventBucket{}, firstErr: readErr}
+	c := &component{
+		ctx:              ctx,
+		eventBucket:      bucket,
+		rebootEventStore: &stubRebootStore{},
+		getTimeNowFunc:   time.Now,
+		kmsgWatcher:      &stubWatcher{watchErr: watchErr},
+	}
+
+	err := c.Start()
+	require.ErrorIs(t, err, watchErr)
+	assert.NotErrorIs(t, err, readErr)
+	assert.Equal(t, 2, bucket.getCalls)
+}
+
 func TestStart_KmsgEventBranches_WithMockey(t *testing.T) {
 	run := func(t *testing.T, c *component, msg kmsg.Message) {
 		t.Helper()
@@ -491,6 +633,15 @@ func TestNew_ReadAllKmsgSetOnLinuxRoot_WithMockey(t *testing.T) {
 
 	mockey.PatchConvey("new sets readAllKmsg when running as root on linux", t, func() {
 		mockey.Mock(os.Geteuid).To(func() int { return 0 }).Build()
+		wantMessages := []kmsg.Message{{Message: "distinctive kernel message"}}
+		wantErr := errors.New("reader failed")
+		var gotCtx context.Context
+		var gotOptions []kmsg.OpOption
+		mockey.Mock(kmsg.ReadAllWithOptions).To(func(ctx context.Context, opts ...kmsg.OpOption) ([]kmsg.Message, error) {
+			gotCtx = ctx
+			gotOptions = opts
+			return wantMessages, wantErr
+		}).Build()
 
 		comp, err := New(&components.GPUdInstance{
 			RootCtx: ctx,
@@ -499,7 +650,12 @@ func TestNew_ReadAllKmsgSetOnLinuxRoot_WithMockey(t *testing.T) {
 		require.NotNil(t, comp)
 
 		c := mustComponent(t, comp)
+		defer func() { assert.NoError(t, c.Close()) }()
 		require.NotNil(t, c.readAllKmsg)
-		_ = c.Close()
+		messages, readErr := c.readAllKmsg(ctx)
+		assert.Same(t, ctx, gotCtx)
+		assert.Len(t, gotOptions, 1)
+		assert.Equal(t, wantMessages, messages)
+		assert.Same(t, wantErr, readErr)
 	})
 }

@@ -468,6 +468,20 @@ func TestFabricStateReportRenderTable(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("multiple entries are separated", func(t *testing.T) {
+		t.Parallel()
+		entries := []devwrap.FabricStateEntry{
+			{GPUUUID: "GPU-0", State: "Completed", Status: "Success"},
+			{GPUUUID: "GPU-1", State: "Completed", Status: "Success"},
+		}
+		var first, second, actual bytes.Buffer
+		entries[0].RenderTable(&first)
+		entries[1].RenderTable(&second)
+		report := fabricStateReport{Entries: entries, Healthy: true}
+		report.RenderTable(&actual)
+		assert.Equal(t, first.String()+"\n"+second.String()+"\nOverall Status: HEALTHY\n", actual.String())
+	})
 }
 
 // mockFabricStateDevice implements GetFabricState() for testing

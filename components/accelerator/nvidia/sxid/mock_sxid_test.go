@@ -113,6 +113,45 @@ func (m *mockRebootEventStoreSXID) RecordReboot(ctx context.Context) error {
 	return nil
 }
 
+func TestSXIDComponent_SetHealthyErrors(t *testing.T) {
+	purgeErr := errors.New("purge failed")
+	getErr := errors.New("event read failed")
+	now := time.Date(2025, time.January, 1, 0, 0, 0, 0, time.UTC)
+	initialState := apiv1.HealthState{
+		Name:   StateNameErrorSXid,
+		Health: apiv1.HealthStateTypeUnhealthy,
+		Reason: "existing SXID error",
+	}
+
+	tests := []struct {
+		name        string
+		purgeErr    error
+		wantErr     error
+		wantContext string
+	}{
+		{name: "purge fails", purgeErr: purgeErr, wantErr: purgeErr},
+		{name: "state refresh fails", wantErr: getErr, wantContext: "failed to get all events"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &component{
+				ctx:              context.Background(),
+				getTimeNowFunc:   func() time.Time { return now },
+				rebootEventStore: &mockRebootEventStoreSXID{},
+				eventBucket:      &mockEventBucketSXID{purgeErr: tt.purgeErr, getError: getErr},
+				currState:        initialState,
+			}
+
+			err := c.SetHealthy()
+			require.ErrorIs(t, err, tt.wantErr)
+			if tt.wantContext != "" {
+				assert.ErrorContains(t, err, tt.wantContext)
+			}
+			assert.Equal(t, initialState, c.currState)
+		})
+	}
+}
+
 // mockKmsgWatcherSXID implements kmsg.Watcher for testing
 type mockKmsgWatcherSXID struct {
 	watchCh    chan kmsg.Message

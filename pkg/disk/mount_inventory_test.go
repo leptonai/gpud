@@ -18,6 +18,35 @@ func diskCommandFixture(t *testing.T, body string) string {
 	return "sh '" + path + "'"
 }
 
+func TestMountInventoryDefaultFindmnt(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+[ "$*" = "$EXPECTED_ARGS" ] || exit 9
+printf '%s\n' '{"filesystems":[{"source":"/dev/root","fstype":"ext4","target":"/"}]}'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "findmnt"), []byte(script), 0700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	t.Setenv("EXPECTED_ARGS", "--kernel --list --json --nocanonicalize --nofsroot --output SOURCE,FSTYPE,TARGET")
+	parts, err := GetMounts(context.Background())
+	require.NoError(t, err)
+	require.Len(t, parts, 1)
+	assert.Equal(t, "/dev/root", parts[0].Device)
+	assert.Equal(t, "ext4", parts[0].Fstype)
+	assert.Equal(t, "/", parts[0].MountPoint)
+	assert.True(t, parts[0].Mounted)
+	assert.Nil(t, parts[0].Usage)
+
+	t.Setenv("EXPECTED_ARGS", "--kernel --list --json --nofsroot --output SOURCE,FSTYPE,TARGET --target /")
+	source, err := FindMountSource(context.Background(), "/", "")
+	require.NoError(t, err)
+	assert.Equal(t, "/dev/root", source)
+
+	source, err = FindMountSource(context.Background(), "", "")
+	assert.Empty(t, source)
+	require.EqualError(t, err, "empty mount target")
+}
+
 func TestGetMountsDoesNotProbeFilesystems(t *testing.T) {
 	command := diskCommandFixture(t, `
 [ "$*" = '--kernel --list --json --nocanonicalize --nofsroot --output SOURCE,FSTYPE,TARGET' ] || exit 9

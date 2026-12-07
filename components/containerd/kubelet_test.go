@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
@@ -884,6 +885,26 @@ func TestListPodsUsingDiscoveredKubeletIdentity_NotFound(t *testing.T) {
 	_, err := listPodsUsingDiscoveredKubeletIdentity(ctx)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errKubeletIdentityNotFound)
+}
+
+func TestListPodsFromKubeletAPI_MalformedPodList(t *testing.T) {
+	t.Parallel()
+
+	pki := newTestPKI(t, nil, []net.IP{net.ParseIP("127.0.0.1")}, "system:node:test-node")
+	srv := newTestAPIServer(t, pki, true, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/v1/pods", r.URL.Path)
+		assert.Equal(t, "spec.nodeName=test-node", r.URL.Query().Get("fieldSelector"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not a json"))
+	})
+	cfg := newTestKubeletAPIConfig(t, pki, srv.URL, "")
+
+	pods, err := listPodsFromKubeletAPI(t.Context(), cfg, 5*time.Second)
+	require.Error(t, err)
+	var syntaxErr *json.SyntaxError
+	assert.ErrorAs(t, err, &syntaxErr)
+	assert.Nil(t, pods)
 }
 
 func TestListPodsFromKubeletAPI_StatusErrors(t *testing.T) {

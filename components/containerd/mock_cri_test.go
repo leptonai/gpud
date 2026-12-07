@@ -249,6 +249,35 @@ func TestGetVersionFromCli_WithMockey(t *testing.T) {
 	})
 }
 
+func TestGetVersionFromCliErrors(t *testing.T) {
+	mockey.PatchConvey("lookup failure", t, func() {
+		lookupErr := errors.New("containerd lookup failed")
+		mockey.Mock(locateContainerd).To(func(_ string) (string, error) {
+			return "", lookupErr
+		}).Build()
+
+		version, err := GetVersionFromCli(context.Background())
+		assert.Empty(t, version)
+		assert.ErrorIs(t, err, lookupErr)
+	})
+
+	mockey.PatchConvey("command failure", t, func() {
+		commandErr := errors.New("containerd command failed")
+		mockey.Mock(locateContainerd).To(func(_ string) (string, error) {
+			return "/usr/bin/containerd", nil
+		}).Build()
+		mockey.Mock((*exec.Cmd).Output).To(func(cmd *exec.Cmd) ([]byte, error) {
+			assert.Equal(t, "/usr/bin/containerd", cmd.Path)
+			assert.Equal(t, []string{"/usr/bin/containerd", "--version"}, cmd.Args)
+			return nil, commandErr
+		}).Build()
+
+		version, err := GetVersionFromCli(context.Background())
+		assert.Empty(t, version)
+		assert.ErrorIs(t, err, commandErr)
+	})
+}
+
 func TestComponentMethods(t *testing.T) {
 	comp := &component{}
 	assert.True(t, comp.IsSupported())
@@ -278,6 +307,17 @@ func TestConnectAndCreateClientWithFakeRuntimeServer(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, runtimeClient)
 	require.NotNil(t, imageClient)
+}
+
+func TestDiagnoseDialErrorReachableSocket(t *testing.T) {
+	endpoint, cleanup := startFakeRuntimeServer(t, &fakeRuntimeServer{})
+	defer cleanup()
+
+	socketPath, err := parseUnixEndpoint(endpoint)
+	require.NoError(t, err)
+
+	dialErr := fmt.Errorf("dial timed out: %w", context.DeadlineExceeded)
+	assert.Same(t, dialErr, diagnoseDialError(socketPath, dialErr))
 }
 
 func TestConnectSurfacesPermissionDeniedErrorWithMockey(t *testing.T) {
@@ -352,6 +392,27 @@ func TestCreateClientVersionAndStatusErrors(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErr)
 		})
 	}
+}
+
+func TestVersionErrorPropagatesToCallers(t *testing.T) {
+	srv := &fakeRuntimeServer{versionErr: status.Error(codes.Unavailable, "version unavailable")}
+	endpoint, cleanup := startFakeRuntimeServer(t, srv)
+	t.Cleanup(cleanup)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	version, err := GetVersion(ctx, endpoint)
+	require.Error(t, err)
+	assert.Empty(t, version)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.ErrorContains(t, err, "version unavailable")
+
+	pods, err := ListAllSandboxes(ctx, endpoint)
+	require.Error(t, err)
+	assert.Nil(t, pods)
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.ErrorContains(t, err, "version unavailable")
 }
 
 func TestGetVersion_UnimplementedFallbackWithMockey(t *testing.T) {

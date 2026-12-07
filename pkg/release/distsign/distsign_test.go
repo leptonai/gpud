@@ -7,16 +7,159 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
 	"golang.org/x/crypto/blake2s"
 )
+
+func TestDownloadTruncatedSigningKeySignature(t *testing.T) {
+	srv := newTestServer(t)
+	wrapper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/distsign.pub.sig" {
+			w.Header().Set("Content-Length", strconv.Itoa(ed25519.SignatureSize))
+			_, _ = w.Write([]byte("short"))
+			return
+		}
+		srv.ServeHTTP(w, r)
+	}))
+	defer wrapper.Close()
+
+	c := srv.client(t)
+	var err error
+	c.pkgsAddr, err = url.Parse(wrapper.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(t.TempDir(), "hello")
+	err = c.Download(context.Background(), "hello", dst)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("Download error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	for _, path := range []string{dst, dst + ".unverified"} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %q error = %v, want file not to exist", path, err)
+		}
+	}
+}
+
+func TestPackageSignatureFetchTruncated(t *testing.T) {
+	tests := []struct {
+		name     string
+		initial  []byte
+		download bool
+	}{
+		{name: "download", initial: []byte("sentinel"), download: true},
+		{name: "validate local binary", initial: []byte("world")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			srv.addSigned("hello", []byte("world"))
+			wrapper := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/hello.sig" {
+					w.Header().Set("Content-Length", strconv.Itoa(ed25519.SignatureSize))
+					_, _ = w.Write([]byte("short"))
+					return
+				}
+				srv.ServeHTTP(w, r)
+			}))
+			defer wrapper.Close()
+			c := srv.client(t)
+			var err error
+			c.pkgsAddr, err = url.Parse(wrapper.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			dst := filepath.Join(t.TempDir(), "hello")
+			if err := os.WriteFile(dst, tt.initial, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tt.download {
+				err = c.Download(context.Background(), "hello", dst)
+			} else {
+				err = c.ValidateLocalBinary("hello", dst)
+			}
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("operation error = %v, want %v", err, io.ErrUnexpectedEOF)
+			}
+			got, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, tt.initial) {
+				t.Errorf("file contents = %q, want %q", got, tt.initial)
+			}
+			if tt.download {
+				if _, err := os.Stat(dst + ".unverified"); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unverified file stat error = %v, want file not to exist", err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateLocalBinaryMissingFile(t *testing.T) {
+	srv := newTestServer(t)
+	c := srv.client(t)
+	path := filepath.Join(t.TempDir(), "missing")
+
+	err := c.ValidateLocalBinary("hello", path)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ValidateLocalBinary error = %v, want file not found", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != path {
+		t.Fatalf("ValidateLocalBinary error = %v, want PathError for %q", err, path)
+	}
+}
+
+func TestValidateLocalBinaryDirectoryReadError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("directory read behavior is specific to Linux")
+	}
+
+	srv := newTestServer(t)
+	c := srv.client(t)
+	path := t.TempDir()
+
+	err := c.ValidateLocalBinary("hello", path)
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Op != "read" || pathErr.Path != path {
+		t.Fatalf("ValidateLocalBinary error = %v, want read PathError for %q", err, path)
+	}
+}
+
+func TestDownloadRejectsAuthenticatedMalformedSigningKeyBundle(t *testing.T) {
+	srv := newTestServer(t)
+	c := srv.client(t)
+
+	// An empty bundle is invalid but can still have a valid root signature.
+	bundle := []byte{}
+	srv.add("distsign.pub", bundle)
+	srv.add("distsign.pub.sig", ed25519.Sign(srv.roots[0].k, bundle))
+
+	dst := filepath.Join(t.TempDir(), "hello")
+	err := c.Download(context.Background(), "hello", dst)
+	if err == nil || !strings.Contains(err.Error(), "cannot parse signing key bundle") || !strings.Contains(err.Error(), "no signing keys found in the bundle") {
+		t.Fatalf("Download error = %v, want signing key bundle parse error for missing keys", err)
+	}
+	for _, path := range []string{dst, dst + ".unverified"} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("Stat(%q) error = %v, want file not to exist", path, err)
+		}
+	}
+}
 
 func TestDownload(t *testing.T) {
 	srv := newTestServer(t)
@@ -116,6 +259,146 @@ func TestDownload(t *testing.T) {
 				t.Errorf("Download(%q): got %q, want %q", tt.src, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestDownloadRenameFailure(t *testing.T) {
+	srv := newTestServer(t)
+	c := srv.client(t)
+	want := []byte("world")
+	srv.addSigned("hello", want)
+
+	dst := filepath.Join(t.TempDir(), "destination")
+	if err := os.Mkdir(dst, 0755); err != nil {
+		t.Fatal(err)
+	}
+	err := c.Download(context.Background(), "hello", dst)
+	if err == nil || !strings.Contains(err.Error(), "failed to move") {
+		t.Fatalf("Download error = %v, want failed to move", err)
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("destination %q is not a directory", dst)
+	}
+	got, err := os.ReadFile(dst + ".unverified")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("unverified file = %q, want %q", got, want)
+	}
+}
+
+func TestDownloadResponseErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		headLength string
+		getStatus  int
+		missingDir bool
+		limit      int64
+		wantErr    string
+		wantGET    bool
+		wantFile   string
+	}{
+		{name: "empty HEAD response", headLength: "0", limit: 5, wantErr: "unexpected Content-Length 0"},
+		{name: "GET failure", headLength: "5", getStatus: http.StatusInternalServerError, limit: 5, wantErr: "500 Internal Server Error", wantGET: true},
+		{name: "missing destination directory", headLength: "5", missingDir: true, limit: 5, wantGET: true},
+		{name: "download exceeds limit", headLength: "5", limit: 3, wantErr: "downloaded 3, want 5", wantGET: true, wantFile: "wor"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			getRequests := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method {
+				case http.MethodHead:
+					w.Header().Set("Content-Length", tt.headLength)
+				case http.MethodGet:
+					getRequests <- struct{}{}
+					if tt.getStatus != 0 {
+						w.WriteHeader(tt.getStatus)
+						return
+					}
+					_, _ = w.Write([]byte("world"))
+				default:
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				}
+			}))
+			defer srv.Close()
+
+			dst := filepath.Join(t.TempDir(), "package")
+			if tt.missingDir {
+				dst = filepath.Join(filepath.Dir(dst), "missing", "package")
+			}
+			c := &Client{logf: t.Logf}
+			_, _, err := c.download(context.Background(), srv.URL, dst, tt.limit)
+			if err == nil {
+				t.Fatal("download succeeded, want an error")
+			}
+			if tt.missingDir {
+				if !os.IsNotExist(err) {
+					t.Fatalf("download error = %v, want missing destination directory", err)
+				}
+			} else if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("download error = %v, want %q", err, tt.wantErr)
+			}
+
+			gotGET := false
+			select {
+			case <-getRequests:
+				gotGET = true
+			default:
+			}
+			if gotGET != tt.wantGET {
+				t.Errorf("GET requested = %v, want %v", gotGET, tt.wantGET)
+			}
+			got, err := os.ReadFile(dst)
+			if tt.wantFile == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("destination read error = %v, want file not found", err)
+				}
+			} else if err != nil || string(got) != tt.wantFile {
+				t.Fatalf("destination = %q, error = %v, want %q", got, err, tt.wantFile)
+			}
+		})
+	}
+}
+
+func TestDownloadTruncatedBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			w.Header().Set("Content-Length", "5")
+		case http.MethodGet:
+			w.Header().Set("Content-Length", "5")
+			_, _ = w.Write([]byte("wor"))
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	dst := filepath.Join(t.TempDir(), "package")
+	c := &Client{logf: t.Logf}
+	hash, n, err := c.download(context.Background(), srv.URL, dst, 5)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("download error = %v, want %v", err, io.ErrUnexpectedEOF)
+	}
+	if hash != nil {
+		t.Errorf("hash = %x, want nil", hash)
+	}
+	if n != 3 {
+		t.Errorf("downloaded bytes = %d, want 3", n)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "wor" {
+		t.Errorf("destination = %q, want %q", got, "wor")
 	}
 }
 

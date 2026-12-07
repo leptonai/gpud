@@ -1,6 +1,8 @@
 package file
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,4 +14,10 @@ func TestLocateExecutable(t *testing.T) {
 	require.NoError(t, err, "LocateExecutable() should not fail")
 	assert.NotEmpty(t, execPath, "executable path should not be empty")
 	t.Logf("found executable %q", execPath)
+}
+
+func TestCheckExecutable_MissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing")
+	err := CheckExecutable(path)
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }

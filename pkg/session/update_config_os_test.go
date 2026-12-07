@@ -138,6 +138,24 @@ func TestProcessUpdateConfig_OSFallbackRestoresStartupThresholds(t *testing.T) {
 		assert.Equal(t, startup.NameRegexes, captured.NameRegexes)
 	})
 
+	t.Run("fallback setter error does not surface in response", func(t *testing.T) {
+		var captured []componentsos.BlockedProcessThresholds
+		setterErr := errors.New("failed to restore startup thresholds")
+		s := &Session{
+			setDefaultOSBlockedProcessThresholdsFunc: func(thresholds componentsos.BlockedProcessThresholds) error {
+				captured = append(captured, thresholds)
+				return setterErr
+			},
+		}
+
+		resp := &Response{}
+		s.processUpdateConfig(map[string]string{"unsupported-component": "{}"}, resp)
+
+		require.Len(t, captured, 1)
+		assert.Equal(t, startup, captured[0])
+		assert.Empty(t, resp.Error)
+	})
+
 	t.Run("config with os does not trigger fallback", func(t *testing.T) {
 		var captured []componentsos.BlockedProcessThresholds
 		s := &Session{

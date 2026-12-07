@@ -253,6 +253,109 @@ func TestInsertWithMinimumInterval(t *testing.T) {
 	assert.Equal(t, 2, count, "Should have 2 records after interval passed")
 }
 
+func TestInsertRollsBackOnPortError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	defer cancel()
+
+	store, err := New(ctx, dbRW, dbRO)
+	require.NoError(t, err)
+	s, ok := store.(*ibPortsStore)
+	require.True(t, ok)
+
+	//nolint:gosec // defaultHistoryTable is a test-controlled identifier.
+	trigger := fmt.Sprintf(`CREATE TRIGGER fail_second_port BEFORE INSERT ON %s
+		WHEN NEW.device = 'mlx5_1'
+		BEGIN SELECT RAISE(ABORT, 'second port rejected'); END`, defaultHistoryTable)
+	_, err = dbRW.ExecContext(ctx, trigger)
+	require.NoError(t, err)
+
+	eventTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+	ports := []types.IBPort{
+		{Device: "mlx5_0", Port: 1, LinkLayer: "Infiniband", State: "Active", PhysicalState: "LinkUp", RateGBSec: 400},
+		{Device: "mlx5_1", Port: 2, LinkLayer: "Infiniband", State: "Active", PhysicalState: "LinkUp", RateGBSec: 400},
+	}
+	err = store.Insert(eventTime, ports)
+	require.ErrorContains(t, err, "second port rejected")
+
+	//nolint:gosec // defaultHistoryTable is a test-controlled identifier.
+	query := fmt.Sprintf(`SELECT COUNT(*) FROM %s`, defaultHistoryTable)
+	var count int
+	require.NoError(t, dbRO.QueryRowContext(ctx, query).Scan(&count))
+	assert.Zero(t, count)
+	assert.True(t, s.getLastInsertTimestamp().IsZero())
+	assert.Empty(t, s.getAllDeviceValues())
+	assert.Empty(t, s.getAllPortValues())
+}
+
+func TestInsertPrepareAndCommitErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		setupSQL  []string
+		wantError string
+		checkRows bool
+	}{
+		{
+			name:      "prepare missing history table",
+			setupSQL:  []string{fmt.Sprintf("DROP TABLE %s", defaultHistoryTable)},
+			wantError: "no such table",
+		},
+		{
+			name: "commit deferred foreign key violation",
+			setupSQL: []string{
+				"PRAGMA foreign_keys = ON",
+				"CREATE TABLE insert_test_parent (id INTEGER PRIMARY KEY)",
+				"CREATE TABLE insert_test_child (parent_id INTEGER REFERENCES insert_test_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+				fmt.Sprintf(`CREATE TRIGGER insert_test_deferred_fk AFTER INSERT ON %s
+					BEGIN INSERT INTO insert_test_child (parent_id) VALUES (1); END`, defaultHistoryTable),
+			},
+			wantError: "FOREIGN KEY constraint failed",
+			checkRows: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			defer cleanup()
+			defer cancel()
+
+			store, err := New(ctx, dbRW, dbRO)
+			require.NoError(t, err)
+			s, ok := store.(*ibPortsStore)
+			require.True(t, ok)
+
+			for _, query := range tt.setupSQL {
+				_, err = dbRW.ExecContext(ctx, query)
+				require.NoError(t, err)
+			}
+			if tt.checkRows {
+				var enabled int
+				require.NoError(t, dbRW.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&enabled))
+				require.Equal(t, 1, enabled)
+			}
+
+			eventTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+			ports := []types.IBPort{{Device: "mlx5_0", Port: 1, LinkLayer: "Infiniband", State: "Active", PhysicalState: "LinkUp", RateGBSec: 400}}
+			err = store.Insert(eventTime, ports)
+			require.ErrorContains(t, err, tt.wantError)
+
+			if tt.checkRows {
+				//nolint:gosec // defaultHistoryTable is a test-controlled identifier.
+				query := fmt.Sprintf("SELECT COUNT(*) FROM %s", defaultHistoryTable)
+				var count int
+				require.NoError(t, dbRO.QueryRowContext(ctx, query).Scan(&count))
+				assert.Zero(t, count)
+			}
+			assert.True(t, s.getLastInsertTimestamp().IsZero())
+			assert.Empty(t, s.getAllDeviceValues())
+			assert.Empty(t, s.getAllPortValues())
+		})
+	}
+}
+
 func TestInsertWithDatabaseError(t *testing.T) {
 	ctx := context.Background()
 	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)

@@ -3,7 +3,9 @@ package tailscale
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/leptonai/gpud/components"
 	pkgfile "github.com/leptonai/gpud/pkg/file"
+	"github.com/leptonai/gpud/pkg/process"
 	"github.com/leptonai/gpud/pkg/systemd"
 )
 
@@ -27,6 +30,75 @@ func TestParseTailscaleVersion(t *testing.T) {
 func TestParseTailscaleVersionInvalid(t *testing.T) {
 	_, err := parseTailscaleVersion("no version here")
 	assert.Error(t, err)
+}
+
+func TestCheckTailscaleStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		commandBody string
+		wantState   string
+		wantErrors  []string
+	}{
+		{
+			name:        "running",
+			commandBody: `printf '%s\n' '{"BackendState":"Running"}'`,
+			wantState:   "Running",
+		},
+		{
+			name:        "invalid JSON",
+			commandBody: `printf '%s\n' 'not JSON'`,
+			wantErrors:  []string{"failed to parse tailscale status JSON"},
+		},
+		{
+			name:        "command failure",
+			commandBody: "printf '%s\\n' 'status unavailable'\nexit 1",
+			wantErrors:  []string{"tailscale status --json failed", "status unavailable"},
+		},
+		{
+			name:       "executable missing",
+			wantErrors: []string{`executable "tailscale" not found in PATH`},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("PATH", dir)
+			if tt.commandBody != "" {
+				script := "#!/bin/sh\n" +
+					"if [ \"$#\" -ne 2 ] || [ \"$1\" != status ] || [ \"$2\" != --json ]; then\n" +
+					"  printf '%s\\n' 'unexpected arguments' >&2\n  exit 2\nfi\n" + tt.commandBody + "\n"
+				if err := os.WriteFile(filepath.Join(dir, "tailscale"), []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			state, err := checkTailscaleStatus()
+			assert.Equal(t, tt.wantState, state)
+			if len(tt.wantErrors) == 0 {
+				assert.NoError(t, err)
+			} else if assert.Error(t, err) {
+				for _, want := range tt.wantErrors {
+					assert.Contains(t, err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckTailscaleStatus_ProcessCreationError(t *testing.T) {
+	mockey.PatchConvey("process creation failure", t, func() {
+		creationErr := errors.New("process creation failed")
+		mockey.Mock(pkgfile.LocateExecutable).Return("/usr/bin/tailscale", nil).Build()
+		mockey.Mock(process.New).Return(nil, creationErr).Build()
+
+		state, err := checkTailscaleStatus()
+		assert.Empty(t, state)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "failed to create tailscale status process")
+			assert.ErrorIs(t, err, creationErr)
+		}
+	})
 }
 
 func TestCheckTailscaleInstalled_Found(t *testing.T) {

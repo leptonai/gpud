@@ -53,6 +53,35 @@ func newLsblkProcessStub(stdout string) *lsblkProcessStub {
 	}
 }
 
+func TestRunDiskCommandOutputProcessFailures(t *testing.T) {
+	mockey.PatchConvey("process construction fails", t, func() {
+		wantErr := errors.New("construction failed")
+		mockey.Mock(process.New).To(func(opts ...process.OpOption) (process.Process, error) {
+			return nil, wantErr
+		}).Build()
+
+		stdout, diagnostics, err := runDiskCommandOutput(context.Background(), "echo disk")
+		assert.Empty(t, stdout)
+		assert.Empty(t, diagnostics)
+		assert.Same(t, wantErr, err)
+	})
+
+	mockey.PatchConvey("process startup fails", t, func() {
+		wantErr := errors.New("startup failed")
+		stub := newLsblkProcessStub("")
+		stub.startErr = wantErr
+		mockey.Mock(process.New).To(func(opts ...process.OpOption) (process.Process, error) {
+			return stub, nil
+		}).Build()
+
+		stdout, diagnostics, err := runDiskCommandOutput(context.Background(), "echo disk")
+		assert.Empty(t, stdout)
+		assert.Empty(t, diagnostics)
+		assert.Same(t, wantErr, err)
+		assert.True(t, stub.started)
+	})
+}
+
 func TestExecuteLsblkCommand_WithMockey(t *testing.T) {
 	mockey.PatchConvey("executeLsblkCommand returns process.New error", t, func() {
 		mockey.Mock(process.New).To(func(opts ...process.OpOption) (process.Process, error) {

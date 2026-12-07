@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/leptonai/gpud/components"
+	pkgconfigcommon "github.com/leptonai/gpud/pkg/config/common"
 )
 
 func TestOpApplyOpts(t *testing.T) {
@@ -335,4 +336,60 @@ func TestApplyOptsWithMultipleOptions(t *testing.T) {
 	assert.Equal(t, "https://api.example.com", op.SessionEndpoint)
 	assert.Equal(t, "/sys/class/infiniband", op.InfinibandClassRootDir)
 	assert.Equal(t, []string{"mlx5_0"}, op.ExcludedInfinibandDevices)
+}
+
+func TestApplyOptsCommandAndContainerdOverrides(t *testing.T) {
+	tests := []struct {
+		name                    string
+		findmnt                 string
+		lsblk                   string
+		blockdevUsage           string
+		containerdServiceActive string
+		containerd              pkgconfigcommon.ContainerdConfig
+	}{
+		{
+			name:                    "custom values",
+			findmnt:                 "custom-findmnt",
+			lsblk:                   "custom-lsblk",
+			blockdevUsage:           "custom-blockdev-usage",
+			containerdServiceActive: "custom-service-active",
+			containerd: pkgconfigcommon.ContainerdConfig{
+				Endpoint:          "unix:///run/custom/containerd.sock",
+				ConfigPath:        "/etc/custom/containerd.toml",
+				ServiceName:       "custom-containerd",
+				SystemctlCommands: "custom-systemctl",
+			},
+		},
+		{name: "clear existing values"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			op := &Op{
+				FindmntCommands:                 "previous-findmnt",
+				LsblkCommands:                   "previous-lsblk",
+				BlockdevUsageCommands:           "previous-blockdev-usage",
+				ContainerdServiceActiveCommands: "previous-service-active",
+				Containerd: pkgconfigcommon.ContainerdConfig{
+					Endpoint:          "unix:///run/previous/containerd.sock",
+					ConfigPath:        "/etc/previous/containerd.toml",
+					ServiceName:       "previous-containerd",
+					SystemctlCommands: "previous-systemctl",
+				},
+			}
+			err := op.ApplyOpts([]OpOption{
+				WithFindmntCommands(tt.findmnt),
+				WithLsblkCommands(tt.lsblk),
+				WithBlockdevUsageCommands(tt.blockdevUsage),
+				WithContainerdServiceActiveCommands(tt.containerdServiceActive),
+				WithContainerd(tt.containerd),
+			})
+			assert.NoError(t, err)
+			assert.Equal(t, tt.findmnt, op.FindmntCommands)
+			assert.Equal(t, tt.lsblk, op.LsblkCommands)
+			assert.Equal(t, tt.blockdevUsage, op.BlockdevUsageCommands)
+			assert.Equal(t, tt.containerdServiceActive, op.ContainerdServiceActiveCommands)
+			assert.Equal(t, tt.containerd, op.Containerd)
+		})
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
+	gpudnvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
@@ -740,6 +741,23 @@ func TestCheckOnce_NVMLNotLoaded(t *testing.T) {
 
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, data.health)
 	assert.Equal(t, "NVIDIA NVML library is not loaded", data.reason)
+}
+
+func TestCheckOnce_NVMLInitializationError(t *testing.T) {
+	component := &component{
+		ctx:            context.Background(),
+		getTimeNowFunc: time.Now,
+		nvmlInstance:   gpudnvml.NewErrored(errors.New("device handle unavailable")),
+	}
+
+	result := component.Check()
+	data, ok := result.(*checkResult)
+	require.True(t, ok)
+
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health)
+	assert.Equal(t, "NVML initialization error: device handle unavailable", data.reason)
+	require.NotNil(t, data.suggestedActions)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, data.suggestedActions.RepairActions)
 }
 
 func TestData_getLastHealthStates(t *testing.T) {

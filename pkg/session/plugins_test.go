@@ -206,6 +206,35 @@ func TestHandleGetPluginSpecsRequest(t *testing.T) {
 	registry.AssertExpectations(t)
 }
 
+type testPluginRegisteree struct {
+	*mockComponent
+	custom bool
+	spec   pkgcustomplugins.Spec
+}
+
+func (c *testPluginRegisteree) IsCustomPlugin() bool        { return c.custom }
+func (c *testPluginRegisteree) Spec() pkgcustomplugins.Spec { return c.spec }
+
+func TestProcessGetPluginSpecs_CustomPlugins(t *testing.T) {
+	first := pkgcustomplugins.Spec{PluginName: "first", PluginType: pkgcustomplugins.SpecTypeComponent, HealthStatePlugin: &pkgcustomplugins.Plugin{}}
+	second := pkgcustomplugins.Spec{PluginName: "second", PluginType: pkgcustomplugins.SpecTypeComponent, HealthStatePlugin: &pkgcustomplugins.Plugin{}}
+	registry := new(mockComponentRegistry)
+	registry.On("All").Return([]components.Component{
+		new(mockComponent),
+		&testPluginRegisteree{mockComponent: new(mockComponent), custom: false, spec: pkgcustomplugins.Spec{PluginName: "excluded", PluginType: pkgcustomplugins.SpecTypeComponent, HealthStatePlugin: &pkgcustomplugins.Plugin{}}},
+		&testPluginRegisteree{mockComponent: new(mockComponent), custom: true, spec: first},
+		&testPluginRegisteree{mockComponent: new(mockComponent), custom: true, spec: second},
+	}).Once()
+
+	s := &Session{componentsRegistry: registry}
+	resp := &Response{}
+	s.processGetPluginSpecs(resp)
+
+	assert.Equal(t, pkgcustomplugins.Specs{first, second}, resp.CustomPluginSpecs)
+	assert.Empty(t, resp.Error)
+	registry.AssertExpectations(t)
+}
+
 func TestRejectInvalidPluginProfilesBeforeSaving(t *testing.T) {
 	valid := func(name string) pkgcustomplugins.Spec {
 		return pkgcustomplugins.Spec{PluginName: name, PluginType: pkgcustomplugins.SpecTypeComponent, RunMode: string(apiv1.RunModeTypeManual), HealthStatePlugin: &pkgcustomplugins.Plugin{}}

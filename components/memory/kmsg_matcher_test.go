@@ -237,6 +237,44 @@ func TestCreateMatchFunc(t *testing.T) {
 			},
 		},
 		{
+			name: "modern PID overflow resets OOM sequence",
+			messages: []string{
+				"bad invoked oom-killer: gfp_mask=0x280da",
+				"oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=/,mems_allowed=0,oom_memcg=/test,task_memcg=/test,task=bad,pid=9999999999999999999999999999999999999999,uid=1000",
+				"Killed process 42 (orphan)",
+				"recovered invoked oom-killer: gfp_mask=0x280da",
+				"Killed process 123 (recovered)",
+			},
+			expectedEvents: []struct {
+				eventName string
+				message   string
+			}{
+				{
+					eventName: "OOM",
+					message:   "System OOM encountered, victim process: recovered, pid: 123",
+				},
+			},
+		},
+		{
+			name: "legacy PID overflow resets OOM sequence",
+			messages: []string{
+				"bad invoked oom-killer: gfp_mask=0x280da",
+				"Killed process 9999999999999999999999999999999999999999 (bad)",
+				"Killed process 42 (orphan)",
+				"recovered invoked oom-killer: gfp_mask=0x280da",
+				"Killed process 123 (recovered)",
+			},
+			expectedEvents: []struct {
+				eventName string
+				message   string
+			}{
+				{
+					eventName: "OOM",
+					message:   "System OOM encountered, victim process: recovered, pid: 123",
+				},
+			},
+		},
+		{
 			name: "interleaved OOM events - new OOM interrupts incomplete one",
 			messages: []string{
 				// First OOM starts but is incomplete

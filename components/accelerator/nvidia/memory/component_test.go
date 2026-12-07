@@ -9,6 +9,7 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
+	"github.com/bytedance/mockey"
 	gopsutilmem "github.com/shirou/gopsutil/v4/mem"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -93,6 +94,16 @@ func (m *mockNvmlInstance) InitError() error {
 	return nil
 }
 
+type dispatchNvmlInstance struct {
+	*mockNvmlInstance
+	initErr     error
+	productName string
+}
+
+func (m *dispatchNvmlInstance) InitError() error { return m.initErr }
+
+func (m *dispatchNvmlInstance) ProductName() string { return m.productName }
+
 // MockMemoryComponent creates a component with mocked functions for testing
 func MockMemoryComponent(
 	ctx context.Context,
@@ -144,6 +155,69 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, tc.nvmlInstance, "nvmlInstance should be set")
 	assert.NotNil(t, tc.getMemoryFunc, "getMemoryFunc should be set")
 	assert.NotNil(t, tc.getVirtualMemoryFunc, "getVirtualMemoryFunc should be set")
+}
+
+func TestIsSupported_NilNVML(t *testing.T) {
+	c, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: nil})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, c.Close()) })
+
+	assert.False(t, c.IsSupported())
+}
+
+func TestCheck_NVMLDispatch(t *testing.T) {
+	initErr := errors.New("device handle unavailable")
+	tests := []struct {
+		name        string
+		initErr     error
+		productName string
+		wantHealth  apiv1.HealthStateType
+		wantReason  string
+		wantActions *apiv1.SuggestedActions
+	}{
+		{
+			name:       "initialization error takes precedence over missing product",
+			initErr:    initErr,
+			wantHealth: apiv1.HealthStateTypeUnhealthy,
+			wantReason: "NVML initialization error: device handle unavailable",
+			wantActions: &apiv1.SuggestedActions{
+				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+			},
+		},
+		{
+			name:       "missing product",
+			wantHealth: apiv1.HealthStateTypeHealthy,
+			wantReason: "NVIDIA NVML is loaded but GPU is not detected (missing product name)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			instance := &dispatchNvmlInstance{
+				mockNvmlInstance: &mockNvmlInstance{nvmlExists: true},
+				initErr:          tt.initErr,
+				productName:      tt.productName,
+			}
+			c, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: instance})
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+
+			assert.False(t, c.IsSupported())
+			result, ok := c.Check().(*checkResult)
+			require.True(t, ok)
+			assert.Equal(t, Name, result.ComponentName())
+			assert.False(t, result.ts.IsZero())
+			assert.Equal(t, tt.wantHealth, result.health)
+			assert.Equal(t, tt.wantReason, result.reason)
+			assert.Equal(t, tt.wantActions, result.suggestedActions)
+
+			states := c.LastHealthStates()
+			require.Len(t, states, 1)
+			assert.Equal(t, tt.wantHealth, states[0].Health)
+			assert.Equal(t, tt.wantReason, states[0].Reason)
+			assert.Equal(t, tt.wantActions, states[0].SuggestedActions)
+		})
+	}
 }
 
 func TestName(t *testing.T) {
@@ -453,6 +527,49 @@ func TestStart(t *testing.T) {
 
 	// Verify Check was called
 	assert.GreaterOrEqual(t, callCount.Load(), int32(1), "Check should have been called at least once")
+}
+
+func TestStart_TickerRechecks(t *testing.T) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	durations := make(chan time.Duration, 1)
+	patch := mockey.Mock(time.NewTicker).To(func(d time.Duration) *time.Ticker {
+		durations <- d
+		return ticker
+	}).Build()
+	defer patch.UnPatch()
+
+	checks := make(chan struct{}, 2)
+	instance := &mockNvmlInstance{
+		nvmlExists: true,
+		DevicesFunc: func() map[string]device.Device {
+			select {
+			case checks <- struct{}{}:
+			default:
+			}
+			return map[string]device.Device{}
+		},
+	}
+	component := MockMemoryComponent(context.Background(), instance, nil)
+	defer func() { assert.NoError(t, component.Close()) }()
+	require.NoError(t, component.Start())
+
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case duration := <-durations:
+		assert.Equal(t, time.Minute, duration)
+	case <-timeout.C:
+		t.Fatal("timed out waiting for ticker creation")
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-checks:
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for memory check %d", i+1)
+		}
+	}
 }
 
 func TestClose(t *testing.T) {

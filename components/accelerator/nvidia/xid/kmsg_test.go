@@ -102,6 +102,38 @@ func TestExtractNVRMXidDeviceUUID(t *testing.T) {
 	}
 }
 
+func TestExtractNVRMXidInfoExtendedRejectsNumericOverflow(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "XID overflows int",
+			input: "NVRM: Xid (PCI:0009:01:00): 999999999999999999999999, NETIR_LINK_EVT Fatal XC0 i0 Link 01 (0x021425c6 0x00000000)",
+		},
+		{
+			name:  "intrinfo overflows uint32",
+			input: "NVRM: Xid (PCI:0009:01:00): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 01 (0x100000000 0x00000000)",
+		},
+		{
+			name:  "error status overflows uint32",
+			input: "NVRM: Xid (PCI:0009:01:00): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 01 (0x021425c6 0x100000000)",
+		},
+		{
+			name:  "link overflows int",
+			input: "NVRM: Xid (PCI:0009:01:00): 149, NETIR_LINK_EVT Fatal XC0 i0 Link 999999999999999999999999 (0x021425c6 0x00000000)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Nil(t, ExtractNVRMXidInfoExtended(tt.input))
+		})
+	}
+}
+
 func TestMatch(t *testing.T) {
 	t.Parallel()
 

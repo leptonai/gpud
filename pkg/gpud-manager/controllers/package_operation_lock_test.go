@@ -147,3 +147,77 @@ func TestPackageInstallRetainsAsyncLock(t *testing.T) {
 		})
 	}
 }
+
+func TestPackageFreshInstallProgress(t *testing.T) {
+	mockey.PatchConvey("fresh install reports capped progress before starting", t, func() {
+		c := NewPackageController(nil)
+		pkg := &packages.PackageStatus{Name: t.Name(), TotalTime: time.Second}
+		c.packageStatus[pkg.Name] = pkg
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls, starts atomic.Int64
+		mockey.Mock(runCommand).To(func(ctx context.Context, script, arg string, result *string) error {
+			calls.Add(1)
+			switch arg {
+			case "isInstalled", "shouldSkip":
+				return exitStatus(1)
+			case "install":
+				close(entered)
+				<-release
+				return nil
+			case "start":
+				starts.Add(1)
+				return nil
+			default:
+				return errors.New("unexpected command: " + arg)
+			}
+		}).Build()
+
+		c.updatePackage(context.Background(), pkg)
+		assert.Zero(t, calls.Load())
+		c.RLock()
+		assert.False(t, pkg.IsInstalled)
+		assert.False(t, pkg.Installing)
+		assert.Zero(t, pkg.Progress)
+		c.RUnlock()
+
+		c.installPackage(context.Background(), pkg)
+		mu := packagelock.For(pkg.Name)
+		released := false
+		defer func() {
+			if !released {
+				close(release)
+			}
+			assert.Eventually(t, func() bool {
+				if !mu.TryLock() {
+					return false
+				}
+				mu.Unlock()
+				return true
+			}, 5*time.Second, time.Millisecond, "install operation did not finish")
+		}()
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("install command did not start")
+		}
+		require.Eventually(t, func() bool {
+			c.RLock()
+			defer c.RUnlock()
+			return pkg.Installing && pkg.Progress == 98
+		}, 5*time.Second, 10*time.Millisecond, "install did not report capped progress")
+
+		close(release)
+		released = true
+		require.Eventually(t, func() bool {
+			if !mu.TryLock() {
+				return false
+			}
+			defer mu.Unlock()
+			c.RLock()
+			defer c.RUnlock()
+			return !pkg.Installing && pkg.Progress == 100
+		}, 5*time.Second, time.Millisecond, "install did not complete")
+		assert.EqualValues(t, 1, starts.Load())
+	})
+}

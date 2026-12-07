@@ -25,6 +25,8 @@ import (
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	nvidiaproduct "github.com/leptonai/gpud/pkg/nvidia/product"
+	"github.com/leptonai/gpud/pkg/nvsentinel/nvsentineltest"
+	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
 func hasKmsgEventDedupWindowFunc(t *testing.T, opt kmsg.OpOption) bool {
@@ -894,6 +896,56 @@ func TestComponent_Events_NilBucket_WithMockey(t *testing.T) {
 		events, err := comp.Events(context.Background(), time.Now())
 		assert.NoError(t, err)
 		assert.Nil(t, events)
+	})
+}
+
+func TestNew_WithStoreAndNVSentinelMatcher_WithMockey(t *testing.T) {
+	t.Run("initialized store and NVSentinel matcher", func(t *testing.T) {
+		mockey.PatchConvey("New selects the NVSentinel matcher", t, func() {
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			defer cleanup()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			mockey.Mock(os.Geteuid).Return(0).Build()
+			var capturedMatch kmsg.MatchFunc
+			mockey.Mock(kmsg.NewSyncer).To(func(_ context.Context, match kmsg.MatchFunc, _ eventstore.Bucket, _ ...kmsg.OpOption) (*kmsg.Syncer, error) {
+				capturedMatch = match
+				return &kmsg.Syncer{}, nil
+			}).Build()
+			mockey.Mock((*kmsg.Syncer).Close).Return().Build()
+
+			src := nvsentineltest.NewFakeSource()
+			comp, err := New(&components.GPUdInstance{
+				RootCtx: ctx, DBRW: dbRW, DBRO: dbRO,
+				EventStore: &mockEventStoreIB{bucket: &mockEventBucketIB{}},
+				NVSentinel: src,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, comp)
+			defer func() { assert.NoError(t, comp.Close()) }()
+			c, ok := comp.(*component)
+			require.True(t, ok)
+			assert.NotNil(t, c.ibPortsStore)
+			require.NotNil(t, capturedMatch)
+
+			src.RecordCoverage(newNVSentinelNICEvent("pci_power_insufficient", "mlx5_0"))
+			name, message := capturedMatch("mlx5_core 0000:5c:00.0: mlx5_pcie_event:299:(pid 268269): Detected insufficient power on the PCIe slot (27W).")
+			assert.Empty(t, name)
+			assert.Empty(t, message)
+		})
+	})
+
+	t.Run("store initialization failure", func(t *testing.T) {
+		dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		require.NoError(t, dbRW.Close())
+
+		comp, err := New(&components.GPUdInstance{RootCtx: ctx, DBRW: dbRW, DBRO: dbRO})
+		assert.Error(t, err)
+		assert.Nil(t, comp)
 	})
 }
 

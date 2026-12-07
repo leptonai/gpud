@@ -381,6 +381,35 @@ func TestCreateCommand_ReturnsFunction(t *testing.T) {
 	assert.NotNil(t, fn)
 }
 
+func TestCreateCommand_InvalidBlockedProcessRegex(t *testing.T) {
+	originalXidLookback := componentsxid.GetLookbackPeriod()
+	originalSxidLookback := componentssxid.GetLookbackPeriod()
+	t.Cleanup(func() {
+		componentsxid.SetLookbackPeriod(originalXidLookback)
+		componentssxid.SetLookbackPeriod(originalSxidLookback)
+	})
+
+	set := flag.NewFlagSet("gpud-scan-test", flag.ContinueOnError)
+	set.String("os-blocked-process-name-regexes", "", "")
+	set.Int("os-blocked-process-persistence-threshold", 0, "")
+	require.NoError(t, set.Set("os-blocked-process-name-regexes", "(("))
+	require.NoError(t, set.Set("os-blocked-process-persistence-threshold", "1"))
+	ctx := cli.NewContext(cli.NewApp(), set, nil)
+
+	mockey.PatchConvey("invalid blocked process regex stops scan", t, func() {
+		scanCalled := false
+		mockey.Mock(pkgscan.Scan).To(func(ctx context.Context, opts ...pkgscan.OpOption) error {
+			scanCalled = true
+			return nil
+		}).Build()
+
+		err := CreateCommand()(ctx)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid blocked process name regex")
+		assert.False(t, scanCalled, "scan must not start after invalid configuration")
+	})
+}
+
 func newTestCLIContext(t *testing.T, xidLookbackPeriod, sxidLookbackPeriod, eventsRetentionPeriod time.Duration) *cli.Context {
 	t.Helper()
 

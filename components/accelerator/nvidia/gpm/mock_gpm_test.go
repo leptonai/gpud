@@ -49,6 +49,61 @@ func TestNew_WithMockey(t *testing.T) {
 	})
 }
 
+func TestNew_CheckUsesDefaultGPMMetrics(t *testing.T) {
+	t.Setenv(EnvEnableGPM, "true")
+	mockey.PatchConvey("New component checks default GPM metrics", t, func() {
+		const uuid = "test-default-gpm-uuid"
+		dev := testutil.NewMockDevice(&mock.Device{
+			GpmQueryDeviceSupportFunc: func() (nvml.GpmSupport, nvml.Return) {
+				return nvml.GpmSupport{IsSupportedDevice: 1}, nvml.SUCCESS
+			},
+		}, "hopper", "NVIDIA", "9.0", "")
+		instance := &mockNVMLInstance{devicesFunc: func() map[string]device.Device {
+			return map[string]device.Device{uuid: dev}
+		}}
+		c, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: instance})
+		require.NoError(t, err)
+		defer func() { require.NoError(t, c.Close()) }()
+		defer metricGPUSMOccupancyPercent.DeleteLabelValues(uuid)
+		comp := c.(*component)
+
+		var calls int
+		var gotCtx context.Context
+		var gotDev device.Device
+		var gotDuration time.Duration
+		var gotIDs []nvml.GpmMetricId
+		metrics := map[nvml.GpmMetricId]float64{nvml.GPM_METRIC_SM_OCCUPANCY: 75.5}
+		mockey.Mock(GetGPMMetrics).To(func(ctx context.Context, d device.Device, duration time.Duration, ids ...nvml.GpmMetricId) (map[nvml.GpmMetricId]float64, error) {
+			calls++
+			gotCtx, gotDev, gotDuration = ctx, d, duration
+			gotIDs = append([]nvml.GpmMetricId(nil), ids...)
+			return metrics, nil
+		}).Build()
+
+		result := comp.Check().(*checkResult)
+		require.Equal(t, 1, calls)
+		require.Same(t, comp.ctx, gotCtx)
+		require.Same(t, dev, gotDev)
+		require.Equal(t, 5*time.Second, gotDuration)
+		require.Equal(t, []nvml.GpmMetricId{
+			nvml.GPM_METRIC_SM_OCCUPANCY,
+			nvml.GPM_METRIC_INTEGER_UTIL,
+			nvml.GPM_METRIC_ANY_TENSOR_UTIL,
+			nvml.GPM_METRIC_DFMA_TENSOR_UTIL,
+			nvml.GPM_METRIC_HMMA_TENSOR_UTIL,
+			nvml.GPM_METRIC_IMMA_TENSOR_UTIL,
+			nvml.GPM_METRIC_FP64_UTIL,
+			nvml.GPM_METRIC_FP32_UTIL,
+			nvml.GPM_METRIC_FP16_UTIL,
+		}, gotIDs)
+		require.Equal(t, apiv1.HealthStateTypeHealthy, result.health)
+		require.Len(t, result.GPMMetrics, 1)
+		require.Equal(t, uuid, result.GPMMetrics[0].UUID)
+		require.Equal(t, 5*time.Second, result.GPMMetrics[0].SampleDuration.Duration)
+		require.Equal(t, metrics, result.GPMMetrics[0].Metrics)
+	})
+}
+
 // customMockNVMLInstanceGPM with customizable NVMLExists and ProductName
 type customMockNVMLInstanceGPM struct {
 	devs        map[string]device.Device
@@ -1420,6 +1475,34 @@ func TestGetGPMMetrics_Success(t *testing.T) {
 		assert.NotNil(t, result)
 		assert.Equal(t, 75.5, result[nvml.GPM_METRIC_SM_OCCUPANCY])
 		assert.Equal(t, 50.0, result[nvml.GPM_METRIC_INTEGER_UTIL])
+	})
+}
+
+func TestGetGPMMetrics_NegativeMetricID(t *testing.T) {
+	mockey.PatchConvey("GetGPMMetrics rejects a negative metric ID", t, func() {
+		mockSample := &mockNvmlGpmSample{}
+		mockey.Mock(nvml.GpmSampleAlloc).To(func() (nvml.GpmSample, nvml.Return) {
+			return mockSample, nvml.SUCCESS
+		}).Build()
+		metricsGetCalls := 0
+		mockey.Mock(nvml.GpmMetricsGet).To(func(_ *nvml.GpmMetricsGetType) nvml.Return {
+			metricsGetCalls++
+			return nvml.SUCCESS
+		}).Build()
+		sampleGetCalls := 0
+		mockDeviceObj := &mock.Device{
+			GpmSampleGetFunc: func(_ nvml.GpmSample) nvml.Return {
+				sampleGetCalls++
+				return nvml.SUCCESS
+			},
+		}
+		dev := testutil.NewMockDevice(mockDeviceObj, "test-arch", "test-brand", "test-cuda", "test-pci")
+
+		result, err := GetGPMMetrics(context.Background(), dev, 0, nvml.GpmMetricId(-1))
+		assert.Nil(t, result)
+		require.ErrorContains(t, err, "metric ID -1 overflows uint32")
+		assert.Equal(t, 2, sampleGetCalls)
+		assert.Zero(t, metricsGetCalls)
 	})
 }
 

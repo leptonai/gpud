@@ -21,9 +21,41 @@ import (
 	"github.com/leptonai/gpud/pkg/gpud-manager/packages"
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	"github.com/leptonai/gpud/pkg/process"
+	sessionstates "github.com/leptonai/gpud/pkg/session/states"
 	"github.com/leptonai/gpud/pkg/sqlite"
 	"github.com/leptonai/gpud/pkg/systemd"
 )
+
+func TestDisplayLoginStatusQueryErrors(t *testing.T) {
+	mockey.PatchConvey("read last error", t, func() {
+		sentinel := errors.New("read last failed")
+		mockey.Mock(sessionstates.ReadLast).To(func(context.Context, *sql.DB) (*sessionstates.State, error) {
+			return nil, sentinel
+		}).Build()
+
+		state, err := displayLoginStatus(context.Background(), nil)
+		assert.Nil(t, state)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to read login status")
+		assert.ErrorIs(t, err, sentinel)
+	})
+
+	mockey.PatchConvey("check failures error", t, func() {
+		sentinel := errors.New("check failures failed")
+		mockey.Mock(sessionstates.ReadLast).To(func(context.Context, *sql.DB) (*sessionstates.State, error) {
+			return &sessionstates.State{Timestamp: time.Now().Unix(), Success: true, Message: "ok"}, nil
+		}).Build()
+		mockey.Mock(sessionstates.HasAnyFailures).To(func(context.Context, *sql.DB) (bool, error) {
+			return false, sentinel
+		}).Build()
+
+		state, err := displayLoginStatus(context.Background(), nil)
+		assert.Nil(t, state)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to check for login failures")
+		assert.ErrorIs(t, err, sentinel)
+	})
+}
 
 // newCLIContext creates a CLI context for testing with the given arguments.
 func newCLIContext(t *testing.T, args []string) *cli.Context {

@@ -1267,6 +1267,24 @@ func TestSetHealthyStates(t *testing.T) {
 	}
 }
 
+func TestSetHealthyStatesDeregisteredComponent(t *testing.T) {
+	comp := &mockComponent{name: "stale", isSupported: true}
+	handler, registry, _ := setupTestHandler([]components.Component{comp})
+	require.Same(t, comp, registry.Deregister("stale"))
+
+	router, group := setupRouterWithPath("/v1")
+	group.POST(URLPathHealthStatesSetHealthy, handler.setHealthyStates)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1"+URLPathHealthStatesSetHealthy, nil)
+	router.ServeHTTP(w, req)
+
+	assert.Equal(t, http.StatusNotFound, w.Code)
+	var response SetHealthyStatesResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	assert.Equal(t, "component stale not found (not found)", response.Message)
+}
+
 func TestSetHealthyStatesComponentNotFound(t *testing.T) {
 	handler, _, _ := setupTestHandler([]components.Component{})
 	_, c, w := setupTestRouter()

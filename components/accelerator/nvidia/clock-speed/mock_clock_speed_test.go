@@ -668,6 +668,57 @@ func TestStart_WithMockey(t *testing.T) {
 	})
 }
 
+func TestStart_PeriodicCheck_WithMockey(t *testing.T) {
+	mockey.PatchConvey("Start checks again after a ticker fires", t, func() {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		requestedPeriod := make(chan time.Duration, 1)
+		mockey.Mock(time.NewTicker).To(func(period time.Duration) *time.Ticker {
+			requestedPeriod <- period
+			return ticker
+		}).Build()
+
+		const uuid = "gpu-uuid-periodic"
+		mockDev := testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "test-cuda", "test-pci")
+		mockNvml := &customMockNVMLInstanceCS{
+			devs:        map[string]device.Device{uuid: mockDev},
+			nvmlExists:  true,
+			productName: "NVIDIA H100",
+		}
+		calls := make(chan string, 2)
+		releaseSecond := make(chan struct{})
+		callCount := 0
+		comp := createMockClockSpeedComponent(context.Background(), mockNvml, func(gotUUID string, _ device.Device) (ClockSpeed, error) {
+			callCount++
+			calls <- gotUUID
+			if callCount == 2 {
+				<-releaseSecond
+			}
+			return ClockSpeed{UUID: gotUUID, GraphicsMHz: 1500, MemoryMHz: 5000}, nil
+		})
+		defer func() {
+			_ = comp.Close()
+			ticker.Stop()
+			close(releaseSecond)
+		}()
+
+		require.NoError(t, comp.Start())
+		select {
+		case period := <-requestedPeriod:
+			assert.Equal(t, time.Minute, period)
+		case <-time.After(2 * time.Second):
+			t.Fatal("ticker was not created within timeout")
+		}
+		for i := 0; i < 2; i++ {
+			select {
+			case gotUUID := <-calls:
+				assert.Equal(t, uuid, gotUUID)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("check %d was not called within timeout", i+1)
+			}
+		}
+	})
+}
+
 // TestClose_WithMockey tests the Close method
 func TestClose_WithMockey(t *testing.T) {
 	mockey.PatchConvey("Close cancels context", t, func() {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -316,6 +317,62 @@ func TestCreateNeedDeleteFiles(t *testing.T) {
 	// No needDelete file should be created in the root directory
 	_, err = os.Stat(filepath.Join(tempDir, "needDelete"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+func TestCreateNeedDeleteFilesUnreadableRoot(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, 0300))
+	t.Cleanup(func() {
+		assert.NoError(t, os.Chmod(root, 0700))
+	})
+
+	_, err := os.ReadDir(root)
+	if err == nil {
+		t.Skip("directory read permissions are not enforced")
+	}
+	require.True(t, os.IsPermission(err), "expected a permission error, got %v", err)
+
+	err = createNeedDeleteFiles(root)
+	require.Error(t, err)
+	assert.True(t, os.IsPermission(err), "expected a permission error, got %v", err)
+	var pathErr *os.PathError
+	require.True(t, errors.As(err, &pathErr))
+	assert.Equal(t, root, pathErr.Path)
+
+	_, err = os.Stat(filepath.Join(root, "needDelete"))
+	assert.True(t, os.IsNotExist(err), "expected no root marker, got %v", err)
+}
+
+func TestCreateNeedDeleteFilesMarkerIsDirectory(t *testing.T) {
+	root := t.TempDir()
+	packageDir := filepath.Join(root, "package")
+	marker := filepath.Join(packageDir, "needDelete")
+	require.NoError(t, os.MkdirAll(marker, 0755))
+
+	err := createNeedDeleteFiles(root)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create needDelete file in "+packageDir)
+	var pathErr *os.PathError
+	require.True(t, errors.As(err, &pathErr))
+	assert.Equal(t, marker, pathErr.Path)
+
+	info, statErr := os.Stat(marker)
+	require.NoError(t, statErr)
+	assert.True(t, info.IsDir())
+}
+
+func TestSessionDeleteDataDirIsFile(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	contents := []byte("existing data")
+	require.NoError(t, os.WriteFile(dataDir, contents, 0600))
+
+	err := createNeedDeleteFiles(filepath.Join(dataDir, "packages"))
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+
+	(&Session{dataDir: dataDir}).delete()
+	got, err := os.ReadFile(dataDir)
+	require.NoError(t, err)
+	assert.Equal(t, contents, got)
 }
 
 // Test getHealthStates

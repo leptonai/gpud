@@ -179,6 +179,74 @@ fi
 	t.Logf("Package status: installing=%v, progress=%d", status.Installing, status.Progress)
 }
 
+func TestUpdatePackageProgressOnUpgradeFailure(t *testing.T) {
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "init.sh")
+	started := filepath.Join(dir, "started")
+	release := filepath.Join(dir, "release")
+	script := `#!/bin/bash
+cd "$(dirname "$0")" || exit 2
+case "$1" in
+  version) echo 1.0.0 ;;
+  shouldSkip) exit 1 ;;
+  upgrade)
+    touch started
+    while [ ! -f release ]; do sleep 0.05; done
+    exit 1 ;;
+  *) exit 2 ;;
+esac
+`
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0600))
+
+	controller := NewPackageController(make(chan packages.PackageInfo))
+	pkg := &packages.PackageStatus{
+		Name:          t.Name(),
+		ScriptPath:    scriptPath,
+		IsInstalled:   true,
+		TargetVersion: "2.0.0",
+		TotalTime:     time.Second,
+	}
+	controller.packageStatus[pkg.Name] = pkg
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		_ = os.WriteFile(release, nil, 0600)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("updatePackage did not stop during cleanup")
+		}
+	})
+	go func() {
+		defer close(done)
+		controller.updatePackage(ctx, pkg)
+	}()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "upgrade did not start")
+	require.Eventually(t, func() bool {
+		controller.RLock()
+		defer controller.RUnlock()
+		return pkg.Installing && pkg.Progress == 98
+	}, 6*time.Second, 10*time.Millisecond, "upgrade did not report capped progress")
+
+	require.NoError(t, os.WriteFile(release, nil, 0600))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("updatePackage did not finish after release")
+	}
+	controller.RLock()
+	defer controller.RUnlock()
+	assert.Equal(t, "1.0.0", pkg.CurrentVersion)
+	assert.False(t, pkg.Installing)
+	assert.Equal(t, 100, pkg.Progress)
+}
+
 func TestUpdateRunnerShouldSkip(t *testing.T) {
 	// Create a temporary directory for test scripts
 	tempDir, err := os.MkdirTemp("", "package-controller-test")

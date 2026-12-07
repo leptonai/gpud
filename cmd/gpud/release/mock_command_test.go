@@ -4,9 +4,12 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -213,6 +216,38 @@ func TestCommandGenKey_SigningKeyGenerationError(t *testing.T) {
 	})
 }
 
+func TestCommandGenKey_WriteErrors(t *testing.T) {
+	t.Run("private key write", func(t *testing.T) {
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "missing", "root.priv")
+		pubPath := filepath.Join(dir, "root.pub")
+		ctx := newGenKeyContext(t, []string{"--root", "--priv-path", privPath, "--pub-path", pubPath})
+
+		err := CommandGenKey(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "failed writing private key:")
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = os.Stat(pubPath)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+
+	t.Run("public key write", func(t *testing.T) {
+		dir := t.TempDir()
+		privPath := filepath.Join(dir, "root.priv")
+		pubPath := filepath.Join(dir, "missing", "root.pub")
+		ctx := newGenKeyContext(t, []string{"--root", "--priv-path", privPath, "--pub-path", pubPath})
+
+		err := CommandGenKey(ctx)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "failed writing public key:")
+		require.ErrorIs(t, err, os.ErrNotExist)
+		priv, err := os.ReadFile(privPath)
+		require.NoError(t, err)
+		_, err = distsign.ParseRootKey(priv)
+		require.NoError(t, err)
+	})
+}
+
 // TestCommandGenKey_RootKeySuccess tests successful root key generation.
 func TestCommandGenKey_RootKeySuccess(t *testing.T) {
 	mockey.PatchConvey("gen-key command root key success", t, func() {
@@ -292,6 +327,80 @@ func TestCommandGenKey_SigningKeySuccess(t *testing.T) {
 // =============================================================================
 // CommandSignKey Tests
 // =============================================================================
+
+func TestCommandSignKey_ErrorPaths(t *testing.T) {
+	rootPriv, _, err := distsign.GenerateRootKey()
+	require.NoError(t, err)
+	_, signPub, err := distsign.GenerateSigningKey()
+	require.NoError(t, err)
+
+	tests := []struct {
+		name      string
+		bundle    []byte
+		directory bool
+		wantError string
+	}{
+		{name: "invalid bundle", bundle: []byte("invalid bundle"), wantError: "failed to decode PEM data"},
+		{name: "signature destination is a directory", bundle: signPub, directory: true, wantError: "failed writing signature file"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			rootPrivPath := filepath.Join(tmpDir, "root.priv")
+			signPubPath := filepath.Join(tmpDir, "sign.pub")
+			sigPath := filepath.Join(tmpDir, "sign.sig")
+			require.NoError(t, os.WriteFile(rootPrivPath, rootPriv, 0600))
+			require.NoError(t, os.WriteFile(signPubPath, tt.bundle, 0600))
+			if tt.directory {
+				require.NoError(t, os.Mkdir(sigPath, 0700))
+			}
+
+			cliContext := newSignKeyContext(t, []string{
+				"--root-priv-path", rootPrivPath,
+				"--sign-pub-path", signPubPath,
+				"--sig-path", sigPath,
+			})
+			err := CommandSignKey(cliContext)
+			require.ErrorContains(t, err, tt.wantError)
+			info, err := os.Stat(sigPath)
+			if tt.directory {
+				require.NoError(t, err)
+				assert.True(t, info.IsDir())
+			} else {
+				assert.True(t, os.IsNotExist(err))
+			}
+		})
+	}
+}
+
+func TestCommandSignKey_ValidBundle(t *testing.T) {
+	rootPriv, rootPub, err := distsign.GenerateRootKey()
+	require.NoError(t, err)
+	_, signPub, err := distsign.GenerateSigningKey()
+	require.NoError(t, err)
+
+	tmpDir := t.TempDir()
+	rootPrivPath := filepath.Join(tmpDir, "root.priv")
+	signPubPath := filepath.Join(tmpDir, "sign.pub")
+	sigPath := filepath.Join(tmpDir, "sign.sig")
+	require.NoError(t, os.WriteFile(rootPrivPath, rootPriv, 0600))
+	require.NoError(t, os.WriteFile(signPubPath, signPub, 0600))
+
+	cliContext := newSignKeyContext(t, []string{
+		"--root-priv-path", rootPrivPath,
+		"--sign-pub-path", signPubPath,
+		"--sig-path", sigPath,
+	})
+	require.NoError(t, CommandSignKey(cliContext))
+
+	sig, err := os.ReadFile(sigPath)
+	require.NoError(t, err)
+	rootPubs, err := distsign.ParseRootKeyBundle(rootPub)
+	require.NoError(t, err)
+	assert.True(t, distsign.VerifyAny(rootPubs, signPub, sig))
+	alteredBundle := append(append([]byte(nil), signPub...), 'x')
+	assert.False(t, distsign.VerifyAny(rootPubs, alteredBundle, sig))
+}
 
 // TestCommandSignKey_InvalidLogLevel tests when an invalid log level is provided.
 func TestCommandSignKey_InvalidLogLevel(t *testing.T) {
@@ -667,6 +776,32 @@ func TestCommandVerifyPackageSignature_PackagePathNotFound(t *testing.T) {
 
 		err := CommandVerifyPackageSignature(cliContext)
 		require.Error(t, err)
+	})
+}
+
+func TestCommandVerifyPackageSignature_PackageDirectoryReadError(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reading a directory as a file is tested on Linux")
+	}
+
+	mockey.PatchConvey("verify-package-signature command package directory read error", t, func() {
+		tmpDir := t.TempDir()
+		signPubPath := filepath.Join(tmpDir, "sign.pub")
+		packagePath := t.TempDir()
+		require.NoError(t, os.WriteFile(signPubPath, []byte("sign-pub-data"), 0600))
+
+		mockey.Mock(distsign.ParseSigningKeyBundle).To(func(raw []byte) ([]ed25519.PublicKey, error) {
+			return []ed25519.PublicKey{}, nil
+		}).Build()
+
+		cliContext := newVerifyPackageSignatureContext(t, []string{
+			"--sign-pub-path", signPubPath,
+			"--package-path", packagePath,
+		})
+		err := CommandVerifyPackageSignature(cliContext)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("reading %q:", packagePath))
+		assert.ErrorIs(t, err, syscall.EISDIR)
 	})
 }
 

@@ -1,13 +1,67 @@
 package lib
 
 import (
+	"errors"
 	"testing"
 
+	nvlibdevice "github.com/NVIDIA/go-nvlib/pkg/nvlib/device"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 )
+
+type failingDeviceEnumerator struct {
+	nvlibdevice.Interface
+	err error
+}
+
+func (d *failingDeviceEnumerator) GetDevices() ([]nvlibdevice.Device, error) {
+	return nil, d.err
+}
+
+func TestDevInterface_FallbackDelegation(t *testing.T) {
+	t.Run("enumeration error", func(t *testing.T) {
+		wantErr := errors.New("enumeration failed")
+		lib := &devInterface{Interface: &failingDeviceEnumerator{err: wantErr}}
+		devices, err := lib.GetDevices()
+		require.Nil(t, devices)
+		require.ErrorIs(t, err, wantErr)
+	})
+
+	t.Run("device queries", func(t *testing.T) {
+		rowsCalled, clocksCalled := false, false
+		device := testutil.NewMockDevice(&mock.Device{
+			GetRemappedRowsFunc: func() (int, int, bool, bool, nvml.Return) {
+				rowsCalled = true
+				return 3, 7, true, false, nvml.ERROR_NOT_SUPPORTED
+			},
+			GetCurrentClocksEventReasonsFunc: func() (uint64, nvml.Return) {
+				clocksCalled = true
+				return 0x42, nvml.ERROR_UNKNOWN
+			},
+		}, "", "", "", "")
+		lib := &devInterface{devices: []nvlibdevice.Device{device}}
+		devices, err := lib.GetDevices()
+		require.NoError(t, err)
+		require.Len(t, devices, 1)
+
+		corr, uncorr, pending, failure, rowsRet := devices[0].GetRemappedRows()
+		assert.True(t, rowsCalled)
+		assert.Equal(t, 3, corr)
+		assert.Equal(t, 7, uncorr)
+		assert.True(t, pending)
+		assert.False(t, failure)
+		assert.Equal(t, nvml.ERROR_NOT_SUPPORTED, rowsRet)
+
+		reasons, clocksRet := devices[0].GetCurrentClocksEventReasons()
+		assert.True(t, clocksCalled)
+		assert.Equal(t, uint64(0x42), reasons)
+		assert.Equal(t, nvml.ERROR_UNKNOWN, clocksRet)
+	})
+}
 
 // TestNvmlInterface_NVML tests that NVML() returns the interface itself.
 func TestNvmlInterface_NVML(t *testing.T) {

@@ -163,6 +163,14 @@ func captureStdout(t *testing.T, fn func()) string {
 	return out
 }
 
+func TestCommand_InvalidOutputFormat(t *testing.T) {
+	cliContext := newCLIContext(t, []string{"--output-format", "yaml"})
+	err := Command(cliContext)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `invalid output format "yaml"`)
+	assert.Contains(t, err.Error(), `supported: "plain", "json"`)
+}
+
 // TestCommand_InvalidLogLevel tests the command with an invalid log level.
 func TestCommand_InvalidLogLevel(t *testing.T) {
 	mockey.PatchConvey("invalid log level", t, func() {
@@ -314,6 +322,46 @@ func TestCommand_SetKeyValueUpdatesMetadata(t *testing.T) {
 		v, err := pkgmetadata.ReadMetadata(ctx, dbRO, setKey)
 		require.NoError(t, err)
 		require.Equal(t, setValue, v)
+	})
+}
+
+func TestCommand_SetMetadataError(t *testing.T) {
+	mockey.PatchConvey("set metadata error", t, func() {
+		mockey.Mock(osutil.RequireRoot).To(func() error {
+			return nil
+		}).Build()
+
+		dataDir := t.TempDir()
+		stateFile := filepath.Join(dataDir, "gpud.state")
+		createMetadataDB(t, stateFile, map[string]string{"test_key": "old"})
+
+		dbRW, err := sqlite.Open(stateFile)
+		require.NoError(t, err)
+		_, err = dbRW.Exec(`CREATE TRIGGER reject_metadata_insert BEFORE INSERT ON gpud_metadata
+			BEGIN SELECT RAISE(ABORT, 'metadata write rejected'); END`)
+		require.NoError(t, err)
+		require.NoError(t, dbRW.Close())
+
+		cliContext := newCLIContext(t, []string{
+			"--data-dir", dataDir,
+			"--set-key", "test_key",
+			"--set-value", "new",
+		})
+		var commandErr error
+		output := captureStdout(t, func() {
+			commandErr = Command(cliContext)
+		})
+		require.Error(t, commandErr)
+		assert.Contains(t, commandErr.Error(), "failed to update metadata")
+		assert.Contains(t, commandErr.Error(), "metadata write rejected")
+		assert.NotContains(t, output, "successfully updated metadata")
+
+		dbRO, err := sqlite.Open(stateFile, sqlite.WithReadOnly(true))
+		require.NoError(t, err)
+		defer func() { _ = dbRO.Close() }()
+		value, err := pkgmetadata.ReadMetadata(context.Background(), dbRO, "test_key")
+		require.NoError(t, err)
+		require.Equal(t, "old", value)
 	})
 }
 

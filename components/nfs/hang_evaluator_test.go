@@ -184,3 +184,27 @@ func TestCollectNFSHangEventsServerOKIsPerServerAndPerCycle(t *testing.T) {
 	assert.Equal(t, messageNFSServerNotResponding+": server-a", hang[0].Message)
 	assert.Contains(t, reason, "1 NFS server not-responding events")
 }
+
+func TestCollectNFSHangEventsUsesLatestServerOK(t *testing.T) {
+	now := time.Now()
+	mk := func(name string, ts time.Time, message string) eventstore.Event {
+		return eventstore.Event{
+			Component: "nfs",
+			Time:      ts,
+			Name:      name,
+			Type:      "Warning",
+			Message:   message,
+		}
+	}
+
+	latestFailure := mk(eventNFSServerNotResponding, now.Add(-time.Minute), messageNFSServerNotResponding+": server-a")
+	hang, reason := collectNFSHangEvents(eventstore.Events{
+		mk(eventNFSServerOK, now.Add(-4*time.Minute), messageNFSServerOK+": server-a"),
+		mk(eventNFSServerNotResponding, now.Add(-3*time.Minute), messageNFSServerNotResponding+": server-a"),
+		mk(eventNFSServerOK, now.Add(-2*time.Minute), messageNFSServerOK+": server-a"),
+		latestFailure,
+	})
+
+	assert.Equal(t, eventstore.Events{latestFailure}, hang)
+	assert.Equal(t, "NFS issue detected: 1 NFS server not-responding events", reason)
+}

@@ -87,6 +87,7 @@ type stubEventBucket struct {
 	lastPurgeBefore int64
 	purgeCount      int
 	getErr          error
+	purgeErr        error
 }
 
 func (s *stubEventBucket) Name() string { return "memory" }
@@ -102,8 +103,8 @@ func (s *stubEventBucket) Get(_ context.Context, _ time.Time) (eventstore.Events
 func (s *stubEventBucket) Latest(_ context.Context) (*eventstore.Event, error) { return nil, nil }
 func (s *stubEventBucket) Purge(_ context.Context, beforeTimestamp int64) (int, error) {
 	s.lastPurgeBefore = beforeTimestamp
-	s.purgeCount = 1
-	return 1, nil
+	s.purgeCount++
+	return 1, s.purgeErr
 }
 func (s *stubEventBucket) Close() {}
 
@@ -139,6 +140,22 @@ func TestComponentMethodsAndSetHealthy(t *testing.T) {
 	assert.Equal(t, Name, cr.ComponentName())
 	assert.Equal(t, "ok", cr.Summary())
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.HealthStateType())
+}
+
+func TestSetHealthy_PurgeError(t *testing.T) {
+	now := time.Unix(123, 0).UTC()
+	purgeErr := errors.New("purge failed")
+	bucket := &stubEventBucket{purgeErr: purgeErr}
+	comp := &component{
+		ctx:            context.Background(),
+		eventBucket:    bucket,
+		getTimeNowFunc: func() time.Time { return now },
+	}
+
+	err := comp.SetHealthy()
+	assert.ErrorIs(t, err, purgeErr)
+	assert.Equal(t, 1, bucket.purgeCount)
+	assert.Equal(t, now.Unix(), bucket.lastPurgeBefore)
 }
 
 func TestNew_EventBucketErrorWithMockey(t *testing.T) {

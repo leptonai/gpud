@@ -198,6 +198,16 @@ func TestPodSandboxTypes(t *testing.T) {
 	})
 }
 
+func TestCRICallersRejectEmptyEndpoint(t *testing.T) {
+	version, err := GetVersion(context.Background(), "")
+	require.ErrorContains(t, err, "endpoint cannot be empty")
+	assert.Empty(t, version)
+
+	config, err := getRuntimeConfig(context.Background(), "")
+	require.ErrorContains(t, err, "endpoint cannot be empty")
+	assert.Nil(t, config)
+}
+
 // Test the connect function with a mock server
 func Test_connect(t *testing.T) {
 	t.Run("empty endpoint", func(t *testing.T) {

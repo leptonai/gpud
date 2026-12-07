@@ -5,10 +5,22 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestGetUsageMissingPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing")
+	usage, err := GetUsage(context.Background(), path)
+	if usage != nil {
+		t.Fatalf("GetUsage(%q) = %+v, want nil usage", path, usage)
+	}
+	if !os.IsNotExist(err) {
+		t.Fatalf("GetUsage(%q) error = %v, want a nonexistent-path error", path, err)
+	}
+}
 
 func TestGetPartitions(t *testing.T) {
 	t.Parallel()
