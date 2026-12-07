@@ -27,6 +27,9 @@ type Detail struct {
 	// ErrorStatus is the NVLink error status word associated with the decoded rule (if applicable).
 	ErrorStatus uint32 `json:"error_status,omitempty"`
 
+	// NVLinkRegistersUnavailable marks sensor records without a decodable register pair.
+	NVLinkRegistersUnavailable bool `json:"nvlink_registers_unavailable,omitempty"`
+
 	// InvestigatoryHint is a short, user-friendly hint derived from the NVLink rule's
 	// Investigatory field. It helps differentiate errors that have the same Unit but
 	// different root causes (e.g., "peer" vs "software" for NETIR_LINK_EVT errors).

@@ -13,7 +13,7 @@ type IBPort struct {
 	State string `json:"state,omitempty"`
 	// PhysicalState is the physical state of the IB port (e.g., "LinkUp", "Disabled", "Polling")
 	PhysicalState string `json:"physical_state,omitempty"`
-	// RateGBSec is the rate in GB/s (e.g., 400).
+	// RateGBSec is the rate in Gb/s (e.g., 400).
 	RateGBSec int `json:"rate_gb_sec,omitempty"`
 	// LinkLayer is the link layer of the IB port (e.g., "Infiniband", "Ethernet")
 	LinkLayer string `json:"link_layer,omitempty"`
@@ -26,6 +26,8 @@ type IBPort struct {
 	// If [IBPort.TotalLinkDowned] increments and the current port state is "Active",
 	// then we mark the port as "flapping"
 	TotalLinkDowned uint64 `json:"total_link_downed"`
+	// LinkDownedUnavailable distinguishes an unreadable counter from a measured zero.
+	LinkDownedUnavailable bool `json:"link_downed_unavailable,omitempty"`
 }
 
 // IsIBPort reports whether the port is using the InfiniBand link layer.

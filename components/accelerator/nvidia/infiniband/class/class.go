@@ -221,7 +221,7 @@ func parseState(s string) (uint, string, error) {
 }
 
 // parseRate parses rate (example: "100 Gb/sec (4X EDR)") and return it as bytes/second.
-// It returns the rate in GB/s and the rate in bytes/second.
+// It returns the rate in Gb/s and the rate in bytes/second.
 func parseRate(s string) (float64, uint64, error) {
 	parts := strings.SplitAfterN(s, " ", 2)
 	if len(parts) != 2 {

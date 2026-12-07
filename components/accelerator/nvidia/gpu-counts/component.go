@@ -242,6 +242,9 @@ func (c *component) Check() components.CheckResult {
 	if err := c.recordMismatchEvent(cr); err != nil {
 		return cr
 	}
+	if c.rebootEventStore == nil {
+		return cr
+	}
 
 	// look up past events to derive the suggested actions
 	rebootEvents, err := c.rebootEventStore.GetRebootEvents(c.ctx, cr.ts.Add(-c.lookbackPeriod))
@@ -259,7 +262,7 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 
-	// evaluate the suggested actions (along with the reboot history)
+	// A mismatch on two distinct recorded boots warrants hardware inspection.
 	if len(gpuMismatchEvents) > 0 {
 		cr.suggestedActions = eventstore.EvaluateSuggestedActions(rebootEvents, gpuMismatchEvents, 2)
 	}
@@ -304,28 +307,6 @@ func (c *component) recordMismatchEvent(cr *checkResult) error {
 	log.Logger.Infow("inserted gpu count mismatch event to db")
 	return nil
 }
-
-// suggests up to reboot up to twice, otherwise, suggest hw inspection
-//
-// case 0.
-// gpu count mismatch* -> reboot
-// -> no gpu count mismatch;
-// whether there was mismatch in the past, if there's no mismatch now,
-// no action needed (reboot may have resolved the issue)
-//
-// case 1. gpu count mismatch (first time); suggest "reboot"
-// (no previous reboot found)
-//
-// case 2.
-// gpu count mismatch -> reboot
-// -> gpu count mismatch; suggest second "reboot"
-// (after first reboot, we still get gpu count mismatch)
-//
-// case 3.
-// gpu count mismatch -> reboot
-// -> gpu count mismatch -> reboot
-// -> gpu count mismatch; suggest "hw inspection"
-// (after >=2 reboots, we still get gpu count mismatch)
 
 const reasonThresholdNotSetSkipped = "GPU count thresholds not set, skipping"
 

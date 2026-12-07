@@ -86,6 +86,10 @@ func (s *ibPortsStore) Insert(eventTime time.Time, ibPorts []types.IBPort) error
 			continue
 		}
 
+		extraInfo := ""
+		if port.LinkDownedUnavailable {
+			extraInfo = linkDownedUnavailable
+		}
 		_, err = stmt.ExecContext(
 			cctx,
 			eventTime.Unix(), // use the same timestamp for all ports
@@ -97,7 +101,7 @@ func (s *ibPortsStore) Insert(eventTime time.Time, ibPorts []types.IBPort) error
 			port.RateGBSec,
 			port.TotalLinkDowned,
 			"", // no event type when we first insert
-			"", // no extra info for now
+			extraInfo,
 		)
 		if err != nil {
 			return err

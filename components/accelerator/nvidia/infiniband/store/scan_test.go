@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
@@ -344,4 +345,55 @@ func TestScanWithContextTimeout(t *testing.T) {
 	// Scan should fail due to context timeout
 	err = store.Scan()
 	require.Error(t, err)
+}
+
+func TestScanRequiresMeasuredLinkDownCountersForDrops(t *testing.T) {
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	st, err := New(t.Context(), dbRW, dbRO)
+	require.NoError(t, err)
+	s := st.(*ibPortsStore)
+	start := time.Now().UTC().Truncate(time.Second).Add(-30 * time.Minute)
+	s.ibPortDropThreshold = 4 * time.Minute
+	s.ibPortFlapDownIntervalThreshold = time.Minute
+	s.ibPortFlapBackToActiveThreshold = 1
+	insert := func(minute int, state string, unavailable bool, counter uint64) {
+		t.Helper()
+		require.NoError(t, st.Insert(start.Add(time.Duration(minute)*time.Minute), []types.IBPort{{
+			Device: "mlx5_0", Port: 1, LinkLayer: "InfiniBand", State: state,
+			LinkDownedUnavailable: unavailable, TotalLinkDowned: counter,
+		}}))
+	}
+	events := func() []Event {
+		t.Helper()
+		require.NoError(t, st.Scan())
+		found, err := st.LastEvents(start)
+		require.NoError(t, err)
+		return found
+	}
+
+	insert(0, "down", true, 0)
+	insert(4, "down", true, 0)
+	require.Empty(t, events())
+	insert(5, "active", true, 0)
+	flap := events()
+	require.Len(t, flap, 1)
+	require.Equal(t, EventTypeIbPortFlap, flap[0].EventType)
+	require.True(t, flap[0].Port.LinkDownedUnavailable)
+
+	insert(6, "down", false, 0)
+	insert(8, "down", true, 0)
+	insert(10, "down", false, 0)
+	require.Equal(t, flap, events())
+	insert(11, "down", false, 1)
+	insert(15, "down", false, 1)
+	require.Equal(t, flap, events(), "a changed counter during the same down period is a potential flap")
+	insert(16, "down", true, 0)
+	insert(17, "down", false, 1)
+	insert(21, "down", false, 1)
+	drop := events()
+	require.Len(t, drop, 1)
+	require.Equal(t, EventTypeIbPortDrop, drop[0].EventType)
+	require.False(t, drop[0].Port.LinkDownedUnavailable)
+	require.Contains(t, drop[0].EventReason, start.Add(17*time.Minute).Format(time.RFC3339))
 }

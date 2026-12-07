@@ -2,7 +2,10 @@ package xid
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -40,25 +43,66 @@ type recoveryEntry struct {
 	timestamp time.Time
 }
 
+// Compare GPUd health and repair policy first. For equally actionable reports,
+// use the driver's precedence in _gpuRefreshRecoveryActionInLock (gpu.c).
+func strongerRecovery(a, b recoveryEntry) bool {
+	if a.health != b.health {
+		return healthPriority(a.health) > healthPriority(b.health)
+	}
+	if ap, bp := repairPriority(a.detail.SuggestedActionsByGPUd), repairPriority(b.detail.SuggestedActionsByGPUd); ap != bp {
+		return ap > bp
+	}
+	return driverRecoveryPriority(a.detail.RecoveryAction) > driverRecoveryPriority(b.detail.RecoveryAction)
+}
+
+func driverRecoveryPriority(action *RecoveryActionTransition) int {
+	if !knownRecoveryAction(action) {
+		return -1
+	}
+	// Index by the numeric driver ABI: None, PF FLR, OS Reboot, Drain P2P,
+	// Drain and Reset, Recover IMEX Domain, Bus Reset, System Reboot.
+	return [...]int{0, 4, 6, 2, 3, 1, 5, 7}[action.To]
+}
+
 // Keep XID 154 ownership separate from originating faults. A recognized transition
 // replaces only that GPU's recovery guidance, never another diagnosis.
 type recoveryAccumulator struct {
-	active map[string]recoveryEntry
+	active        map[string]recoveryEntry
+	kernelReports map[string][]kernelRecoveryEntry // allocated only in experimental mode
 }
 
 func (r *recoveryAccumulator) reboot() {
 	// Reboot resets the driver's recovery state; it need not emit a None report.
 	clear(r.active)
+	clear(r.kernelReports)
+}
+
+// NVML accepts a 32-bit PCI domain. Driver logs may omit domain zero or the function.
+var xidPCIAddress = regexp.MustCompile(`^(?:pci:)?(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}:[01][0-9a-f](?:[.][0-7])?)$`)
+
+func canonicalXidPCI(id string) string {
+	parts := xidPCIAddress.FindStringSubmatch(strings.ToLower(strings.TrimSpace(id)))
+	if parts == nil {
+		return ""
+	}
+	if parts[1] == "" {
+		return "0000:" + parts[2]
+	}
+	domain, _ := strconv.ParseUint(parts[1], 16, 32)
+	return fmt.Sprintf("%04x:%s", domain, parts[2])
 }
 
 func xidDeviceKey(id string, devices map[string]device.Device) string {
+	if strings.HasPrefix(id, "GPU-") {
+		return id
+	}
 	if uuid := convertBusIDToUUID(id, devices); uuid != "" {
 		return uuid
 	}
-	if addr := canonicalXidPCIAddress(id); addr != "" {
-		return addr
+	if address := canonicalXidPCI(id); address != "" {
+		return "pci:" + strings.TrimSuffix(address, ".0")
 	}
-	return id
+	return strings.ToLower(normalizePCIBDF(id))
 }
 
 func (r *recoveryAccumulator) update(detail xidErrorEventDetail, eventType string, timestamp time.Time, devices map[string]device.Device) {
@@ -108,10 +152,12 @@ func (r *recoveryAccumulator) health(devices map[string]device.Device) apiv1.Hea
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	for _, key := range keys {
+	var strongest recoveryEntry
+	for i, key := range keys {
 		entry := r.active[key]
 		detail, health := entry.detail, entry.health
-		if healthPriority(health) > healthPriority(state.Health) || (health == state.Health && repairPriority(detail.SuggestedActionsByGPUd) >= repairPriority(state.SuggestedActions)) {
+		if i == 0 || strongerRecovery(entry, strongest) {
+			strongest = entry
 			state.Health = health
 			state.SuggestedActions = detail.SuggestedActionsByGPUd
 		}

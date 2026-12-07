@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,7 @@ import (
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/log"
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
@@ -25,6 +28,8 @@ import (
 
 // Name is the ID of the NVIDIA persistence mode component.
 const Name = "accelerator-nvidia-persistence-mode"
+
+const checkInterval = 30 * time.Second
 
 const (
 	// EventNamePersistenceModeDisabled is emitted when persistence mode is detected as disabled.
@@ -42,7 +47,8 @@ type component struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	getTimeNowFunc func() time.Time
+	getTimeNowFunc     func() time.Time
+	getBootElapsedFunc func() (time.Duration, error)
 
 	nvmlInstance           nvidianvml.Instance
 	getPersistenceModeFunc func(uuid string, dev device.Device) (PersistenceMode, error)
@@ -54,6 +60,9 @@ type component struct {
 
 	eventBucket eventstore.Bucket
 
+	checkMu    sync.Mutex
+	inspection inspectionWindow
+
 	lastMu          sync.RWMutex
 	lastCheckResult *checkResult
 }
@@ -62,15 +71,17 @@ type component struct {
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	c := &component{
-		ctx:    cctx,
-		cancel: ccancel,
-		getTimeNowFunc: func() time.Time {
-			return time.Now().UTC()
-		},
+		ctx:                        cctx,
+		cancel:                     ccancel,
+		getTimeNowFunc:             time.Now,
+		getBootElapsedFunc:         bootElapsed,
 		nvmlInstance:               gpudInstance.NVMLInstance,
 		getPersistenceModeFunc:     GetPersistenceMode,
 		daemonPersistenceModesFunc: daemonPersistenceModes,
 		procRoot:                   "/proc",
+	}
+	if gpudInstance.DBRW != nil {
+		c.inspection.restore(cctx, gpudInstance.DBRW, host.BootID())
 	}
 
 	if gpudInstance.EventStore != nil {
@@ -97,15 +108,17 @@ func (c *component) Tags() []string {
 }
 
 func (c *component) IsSupported() bool {
-	if c.nvmlInstance == nil {
+	if c.nvmlInstance == nil || !c.nvmlInstance.NVMLExists() {
 		return false
 	}
-	return c.nvmlInstance.NVMLExists() && c.nvmlInstance.ProductName() != ""
+	// Failed device enumeration leaves the product name empty. Callers still
+	// need the initialization error and recovery action reported by Check.
+	return c.nvmlInstance.InitError() != nil || c.nvmlInstance.ProductName() != ""
 }
 
 func (c *component) Start() error {
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
 
 		for {
@@ -153,12 +166,24 @@ func (c *component) Close() error {
 }
 
 func (c *component) Check() components.CheckResult {
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
 	log.Logger.Infow("checking nvidia gpu persistence mode")
 
+	now := c.getTimeNowFunc()
+	var uptime time.Duration
+	var disabled []string
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		ts: now.UTC(),
 	}
 	defer func() {
+		inspect := c.inspection.observe(c.ctx, uptime, disabled)
+		if len(inspect) > 0 && cr.suggestedActions == nil {
+			cr.suggestedActions = &apiv1.SuggestedActions{
+				Description:   fmt.Sprintf("Persistence mode has been disabled for at least one hour on %s. Check the driver and nvidia-persistenced. If the host requires persistence, run nvidia-smi -i <GPU UUID> -pm 1 as root for each listed GPU and verify recovery.", strings.Join(inspect, ", ")),
+				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection},
+			}
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -194,43 +219,20 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	devs := c.nvmlInstance.Devices()
-	for uuid, dev := range devs {
-		persistenceMode, err := c.getPersistenceModeFunc(uuid, dev)
+	var queryErrors []error
+	for _, uuid := range slices.Sorted(maps.Keys(devs)) {
+		persistenceMode, err := c.getPersistenceModeFunc(uuid, devs[uuid])
 		if err != nil {
-			cr.err = err
-			cr.health = apiv1.HealthStateTypeUnhealthy
-			cr.reason = "error getting persistence mode"
-
-			if errors.Is(err, nvmlerrors.ErrGPURequiresReset) {
-				cr.reason = nvmlerrors.ErrGPURequiresReset.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPURequiresReset.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			if errors.Is(err, nvmlerrors.ErrGPULost) {
-				cr.reason = nvmlerrors.ErrGPULost.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPULost.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			log.Logger.Warnw(cr.reason, "uuid", uuid, "error", cr.err)
-			return cr
+			log.Logger.Warnw("error getting persistence mode", "uuid", uuid, "error", err)
+			queryErrors = append(queryErrors, fmt.Errorf("%s: %w", uuid, err))
+			continue
 		}
 
 		cr.PersistenceModes = append(cr.PersistenceModes, persistenceMode)
 	}
 
-	// Effective persistence fallback (LEP-6504): on daemon-managed platforms,
-	// nvmlDeviceGetPersistenceMode can report DISABLED while the persistence
-	// daemon actively holds that GPU open. Inspect the daemon's file descriptors
+	// NVML can report DISABLED while nvidia-persistenced holds that GPU
+	// open on daemon-managed platforms. Inspect the daemon's file descriptors
 	// once, only when needed, and match the open /dev/nvidiaN handle to the
 	// device's NVML minor number.
 	var daemonModes map[int]bool
@@ -238,26 +240,38 @@ func (c *component) Check() components.CheckResult {
 	daemonModesChecked := false
 	for i := range cr.PersistenceModes {
 		pm := &cr.PersistenceModes[i]
-		if !pm.Supported || pm.Enabled || pm.minorNumber < 0 {
+		if !pm.Supported || pm.Enabled || c.daemonPersistenceModesFunc == nil {
 			continue
 		}
-		if !daemonModesChecked && c.daemonPersistenceModesFunc != nil {
+		if !daemonModesChecked {
 			daemonModes, daemonModesErr = c.daemonPersistenceModesFunc(c.procRoot)
 			daemonModesChecked = true
 			if daemonModesErr != nil {
-				log.Logger.Debugw("failed to inspect nvidia-persistenced device handles; retaining NVML result", "error", daemonModesErr)
+				log.Logger.Debugw("nvidia-persistenced device scan", "error", daemonModesErr)
 			}
 		}
-		if c.daemonPersistenceModesFunc == nil || daemonModesErr != nil {
+		if !daemonModes[pm.minorNumber] {
+			// A complete, empty scan rules out daemon persistence for
+			// every GPU, even if NVML could not supply its minor number.
+			if daemonModesErr == nil && (len(daemonModes) == 0 || pm.minorNumber >= 0) {
+				disabled = append(disabled, pm.UUID)
+			}
 			continue
 		}
-		if daemonModes[pm.minorNumber] {
-			rawEnabled := pm.Enabled
-			pm.NVMLReportedEnabled = &rawEnabled
-			pm.Enabled = true
-			pm.EffectiveStateSource = "nvidia-persistenced"
-			log.Logger.Infow("verified daemon-managed persistence from open GPU device handle",
-				"uuid", pm.UUID, "busID", pm.BusID, "minorNumber", pm.minorNumber)
+		rawEnabled := pm.Enabled
+		pm.NVMLReportedEnabled = &rawEnabled
+		pm.Enabled = true
+		pm.EffectiveStateSource = "nvidia-persistenced"
+		log.Logger.Infow("verified daemon-managed persistence from open GPU device handle",
+			"uuid", pm.UUID, "busID", pm.BusID, "minorNumber", pm.minorNumber)
+	}
+
+	if len(disabled) > 0 {
+		var err error
+		uptime, err = c.getBootElapsedFunc()
+		if err != nil {
+			log.Logger.Warnw("failed to time persistence mode observations", "error", err)
+			disabled = nil
 		}
 	}
 
@@ -298,6 +312,23 @@ func (c *component) Check() components.CheckResult {
 		}
 	}
 
+	if len(queryErrors) > 0 {
+		cr.err = errors.Join(queryErrors...)
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		cr.reason = "error getting persistence mode"
+		for _, rebootErr := range []error{nvmlerrors.ErrGPULost, nvmlerrors.ErrGPURequiresReset} {
+			if errors.Is(cr.err, rebootErr) {
+				cr.reason = rebootErr.Error()
+				cr.suggestedActions = &apiv1.SuggestedActions{
+					Description:   cr.reason,
+					RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+				}
+				break
+			}
+		}
+		cr.reason = strings.Join(append(notEnabled, cr.reason), ", ")
+		return cr
+	}
 	if len(notEnabled) > 0 {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		if len(notEnabled) == len(cr.PersistenceModes) {

@@ -130,6 +130,7 @@ func mockComponentWithBucket(
 		cancel:                 cancel,
 		nvmlInstance:           mockInstance,
 		getPersistenceModeFunc: getPersistenceModeFunc,
+		getBootElapsedFunc:     bootElapsed,
 		eventBucket:            bucket,
 		getTimeNowFunc: func() time.Time {
 			return time.Now().UTC()
@@ -343,27 +344,36 @@ func TestCheck_PersistenceDaemonInspectionFailureRetainsNVMLResult(t *testing.T)
 }
 
 func TestCheck_UnknownMinorNumberRetainsNVMLResult(t *testing.T) {
-	ctx := context.Background()
-	uuid := "gpu-uuid-unknown-minor"
-	mockDev := testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "test-cuda", "0000:01:00.0")
-
-	c := mustComponent(t, mockComponent(ctx,
-		func() map[string]device.Device { return map[string]device.Device{uuid: mockDev} },
+	const uuid = "gpu-uuid-unknown-minor"
+	c := mustComponent(t, mockComponent(t.Context(),
+		func() map[string]device.Device { return map[string]device.Device{uuid: nil} },
 		func(_ string, _ device.Device) (PersistenceMode, error) {
-			return PersistenceMode{UUID: uuid, BusID: "0000:01:00.0", Supported: true, Enabled: false}, nil
+			return PersistenceMode{UUID: uuid, Supported: true, minorNumber: -1}, nil
 		},
 	))
-	c.getPersistenceModeFunc = func(_ string, _ device.Device) (PersistenceMode, error) {
-		return PersistenceMode{UUID: uuid, BusID: "0000:01:00.0", Supported: true, Enabled: false, minorNumber: -1}, nil
-	}
-	c.daemonPersistenceModesFunc = func(string) (map[int]bool, error) {
-		return map[int]bool{3: true}, nil
-	}
+	held := map[int]bool{3: true}
+	c.daemonPersistenceModesFunc = func(string) (map[int]bool, error) { return held, nil }
+	uptime := time.Minute
+	c.getBootElapsedFunc = func() (time.Duration, error) { return uptime, nil }
 
 	result := c.Check().(*checkResult)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.health)
 	assert.False(t, result.PersistenceModes[0].Enabled)
 	assert.Empty(t, result.PersistenceModes[0].EffectiveStateSource)
+
+	for elapsed := time.Duration(0); elapsed < inspectionDelay; elapsed += checkInterval {
+		uptime += checkInterval
+		require.Nil(t, c.Check().HealthStates()[0].SuggestedActions)
+	}
+	// With no GPU handles left open, the missing minor is no longer ambiguous.
+	delete(held, 3)
+	for elapsed := time.Duration(0); elapsed < inspectionDelay; elapsed += checkInterval {
+		require.Nil(t, c.Check().HealthStates()[0].SuggestedActions)
+		uptime += checkInterval
+	}
+	actions := c.Check().HealthStates()[0].SuggestedActions
+	require.NotNil(t, actions)
+	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection}, actions.RepairActions)
 }
 
 func TestCheck_PersistenceModeError(t *testing.T) {
@@ -399,7 +409,7 @@ func TestCheck_PersistenceModeError(t *testing.T) {
 
 	require.NotNil(t, data, "data should not be nil")
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health, "data should be marked unhealthy")
-	assert.Equal(t, errExpected, data.err)
+	assert.ErrorIs(t, data.err, errExpected)
 	assert.Equal(t, "error getting persistence mode", data.reason)
 }
 
@@ -543,6 +553,7 @@ func TestCheck_NVMLInitializationError(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, c.Close()) }()
 
+	require.True(t, c.IsSupported(), "the scan and health API must include a failed NVML instance")
 	result, ok := c.Check().(*checkResult)
 	require.True(t, ok)
 	wantReason := "NVML initialization error: device handle unavailable"

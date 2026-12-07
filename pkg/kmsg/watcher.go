@@ -76,6 +76,7 @@ type Message struct {
 	Priority       int         `json:"priority"`
 	SequenceNumber int         `json:"sequence_number"`
 	Message        string      `json:"message"`
+	BootID         string      `json:"-"` // Set by sources that identify the boot.
 }
 
 func (m Message) DescribeTimestamp(since time.Time) string {
@@ -206,6 +207,7 @@ func NewWatcher(opts ...OpOption) (Watcher, error) {
 	ut, err := host.UptimeWithContext(ctx)
 	cancel()
 	if err != nil {
+		_ = kmsgFile.Close()
 		return nil, err
 	}
 	bootTime := time.Now().Add(-1 * (time.Duration(ut) * time.Second))

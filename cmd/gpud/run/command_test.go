@@ -11,6 +11,7 @@ import (
 	"github.com/urfave/cli"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/leptonai/gpud/cmd/gpud/common"
 	"github.com/leptonai/gpud/pkg/config"
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgsqlite "github.com/leptonai/gpud/pkg/sqlite"
@@ -84,7 +85,7 @@ func TestParseInfinibandExcludeDevices(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			got := parseInfinibandExcludeDevices(tt.input)
+			got := common.ParseInfinibandExcludeDevices(tt.input)
 			assert.Equal(t, tt.want, got)
 		})
 	}
