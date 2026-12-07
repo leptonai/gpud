@@ -1,5 +1,13 @@
 # Components
 
+## Persistence mode
+
+GPUd reports a supported GPU as Unhealthy when persistence is disabled. If NVML reports disabled, GPUd checks whether `nvidia-persistenced` holds the GPU's character device open. GPUd matches open GPU devices by their driver major and NVML minor number. If the daemon holds no GPU devices, GPUd can confirm disabled persistence even when the minor number is unavailable. Confirming absence requires visibility into host processes and their file descriptors, including a procfs mount with `hidepid` off. The Kubernetes deployment uses `hostPID: true`.
+
+After one hour of confirmed disabled observations for the same GPU, GPUd suggests `HARDWARE_INSPECTION` and lists each GPU UUID that reached the threshold. Recovery, an inconclusive check for that GPU, or more than two minutes between observations clears its timer. A query failure on another GPU leaves the timer running. An NVML error indicating that a GPU was lost or requires a reset takes precedence in the suggested action. GPUd measures gaps using Linux boot time, including time spent suspended. With the daemon database, a gap of up to two minutes across a GPUd restart on the same boot preserves elapsed time.
+
+NVIDIA documents disabled as the Linux driver default. The one-hour threshold is GPUd policy for hosts configured to require persistence mode. A GPU can remain initialized with persistence mode disabled, for example when the driver uses GPU init-on-probe. Check the affected GPU UUID and the host's startup configuration. Where persistence is required, an administrator can enable it immediately with `nvidia-smi -i <GPU UUID> -pm 1` and verify it on the next check. Configure startup separately to restore the setting after reboot. [NVIDIA driver persistence guide](https://docs.nvidia.com/deploy/driver-persistence/latest/persistence-daemon.html) · [NVIDIA System Management Interface](https://docs.nvidia.com/deploy/nvidia-smi/)
+
 ## Fabric registration
 
 On multi-GPU systems advertising NVML fabric-state support, the NVLink and
@@ -149,7 +157,7 @@ representative production hardware qualification remain release requirements.
 - [**`accelerator-nvidia-nccl`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/nccl): Monitors the NCCL (NVIDIA Collective Communications Library) status. Optional, enabled if the host has NVIDIA GPUs.
 - [**`accelerator-nvidia-nvlink`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/nvlink): Monitors NVIDIA NVLink ports and peer connectivity after [fabric registration](#fabric-registration).
 - [**`accelerator-nvidia-peermem`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/peermem): Monitors the peermem module status. Optional, enabled if the host has NVIDIA GPUs.
-- [**`accelerator-nvidia-persistence-mode`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/persistence-mode): Tracks the NVIDIA persistence mode.
+- [**`accelerator-nvidia-persistence-mode`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/persistence-mode): Checks the effective Linux GPU persistence mode. See [persistence mode](#persistence-mode) for escalation and repair guidance.
 - [**`accelerator-nvidia-power`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/power): Tracks the NVIDIA per-GPU power usage.
 - [**`accelerator-nvidia-processes`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/processes): Tracks the NVIDIA per-GPU processes.
 - [**`accelerator-nvidia-remapped-rows`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/remapped-rows): Tracks the NVIDIA per-GPU remapped rows (which indicates whether to reset the GPU or not).
