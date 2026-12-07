@@ -3,6 +3,9 @@ package scan
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
 	"time"
 
 	"github.com/urfave/cli"
@@ -23,6 +26,41 @@ import (
 	"github.com/leptonai/gpud/pkg/scan"
 )
 
+// OnUsageError handles failures that occur before the scan action is called.
+// urfave/cli discards the parsed flag set on error, so consult the original
+// arguments for the requested output format.
+func OnUsageError(ctx *cli.Context, err error, _ bool) error {
+	args := ctx.Parent().Args().Tail()
+	takesValue := make(map[string]bool)
+	for _, flag := range ctx.Command.Flags {
+		if f, ok := flag.(cli.DocGenerationFlag); ok && f.TakesValue() {
+			for _, name := range strings.Split(flag.GetName(), ",") {
+				name = strings.TrimSpace(name)
+				takesValue["-"+name] = true
+				takesValue["--"+name] = true
+			}
+		}
+	}
+	var format string
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		name, value, hasValue := strings.Cut(args[i], "=")
+		if takesValue[name] && !hasValue && i+1 < len(args) && args[i+1] != "--" {
+			i++
+			value = args[i]
+		}
+		if name == "--output-format" || name == "-output-format" {
+			format, _ = common.ParseOutputFormat(value)
+		}
+	}
+	if format == common.OutputFormatJSON {
+		return common.WrapOutputError(format, "scan_failed", err)
+	}
+
+	_, _ = fmt.Fprintf(ctx.App.Writer, "Incorrect Usage: %s\n\n", err)
+	_ = cli.ShowCommandHelp(ctx, ctx.Command.Name)
+	return err
+}
+
 func CreateCommand() func(*cli.Context) error {
 	return func(cliContext *cli.Context) (retErr error) {
 		outputFormat, err := common.ParseOutputFormat(cliContext.String("output-format"))
@@ -32,6 +70,12 @@ func CreateCommand() func(*cli.Context) error {
 		defer func() {
 			retErr = common.WrapOutputError(outputFormat, "scan_failed", retErr)
 		}()
+
+		var jsonWriter io.Writer
+		if outputFormat == common.OutputFormatJSON {
+			log.SetLogger(nil)
+			jsonWriter = cliContext.App.Writer
+		}
 
 		eventsRetentionPeriod := cliContext.Duration("events-retention-period")
 		if eventsRetentionPeriod <= 0 {
@@ -62,7 +106,7 @@ func CreateCommand() func(*cli.Context) error {
 		}
 
 		return cmdScan(
-			outputFormat,
+			jsonWriter,
 			cliContext.String("log-level"),
 			cliContext.Int("gpu-count"),
 			cliContext.String("infiniband-expected-port-states"),
@@ -88,7 +132,7 @@ func CreateCommand() func(*cli.Context) error {
 }
 
 func cmdScan(
-	outputFormat string,
+	jsonWriter io.Writer,
 	logLevel string,
 	gpuCount int,
 	infinibandExpectedPortStates string,
@@ -114,16 +158,14 @@ func cmdScan(
 	if err != nil {
 		return err
 	}
-	if outputFormat == common.OutputFormatJSON {
-		log.SetLogger(nil)
-	} else {
+	if jsonWriter == nil {
 		log.SetLogger(log.CreateLogger(zapLvl, ""))
 	}
 
 	log.Logger.Debugw("starting scan command")
 	var opts []scan.OpOption
-	if outputFormat == common.OutputFormatJSON {
-		opts = append(opts, scan.WithJSONOutput(true))
+	if jsonWriter != nil {
+		opts = append(opts, scan.WithJSONWriter(jsonWriter))
 	}
 
 	if gpuCount > 0 {

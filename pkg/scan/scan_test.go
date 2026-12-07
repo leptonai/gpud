@@ -16,6 +16,7 @@ import (
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/components"
+	nvidiaprocesses "github.com/leptonai/gpud/components/accelerator/nvidia/processes"
 	"github.com/leptonai/gpud/components/all"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
@@ -30,6 +31,7 @@ type mockCheckResult struct {
 	healthStateType apiv1.HealthStateType
 	stringOutput    string
 	queryError      string
+	extraInfo       map[string]string
 	actions         *apiv1.SuggestedActions
 }
 
@@ -56,6 +58,7 @@ func (m *mockCheckResult) HealthStates() apiv1.HealthStates {
 			Health:           m.healthStateType,
 			Reason:           m.summary,
 			Error:            m.queryError,
+			ExtraInfo:        m.extraInfo,
 			SuggestedActions: m.actions,
 		},
 	}
@@ -209,6 +212,24 @@ func TestWriteJSONScanReport(t *testing.T) {
 	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, got.States[0].SuggestedActions.RepairActions)
 }
 
+func TestScanJSONOmitsGPUProcessDiagnostics(t *testing.T) {
+	check := &mockCheckResult{
+		componentName:   nvidiaprocesses.Name,
+		healthStateType: apiv1.HealthStateTypeUnhealthy,
+		queryError:      "device query failed",
+		extraInfo:       map[string]string{"data": `{"cmd_args":["worker","--token=fixture-secret"]}`},
+	}
+	var out bytes.Buffer
+	report := jsonScanReport{Components: []jsonScanComponent{toJSONScanComponent(check)}}
+	require.NoError(t, writeJSONScanReport(&out, report))
+	assert.NotContains(t, out.String(), "fixture-secret")
+	assert.NotContains(t, out.String(), "extra_info")
+	assert.Equal(t, check.queryError, report.Components[0].States[0].Error)
+
+	check.componentName = "another-component"
+	assert.Equal(t, check.extraInfo, toJSONScanComponent(check).States[0].ExtraInfo)
+}
+
 func TestWriteJSONScanReportEmptyComponents(t *testing.T) {
 	var stdout bytes.Buffer
 	require.NoError(t, writeJSONScanReport(&stdout, jsonScanReport{
@@ -229,23 +250,19 @@ func TestScanJSONOutputContainsOnlyJSON(t *testing.T) {
 		getProvider = func(context.Context, string) *providers.Info { return nil }
 		defer func() { getProvider = originalProvider }()
 
-		oldStdout := os.Stdout
-		r, w, err := os.Pipe()
+		capture, err := os.CreateTemp(t.TempDir(), "report")
 		require.NoError(t, err)
-		os.Stdout = w
-		defer func() { os.Stdout = oldStdout }()
-		defer func() { _ = r.Close() }()
-
-		scanErr := Scan(context.Background(), WithJSONOutput(true))
-		require.NoError(t, w.Close())
-		require.NoError(t, scanErr)
-
-		var buf bytes.Buffer
-		_, err = buf.ReadFrom(r)
+		originalStdout := os.Stdout
+		os.Stdout = capture
+		defer func() {
+			os.Stdout = originalStdout
+			_ = capture.Close()
+		}()
+		require.NoError(t, Scan(context.Background(), WithJSONOutput(true)))
+		data, err := os.ReadFile(capture.Name())
 		require.NoError(t, err)
-		require.True(t, json.Valid(buf.Bytes()), buf.String())
 		var report jsonScanReport
-		require.NoError(t, json.Unmarshal(buf.Bytes(), &report))
+		require.NoError(t, json.Unmarshal(data, &report))
 		assert.NotNil(t, report.MachineInfo)
 		assert.Empty(t, report.Components)
 	})
@@ -315,20 +332,21 @@ func TestScanJSONOutputPreservesComponentResults(t *testing.T) {
 		getProvider = func(context.Context, string) *providers.Info { return nil }
 		defer func() { getProvider = originalProvider }()
 
+		// Capture direct prints separately so they cannot bypass the selected writer.
 		originalStdout := os.Stdout
-		r, w, err := os.Pipe()
+		capture, err := os.CreateTemp(t.TempDir(), "stdout")
 		require.NoError(t, err)
-		os.Stdout = w
-		defer func() { os.Stdout = originalStdout }()
-		defer func() { _ = r.Close() }()
-
-		scanErr := Scan(context.Background(), WithJSONOutput(true))
-		require.NoError(t, w.Close())
-		require.NoError(t, scanErr)
+		os.Stdout = capture
+		defer func() {
+			os.Stdout = originalStdout
+			_ = capture.Close()
+		}()
 
 		var stdout bytes.Buffer
-		_, err = stdout.ReadFrom(r)
+		require.NoError(t, Scan(context.Background(), WithJSONWriter(&stdout)))
+		info, err := capture.Stat()
 		require.NoError(t, err)
+		assert.Zero(t, info.Size())
 		// json.Valid rejects log prefixes, extra JSON documents, and trailing text.
 		require.True(t, json.Valid(stdout.Bytes()), stdout.String())
 		assert.NotContains(t, stdout.String(), cmdcommon.CheckMark)

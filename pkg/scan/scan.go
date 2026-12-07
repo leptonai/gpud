@@ -7,12 +7,14 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"time"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/components"
 	nvidiainfiniband "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband"
+	nvidiaprocesses "github.com/leptonai/gpud/components/accelerator/nvidia/processes"
 	"github.com/leptonai/gpud/components/all"
 	nvidiacommon "github.com/leptonai/gpud/pkg/config/common"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
@@ -38,12 +40,21 @@ type jsonScanReport struct {
 }
 
 func toJSONScanComponent(result components.CheckResult) jsonScanComponent {
+	component := result.ComponentName()
 	states := result.HealthStates()
+	if component == nvidiaprocesses.Name {
+		// The process diagnostic payload includes workload arguments and
+		// environment values. Keep them out of exported health reports.
+		states = slices.Clone(states)
+		for i := range states {
+			states[i].ExtraInfo = nil
+		}
+	}
 	if states == nil {
 		states = apiv1.HealthStates{}
 	}
 	return jsonScanComponent{
-		Component: result.ComponentName(),
+		Component: component,
 		Health:    result.HealthStateType(),
 		Summary:   result.Summary(),
 		States:    states,
@@ -84,7 +95,7 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 		return err
 	}
 
-	if !op.jsonOutput {
+	if op.jsonWriter == nil {
 		fmt.Printf("\n\n%s scanning the host (GOOS %s)\n\n", cmdcommon.InProgress, runtime.GOOS)
 	}
 
@@ -118,13 +129,13 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 	if err != nil {
 		return err
 	}
-	if !op.jsonOutput {
+	if op.jsonWriter == nil {
 		fmt.Printf("\n%s machine info\n", cmdcommon.CheckMark)
 		mi.RenderTable(os.Stdout)
 	}
 
 	providerInfo := getProvider(ctx, "")
-	if providerInfo != nil && !op.jsonOutput {
+	if providerInfo != nil && op.jsonWriter == nil {
 		fmt.Printf("\n%s provider info\n", cmdcommon.CheckMark)
 		providerInfo.RenderTable(os.Stdout)
 	}
@@ -174,15 +185,15 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 			continue
 		}
 		result := c.Check()
-		if op.jsonOutput {
+		if op.jsonWriter != nil {
 			report.Components = append(report.Components, toJSONScanComponent(result))
 		} else {
 			printSummary(result)
 		}
 	}
 
-	if op.jsonOutput {
-		return writeJSONScanReport(os.Stdout, report)
+	if op.jsonWriter != nil {
+		return writeJSONScanReport(op.jsonWriter, report)
 	}
 
 	fmt.Printf("\n\n%s scan complete\n\n", cmdcommon.CheckMark)

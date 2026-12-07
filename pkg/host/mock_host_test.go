@@ -601,7 +601,7 @@ func TestEventConstants(t *testing.T) {
 
 func TestBootTime_ZeroValue(t *testing.T) {
 	mockey.PatchConvey("BootTime returns zero when boot time is 0", t, func() {
-		saved := currentBootTimeUnixSeconds
+		saved := BootTimeUnixSeconds()
 		defer func() { currentBootTimeUnixSeconds = saved }()
 
 		currentBootTimeUnixSeconds = 0
@@ -612,7 +612,7 @@ func TestBootTime_ZeroValue(t *testing.T) {
 
 func TestBootTime_NonZero(t *testing.T) {
 	mockey.PatchConvey("BootTime returns correct time for non-zero", t, func() {
-		saved := currentBootTimeUnixSeconds
+		saved := BootTimeUnixSeconds()
 		defer func() { currentBootTimeUnixSeconds = saved }()
 
 		currentBootTimeUnixSeconds = 1700000000 // Nov 14, 2023

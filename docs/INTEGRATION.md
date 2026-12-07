@@ -40,10 +40,13 @@ gpud scan --output-format json > scan.json
 jq '.components[] | select(.health != "Healthy")' scan.json
 ```
 
-The default `gpud scan` output remains human-readable. JSON mode emits a
-single object containing `machine_info`, optional `provider`, and a `components`
+Bare `gpud scan` prints the human-readable report. With `--output-format json`,
+the command writes one object to stdout and keeps stderr empty, including when
+`--log-level debug` is set. The object contains `machine_info`, optional `provider`, and a `components`
 array. Each supported component includes its name, health, summary, and
 structured `states` (including errors and suggested actions when present).
+Scan JSON omits the GPU process diagnostic payload because workload command lines
+can contain credentials.
 
 The JSON result represents a one-shot check, not cached daemon state.
 A scan that successfully completes can still contain `Unhealthy` or `Degraded`

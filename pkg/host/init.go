@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -35,9 +36,8 @@ var (
 	currentSystemUUID          string
 )
 
-func init() {
-	loadInfo()
-}
+// Probe the host on first use so callers can configure logging before discovery.
+var ensureHostInfo = sync.OnceFunc(loadInfo)
 
 func loadInfo() {
 	var err error
@@ -150,91 +150,112 @@ func loadInfo() {
 }
 
 func HostID() string {
+	ensureHostInfo()
 	return currentHostID
 }
 
 func Arch() string {
+	ensureHostInfo()
 	return currentArch
 }
 
 func CPUVendorID() string {
+	ensureHostInfo()
 	return currentVendorID
 }
 
 func CPUModelName() string {
+	ensureHostInfo()
 	return currentCPUModelName
 }
 
 func CPUModel() string {
+	ensureHostInfo()
 	return currentCPUModel
 }
 
 func CPUFamily() string {
+	ensureHostInfo()
 	return currentCPUFamily
 }
 
 func CPULogicalCores() int {
+	ensureHostInfo()
 	return currentCPULogicalCores
 }
 
 func KernelVersion() string {
+	ensureHostInfo()
 	return currentKernelVersion
 }
 
 func Platform() string {
+	ensureHostInfo()
 	return currentPlatform
 }
 
 func PlatformFamily() string {
+	ensureHostInfo()
 	return currentPlatformFamily
 }
 
 func PlatformVersion() string {
+	ensureHostInfo()
 	return currentPlatformVersion
 }
 
 func BootTimeUnixSeconds() uint64 {
+	ensureHostInfo()
 	return currentBootTimeUnixSeconds
 }
 
 // BootTime returns the host boot time in UTC. A zero value indicates the boot
 // time could not be determined during initialization.
 func BootTime() time.Time {
-	if currentBootTimeUnixSeconds == 0 {
+	seconds := BootTimeUnixSeconds()
+	if seconds == 0 {
 		return time.Time{}
 	}
 
-	return time.Unix(int64(currentBootTimeUnixSeconds), 0).UTC()
+	return time.Unix(int64(seconds), 0).UTC()
 }
 
 func BootID() string {
+	ensureHostInfo()
 	return currentBootID
 }
 
 func MachineID() string {
+	ensureHostInfo()
 	return currentMachineID
 }
 
 func DmidecodeUUID() string {
+	ensureHostInfo()
 	return currentDmidecodeUUID
 }
 
 func VirtualizationEnv() VirtualizationEnvironment {
+	ensureHostInfo()
 	return currentVirtEnv
 }
 
 func SystemManufacturer() string {
+	ensureHostInfo()
 	return currentSystemManufacturer
 }
 
 func OSMachineID() string {
+	ensureHostInfo()
 	return currentOSMachineID
 }
 
 func OSName() string {
+	ensureHostInfo()
 	return currentOSName
 }
 
 func SystemUUID() string {
+	ensureHostInfo()
 	return currentSystemUUID
 }

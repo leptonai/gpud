@@ -1,6 +1,7 @@
 package e2e_test
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -104,11 +105,15 @@ var _ = Describe("[GPUD E2E]", Ordered, func() {
 		Expect(err).ToNot(HaveOccurred(), "failed to mock lspci")
 
 		By("start gpud scan")
-		cmd = exec.CommandContext(gCtx, os.Getenv("GPUD_BIN"), "scan")
-		b, err := cmd.CombinedOutput()
-		Expect(err).NotTo(HaveOccurred(), fmt.Sprintf("failed to run gpud scan:\n%s", string(b)))
-		GinkgoLogr.Info("gpud scan successfully", "output", string(b))
-		fmt.Println("'gpud scan' OUTPUT:", string(b))
+		cmd = exec.CommandContext(gCtx, os.Getenv("GPUD_BIN"), "scan", "--output-format=json", "--log-level=debug")
+		var scanStderr bytes.Buffer
+		cmd.Stderr = &scanStderr
+		output, err := cmd.Output()
+		Expect(err).NotTo(HaveOccurred(), "scan stdout: %s\nscan stderr: %s", output, scanStderr.String())
+		Expect(scanStderr.String()).To(BeEmpty())
+		var report struct{ Components []json.RawMessage }
+		Expect(json.Unmarshal(output, &report)).To(Succeed())
+		Expect(report.Components).NotTo(BeEmpty())
 
 		By("get an available port")
 		listener, err := net.Listen("tcp", "localhost:0")
