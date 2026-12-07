@@ -36,7 +36,7 @@ const (
 	// (e.g., "LinkUp").
 	historyTableColumnPhysicalState = "physical_state"
 
-	// historyTableColumnRateGBSec represents the rate of the port in GB/s.
+	// historyTableColumnRateGBSec represents the rate of the port in Gb/s.
 	historyTableColumnRateGBSec = "rate_gb_sec"
 
 	// historyTableColumnTotalLinkDowned represents the total number of link downed events.
@@ -50,6 +50,10 @@ const (
 
 	// historyTableColumnExtraInfo represents the extra information of the port.
 	historyTableColumnExtraInfo = "extra_info"
+
+	// Store counter availability separately because existing history tables
+	// require an integer in total_link_downed. Older rows have no marker.
+	linkDownedUnavailable = "link_downed_unavailable"
 )
 
 var _ Store = &ibPortsStore{}

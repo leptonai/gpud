@@ -58,7 +58,7 @@ type Counters struct {
 	// This indicates security policy violations or configuration issues.
 	PortRcvConstraintErrors *uint64 `json:"port_rcv_constraint_errors"`
 
-	// PortRcvData from counters/port_rcv_data - Total number of data octets (bytes) received by this port, divided by 4.
+	// PortRcvData from counters/port_rcv_data - Total bytes received. The reader converts the four-octet units reported by sysfs.
 	// This is the primary metric for measuring inbound data throughput.
 	PortRcvData *uint64 `json:"port_rcv_data"`
 
@@ -86,7 +86,7 @@ type Counters struct {
 	// This indicates attempts to send packets violating security policies.
 	PortXmitConstraintErrors *uint64 `json:"port_xmit_constraint_errors"`
 
-	// PortXmitData from counters/port_xmit_data - Total number of data octets (bytes) transmitted from this port, divided by 4.
+	// PortXmitData from counters/port_xmit_data - Total bytes transmitted. The reader converts the four-octet units reported by sysfs.
 	// This is the primary metric for measuring outbound data throughput.
 	PortXmitData *uint64 `json:"port_xmit_data"`
 
@@ -289,7 +289,7 @@ type Port struct {
 	// e.g., 400 Gb/s * 125000000 = 50000000000 bytes/second.
 	Rate uint64 `json:"rate"`
 
-	// RateGBSec is the rate in GB/s.
+	// RateGBSec is the rate in Gb/s.
 	RateGBSec float64 `json:"rate_gb_sec"`
 
 	// Counters is the counters from /sys/class/infiniband/<Name>/ports/<Port>/counters.

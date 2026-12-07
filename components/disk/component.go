@@ -110,7 +110,7 @@ const (
 
 // New creates a disk component.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
-	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), kmsg.NewSyncer)
+	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), gpudInstance.NewKernelSyncer)
 }
 
 func newComponent(
@@ -120,7 +120,7 @@ func newComponent(
 	newKmsgSyncerFunc func(ctx context.Context, matchFunc kmsg.MatchFunc, eventBucket eventstore.Bucket, opts ...kmsg.OpOption) (*kmsg.Syncer, error),
 ) (components.Component, error) {
 	if newKmsgSyncerFunc == nil {
-		newKmsgSyncerFunc = kmsg.NewSyncer
+		newKmsgSyncerFunc = gpudInstance.NewKernelSyncer
 	}
 
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
@@ -228,6 +228,7 @@ func newComponent(
 				kmsg.WithCacheKeyTruncateSeconds(300),
 			)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -316,7 +317,7 @@ func (c *component) Check() components.CheckResult {
 	}()
 
 	// Check for disk failure events from kmsg (only if event store is available)
-	if c.eventBucket != nil && c.rebootEventStore != nil {
+	if c.eventBucket != nil {
 		// Query recent events to check for disk failures
 		recentEvents, err := c.eventBucket.Get(c.ctx, cr.ts.Add(-c.lookbackPeriod))
 		if err != nil {
@@ -396,16 +397,18 @@ func (c *component) Check() components.CheckResult {
 			len(beyondEndOfDeviceEvents) > 0 ||
 			len(bufferIOErrorEvents) > 0 ||
 			len(superblockWriteErrorEvents) > 0
-		if hasFailures {
-			// Look up past events to derive the suggested actions
-			rebootEvents, err := c.rebootEventStore.GetRebootEvents(c.ctx, cr.ts.Add(-c.lookbackPeriod))
+		var rebootEvents eventstore.Events
+		canSuggestRepair := hasFailures && c.rebootEventStore != nil
+		if canSuggestRepair {
+			rebootEvents, err = c.rebootEventStore.GetRebootEvents(c.ctx, cr.ts.Add(-c.lookbackPeriod))
 			if err != nil {
+				canSuggestRepair = false
 				cr.err = err
-				cr.health = apiv1.HealthStateTypeUnhealthy
-				log.Logger.Warnw("failed to get reboot events", "error", cr.err)
-				return cr
+				cr.reason = "failed to get reboot events"
+				log.Logger.Warnw(cr.reason, "error", cr.err)
 			}
-
+		}
+		if canSuggestRepair {
 			// Process RAID failure events
 			if len(raidFailureEvents) > 0 {
 				suggestedActions := eventstore.EvaluateSuggestedActions(rebootEvents, raidFailureEvents, 2)

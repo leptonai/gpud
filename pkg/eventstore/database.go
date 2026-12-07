@@ -13,6 +13,7 @@ import (
 
 	"github.com/leptonai/gpud/pkg/log"
 	pkgmetricsrecorder "github.com/leptonai/gpud/pkg/metrics/recorder"
+	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
 const schemaVersion = "v0_5_0"
@@ -84,12 +85,13 @@ func (d *database) Bucket(name string, opts ...OpOption) (Bucket, error) {
 
 	// actual check interval should be lower than the retention period
 	// in case of GPUd restarts
-	purgeInterval := d.retention / 5
+	retention := d.retention
+	purgeInterval := retention / 5
 	if purgeInterval < time.Second {
 		purgeInterval = time.Second
 	}
 	if op.disablePurge {
-		d.retention = 0
+		retention = 0
 		purgeInterval = 0
 	}
 
@@ -102,7 +104,7 @@ func (d *database) Bucket(name string, opts ...OpOption) (Bucket, error) {
 		return nil, fmt.Errorf("failed to drop legacy table %q: %w", legacyTable, err)
 	}
 
-	return newTable(d.dbRW, d.dbRO, name, d.retention, purgeInterval)
+	return newTable(d.dbRW, d.dbRO, name, retention, purgeInterval)
 }
 
 func newTable(dbRW *sql.DB, dbRO *sql.DB, name string, retention time.Duration, purgeInterval time.Duration) (*table, error) {
@@ -183,7 +185,23 @@ func (t *table) Find(ctx context.Context, ev Event) (*Event, error) {
 
 // Get queries the event in the descending order of timestamp (latest event first).
 func (t *table) Get(ctx context.Context, since time.Time) (Events, error) {
-	return getEvents(ctx, t.dbRO, t.table, since)
+	return getEvents(ctx, t.dbRO, t.table, since, nil, 0)
+}
+
+// GetByName returns events with the given name, newest first. A zero limit returns all matches.
+func (t *table) GetByName(ctx context.Context, since time.Time, name string, limit int) (Events, error) {
+	return getEvents(ctx, t.dbRO, t.table, since, &name, limit)
+}
+
+// ReadEventsByName reads an existing component bucket without initializing its schema.
+// A state database without that bucket has no matching events.
+func ReadEventsByName(ctx context.Context, dbRO *sql.DB, component, name string, since time.Time) (Events, error) {
+	tableName := defaultTableName(component, schemaVersion)
+	exists, err := sqlite.TableExists(ctx, dbRO, tableName)
+	if err != nil || !exists {
+		return nil, err
+	}
+	return getEvents(ctx, dbRO, tableName, since, &name, 0)
 }
 
 // Latest queries the latest event, returns nil if no event found.
@@ -324,17 +342,24 @@ SELECT %s, %s, %s, %s, %s FROM %s WHERE %s = ? AND %s = ? AND %s = ?`,
 }
 
 // Returns the event in the descending order of timestamp (latest event first).
-func getEvents(ctx context.Context, db *sql.DB, tableName string, since time.Time) (Events, error) {
+func getEvents(ctx context.Context, db *sql.DB, tableName string, since time.Time, name *string, limit int) (Events, error) {
 	query := fmt.Sprintf(`SELECT %s, %s, %s, %s, %s
-FROM %s
-WHERE %s > ?
-ORDER BY %s DESC`,
+FROM "%s"
+WHERE %s > ?`,
 		columnTimestamp, columnName, columnType, columnMessage, columnExtraInfo,
-		tableName,
-		columnTimestamp,
+		strings.ReplaceAll(tableName, `"`, `""`),
 		columnTimestamp,
 	)
 	params := []any{since.UTC().Unix()}
+	if name != nil {
+		query += " AND " + columnName + " = ?"
+		params = append(params, *name)
+	}
+	query += " ORDER BY " + columnTimestamp + " DESC"
+	if limit > 0 {
+		query += " LIMIT ?"
+		params = append(params, limit)
+	}
 
 	start := time.Now()
 	rows, err := db.QueryContext(ctx, query, params...)
@@ -358,8 +383,8 @@ ORDER BY %s DESC`,
 		}
 		events = append(events, event)
 	}
-	if len(events) == 0 {
-		return nil, nil
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return events, nil
 }

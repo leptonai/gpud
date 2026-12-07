@@ -48,7 +48,7 @@ type snapshotErrorRows struct {
 }
 
 func (*snapshotErrorRows) Columns() []string {
-	return []string{"timestamp", "state", "total_link_downed"}
+	return []string{"timestamp", "state", "total_link_downed", "link_downed_unavailable"}
 }
 func (*snapshotErrorRows) Close() error { return nil }
 func (r *snapshotErrorRows) Next(dest []driver.Value) error {
@@ -56,7 +56,7 @@ func (r *snapshotErrorRows) Next(dest []driver.Value) error {
 		return r.err
 	}
 	r.readRow = true
-	dest[0], dest[1], dest[2] = int64(1700000000), "active", int64(5)
+	dest[0], dest[1], dest[2], dest[3] = int64(1700000000), "active", int64(5), false
 	return nil
 }
 
@@ -350,14 +350,15 @@ func TestReadDevPortSnapshotsWithInvalidData(t *testing.T) {
 		timestamp TEXT,
 		state TEXT,
 		total_link_downed TEXT,
+		extra_info TEXT,
 		device TEXT,
 		port INTEGER
 	)`, store.historyTable))
 	require.NoError(t, err)
 
 	// Insert data with invalid timestamp format
-	_, err = dbRW.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s VALUES (?, ?, ?, ?, ?)`,
-		store.historyTable), "invalid_timestamp", "active", "invalid_number", "mlx5_0", 1)
+	_, err = dbRW.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s VALUES (?, ?, ?, ?, ?, ?)`,
+		store.historyTable), "invalid_timestamp", "active", "invalid_number", "", "mlx5_0", 1)
 	require.NoError(t, err)
 
 	// Test reading snapshots with invalid data

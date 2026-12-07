@@ -54,6 +54,8 @@ func (c *countingEventStore) disableCallCount() int {
 
 func newTestRebootStore(es eventstore.Store) *rebootEventStore {
 	return &rebootEventStore{
+		getBootID:  func() string { return "" },
+		retention:  eventstore.DefaultRetention,
 		eventStore: es,
 	}
 }
@@ -86,22 +88,10 @@ func (s *failingRebootStore) Bucket(name string, _ ...eventstore.OpOption) (even
 
 type failingRebootBucket struct {
 	eventstore.Bucket
-	latestErr   error
 	getErr      error
-	findCalls   int
-	latestCalls int
+	insertErr   error
 	getCalls    int
 	insertCalls int
-}
-
-func (b *failingRebootBucket) Find(context.Context, eventstore.Event) (*eventstore.Event, error) {
-	b.findCalls++
-	return nil, nil
-}
-
-func (b *failingRebootBucket) Latest(context.Context) (*eventstore.Event, error) {
-	b.latestCalls++
-	return nil, b.latestErr
 }
 
 func (b *failingRebootBucket) Get(context.Context, time.Time) (eventstore.Events, error) {
@@ -111,7 +101,7 @@ func (b *failingRebootBucket) Get(context.Context, time.Time) (eventstore.Events
 
 func (b *failingRebootBucket) Insert(context.Context, eventstore.Event) error {
 	b.insertCalls++
-	return nil
+	return b.insertErr
 }
 
 func TestRebootEventStoreErrors(t *testing.T) {
@@ -120,13 +110,13 @@ func TestRebootEventStoreErrors(t *testing.T) {
 		name        string
 		read        bool
 		failure     string
-		findCalls   int
-		latestCalls int
 		getCalls    int
+		insertCalls int
 	}{
 		{name: "record bucket failure", failure: "bucket"},
 		{name: "read bucket failure", read: true, failure: "bucket"},
-		{name: "record latest failure", failure: "latest", findCalls: 1, latestCalls: 1},
+		{name: "record history lookup failure", failure: "get", getCalls: 1},
+		{name: "record insert failure", failure: "insert", getCalls: 1, insertCalls: 1},
 		{name: "read get failure", read: true, failure: "get", getCalls: 1},
 	}
 
@@ -137,8 +127,8 @@ func TestRebootEventStoreErrors(t *testing.T) {
 			switch tt.failure {
 			case "bucket":
 				store.err = sentinel
-			case "latest":
-				bucket.latestErr = sentinel
+			case "insert":
+				bucket.insertErr = sentinel
 			case "get":
 				bucket.getErr = sentinel
 			}
@@ -155,10 +145,8 @@ func TestRebootEventStoreErrors(t *testing.T) {
 			}
 			assert.Equal(t, 1, store.bucketCalls)
 			assert.Equal(t, EventBucketName, store.bucketName)
-			assert.Equal(t, tt.findCalls, bucket.findCalls)
-			assert.Equal(t, tt.latestCalls, bucket.latestCalls)
 			assert.Equal(t, tt.getCalls, bucket.getCalls)
-			assert.Zero(t, bucket.insertCalls)
+			assert.Equal(t, tt.insertCalls, bucket.insertCalls)
 		})
 	}
 }
@@ -214,12 +202,7 @@ func TestRebootEventStoreBucketCaching(t *testing.T) {
 	require.NoError(t, err)
 
 	counting := &countingEventStore{Store: baseStore}
-	rs := &rebootEventStore{
-		getBootTime: func() time.Time {
-			return time.Now().UTC()
-		},
-		eventStore: counting,
-	}
+	rs := newTestRebootStore(counting)
 	t.Cleanup(func() {
 		_ = rs.Close()
 	})
@@ -261,12 +244,7 @@ func TestRebootEventStoreBucketCachingReadFirst(t *testing.T) {
 	require.NoError(t, err)
 
 	counting := &countingEventStore{Store: baseStore}
-	rs := &rebootEventStore{
-		getBootTime: func() time.Time {
-			return time.Now().UTC()
-		},
-		eventStore: counting,
-	}
+	rs := newTestRebootStore(counting)
 	t.Cleanup(func() { _ = rs.Close() })
 
 	ctx := context.Background()
@@ -815,12 +793,8 @@ func TestOSEventStore(t *testing.T) {
 
 		recentTime := time.Now().Add(-1 * time.Hour)
 
-		recorder := &rebootEventStore{
-			getBootTime: func() time.Time {
-				return recentTime
-			},
-			eventStore: store,
-		}
+		recorder := newTestRebootStore(store)
+		recorder.getBootTime = func() time.Time { return recentTime }
 
 		err = recorder.RecordReboot(ctx)
 		assert.NoError(t, err)
@@ -1264,4 +1238,150 @@ func TestGetRebootEventsFiltering(t *testing.T) {
 			assert.Equal(t, EventNameReboot, events[i].Name, "All events should be reboot events")
 		}
 	})
+}
+
+func TestRecordBootWithOtherOSEvents(t *testing.T) {
+	ctx := t.Context()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	store, err := eventstore.New(dbRW, dbRO, 0)
+	require.NoError(t, err)
+	recorder := newTestRebootStore(store)
+	t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+	bucket, err := recorder.getBucket()
+	require.NoError(t, err)
+
+	boot := time.Now().UTC().Truncate(time.Second)
+	previous := boot.Add(-time.Hour)
+	record := func(ts time.Time) {
+		t.Helper()
+		require.NoError(t, recordEvent(ctx, recorder, boot.Add(time.Minute), func() time.Time { return ts }))
+	}
+	record(previous)
+	for _, ts := range []time.Time{boot.Add(-10 * time.Second), boot.Add(10 * time.Second)} {
+		require.NoError(t, bucket.Insert(ctx, eventstore.Event{Time: ts, Name: "kernel_panic"}))
+	}
+	// A malformed diagnostic from another producer must not block boot history.
+	_, err = dbRW.ExecContext(ctx, "UPDATE "+bucket.Name()+" SET extra_info = ? WHERE name = ?", "invalid", "kernel_panic")
+	require.NoError(t, err)
+	record(boot)
+	record(boot.Add(20 * time.Second))    // Same boot with clock jitter.
+	record(previous.Add(2 * time.Minute)) // Older than a recorded boot.
+
+	boots, err := recorder.GetRebootEvents(ctx, previous.Add(-time.Second))
+	require.NoError(t, err)
+	require.Len(t, boots, 2)
+	assert.True(t, boots[0].Time.Equal(boot))
+	assert.True(t, boots[1].Time.Equal(previous))
+}
+
+func TestRecordBootWithConfiguredRetention(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name      string
+		retention time.Duration
+		bootAge   time.Duration
+		want      int
+	}{
+		{"within fourteen days", 14 * day, 5 * day, 1},
+		{"outside one day", day, 2 * day, 0},
+		{"at cutoff", 5 * day, 5 * day, 0},
+		{"purging disabled", 0, 5 * day, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			t.Cleanup(cleanup)
+			store, err := eventstore.New(dbRW, dbRO, tc.retention)
+			require.NoError(t, err)
+			recorder := NewRebootEventStoreWithRetention(store, tc.retention).(*rebootEventStore)
+			t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+			require.NoError(t, recordEvent(t.Context(), recorder, now, func() time.Time { return now.Add(-tc.bootAge) }))
+			require.NoError(t, recordEvent(t.Context(), recorder, now, func() time.Time { return time.Time{} }))
+			events, err := recorder.GetRebootEvents(t.Context(), time.Time{}.Add(-time.Minute))
+			require.NoError(t, err)
+			assert.Len(t, events, tc.want)
+		})
+	}
+}
+
+func TestRecordBootIdentity(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name, firstID, nextID string
+		elapsed               time.Duration
+		want                  int
+	}{
+		{"different boots close together", "first", "second", 20 * time.Second, 2},
+		{"same boot after clock adjustment", "first", "first", 2 * time.Minute, 1},
+		{"upgrading from a timestamp-only record", "", "first", 20 * time.Second, 1},
+		{"missing current ID", "first", "", 20 * time.Second, 1},
+		{"older observation", "first", "second", -2 * time.Minute, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			t.Cleanup(cleanup)
+			store, err := eventstore.New(dbRW, dbRO, 0)
+			require.NoError(t, err)
+			record := func(ts time.Time, id string) {
+				t.Helper()
+				recorder := newTestRebootStore(store)
+				recorder.getBootID = func() string { return id }
+				recorder.getBootTime = func() time.Time { return ts }
+				require.NoError(t, recorder.RecordReboot(t.Context()))
+				require.NoError(t, recorder.Close())
+			}
+			first := now.Add(-time.Hour)
+			record(first, tc.firstID)
+			record(first.Add(tc.elapsed), tc.nextID)
+			recorder := newTestRebootStore(store)
+			t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+			events, err := recorder.GetRebootEvents(t.Context(), time.Time{})
+			require.NoError(t, err)
+			require.Len(t, events, tc.want)
+			assert.Equal(t, first.Unix(), events[len(events)-1].Time.Unix())
+		})
+	}
+}
+
+func TestReadRebootHistoryWithoutHostProbe(t *testing.T) {
+	original := ensureHostInfo
+	t.Cleanup(func() { ensureHostInfo = original })
+	ensureHostInfo = func() { t.Fatal("reading stored reboot history probed the local host") }
+
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	store, err := eventstore.New(dbRW, dbRO, 0)
+	require.NoError(t, err)
+	reader := NewRebootEventStore(store)
+	_, err = reader.GetRebootEvents(t.Context(), time.Time{})
+	require.NoError(t, err)
+}
+
+func TestRebootHistoryWithBasicBucket(t *testing.T) {
+	ctx := t.Context()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	store, err := eventstore.New(dbRW, dbRO, 0)
+	require.NoError(t, err)
+	bucket, err := store.Bucket(EventBucketName)
+	require.NoError(t, err)
+	t.Cleanup(bucket.Close)
+	now := time.Now().UTC().Truncate(time.Second)
+	for i, name := range []string{EventNameReboot, EventNameReboot, "kernel_panic"} {
+		require.NoError(t, bucket.Insert(ctx, eventstore.Event{Time: now.Add(time.Duration(i) * time.Second), Name: name}))
+	}
+	// Expose only the methods required by eventstore.Bucket.
+	basic := struct{ eventstore.Bucket }{bucket}
+	for _, limit := range []int{0, 1} {
+		want, err := rebootEventsSince(ctx, bucket, time.Time{}, limit)
+		require.NoError(t, err)
+		got, err := rebootEventsSince(ctx, basic, time.Time{}, limit)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = rebootEventsSince(canceled, basic, time.Time{}, 0)
+	require.ErrorIs(t, err, context.Canceled)
 }

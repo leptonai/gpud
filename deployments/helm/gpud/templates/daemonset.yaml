@@ -533,6 +533,9 @@ spec:
               if [ -n "${GPUD_COMPONENTS:-}" ]; then
                 set -- "$@" --components="$GPUD_COMPONENTS"
               fi
+              {{- if eq (toString .Values.gpud.experimentalHealthValidation) "true" }}
+              set -- "$@" --experimental-health-validation
+              {{- end }}
 
               set -- "$@" --enable-auto-update={{ .Values.gpud.enableAutoUpdate }}
               set -- "$@" --auto-update-exit-code={{ .Values.gpud.autoUpdateExitCode }}

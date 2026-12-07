@@ -1732,6 +1732,22 @@ func TestComponent_Check_RecordMismatchError(t *testing.T) {
 	}
 }
 
+func TestComponent_Check_MismatchWithoutRebootStore(t *testing.T) {
+	bucket := &mockEventBucket{name: Name}
+	c := &component{
+		ctx:               t.Context(),
+		nvmlInstance:      &mockNVMLInstance{nvmlExists: true, productName: "test-product"},
+		getThresholdsFunc: func() ExpectedGPUCounts { return ExpectedGPUCounts{Count: 1} },
+		getTimeNowFunc:    time.Now,
+		eventBucket:       bucket,
+	}
+	cr := c.Check().(*checkResult)
+	require.NoError(t, cr.err)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+	assert.True(t, bucket.insertCalled)
+	assert.Nil(t, cr.suggestedActions)
+}
+
 // TestComponent_Check_SuggestedActions_NoReboot tests Case 1: no reboot -> GPU mismatch; suggest reboot
 func TestComponent_Check_SuggestedActions_NoReboot(t *testing.T) {
 	ctx := context.Background()

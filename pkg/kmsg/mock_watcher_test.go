@@ -48,6 +48,8 @@ func TestNewWatcher_UptimeErrorWithMockey(t *testing.T) {
 		w, err := NewWatcher()
 		require.Error(t, err)
 		assert.Nil(t, w)
+		_, err = tmp.Stat()
+		require.ErrorIs(t, err, os.ErrClosed)
 	})
 }
 

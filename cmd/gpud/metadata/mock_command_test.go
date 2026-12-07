@@ -405,6 +405,13 @@ func TestCommand_EmptyRebootHistory(t *testing.T) {
 		createMetadataDB(t, stateFile, map[string]string{
 			pkgmetadata.MetadataKeyMachineID: "machine-1",
 		})
+		db, err := sqlite.Open(stateFile)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		_, err = db.ExecContext(t.Context(), "CREATE TABLE components_os_events_v0_4_0 (timestamp INTEGER)")
+		require.NoError(t, err)
+		var schemaBefore, schemaAfter int
+		require.NoError(t, db.QueryRowContext(t.Context(), "PRAGMA schema_version").Scan(&schemaBefore))
 
 		cliContext := newCLIContext(t, []string{
 			"--data-dir", dataDir,
@@ -417,6 +424,8 @@ func TestCommand_EmptyRebootHistory(t *testing.T) {
 
 		assert.Contains(t, output, "Reboot History:")
 		assert.Contains(t, output, "(no reboot events recorded)")
+		require.NoError(t, db.QueryRowContext(t.Context(), "PRAGMA schema_version").Scan(&schemaAfter))
+		assert.Equal(t, schemaBefore, schemaAfter, "reading history must leave the schema intact")
 	})
 }
 

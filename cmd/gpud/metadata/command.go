@@ -114,7 +114,7 @@ func Command(cliContext *cli.Context) error {
 	showRebootHistory := cliContext.Bool("reboot-history")
 	var rebootHistory []rebootHistoryEntry
 	if showRebootHistory {
-		rebootHistory, err = loadRebootHistory(rootCtx, dbRO, stateFile)
+		rebootHistory, err = loadRebootHistory(rootCtx, dbRO)
 		if err != nil {
 			return wrapErr("failed_to_load_reboot_history", err)
 		}
@@ -167,24 +167,9 @@ func Command(cliContext *cli.Context) error {
 	return nil
 }
 
-func loadRebootHistory(ctx context.Context, dbRO *sql.DB, stateFile string) ([]rebootHistoryEntry, error) {
-	log.Logger.Debugw("opening state file for reboot history")
-	dbRW, err := sqlite.Open(stateFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open state file for reboot history: %w", err)
-	}
-	defer func() {
-		_ = dbRW.Close()
-	}()
-
-	eventStore, err := eventstore.New(dbRW, dbRO, eventstore.DefaultRetention)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open event store: %w", err)
-	}
-
-	rebootStore := pkghost.NewRebootEventStore(eventStore)
+func loadRebootHistory(ctx context.Context, dbRO *sql.DB) ([]rebootHistoryEntry, error) {
 	log.Logger.Debugw("loading reboot history")
-	events, err := rebootStore.GetRebootEvents(ctx, time.Time{})
+	events, err := eventstore.ReadEventsByName(ctx, dbRO, pkghost.EventBucketName, pkghost.EventNameReboot, time.Time{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load reboot events: %w", err)
 	}

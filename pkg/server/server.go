@@ -243,7 +243,7 @@ func NewWithListener(ctx context.Context, auditLogger log.AuditLogger, config *l
 		return nil, fmt.Errorf("failed to open events database: %w", err)
 	}
 
-	rebootEventStore := pkghost.NewRebootEventStore(eventStore)
+	rebootEventStore := pkghost.NewRebootEventStoreWithRetention(eventStore, eventsRetentionPeriod)
 
 	// only record once when we create the server instance
 	cctx, ccancel := context.WithTimeout(ctx, time.Minute)
@@ -337,7 +337,8 @@ func NewWithListener(ctx context.Context, auditLogger log.AuditLogger, config *l
 	}
 
 	s.gpudInstance = &components.GPUdInstance{
-		RootCtx: ctx,
+		RootCtx:                      ctx,
+		ExperimentalHealthValidation: config.ExperimentalHealthValidation,
 
 		MachineID: s.machineID,
 
@@ -790,6 +791,7 @@ func (s *Server) replaceSession(ctx context.Context, creds pkgmetadata.SessionCr
 		session.WithComponentsRegistry(s.componentsRegistry),
 		session.WithDataDir(s.dataDir),
 		session.WithDBInMemory(s.dbInMemory),
+		session.WithExperimentalHealthValidation(s.gpudInstance.ExperimentalHealthValidation),
 		session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
 		session.WithMetricsStore(metricsStore),
 		session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {

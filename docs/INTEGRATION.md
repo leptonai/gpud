@@ -135,6 +135,21 @@ unsupported or empty, an external echo is retained only when the address is
 actually assigned to a local interface. Successful provider detection alone
 does not prove that public-address metadata was read.
 
+The CLI reports the external echo separately as `Observed egress IP` in plain
+output and the top-level `egress_ip` field in JSON. For example, a machine behind
+NAT can report `egress_ip: "203.0.113.10"` with `provider.public_ip: ""`.
+An unavailable echo produces `egress_ip: ""` and plain output shows `unavailable`.
+An empty public address means that GPUd could not verify an assignment. Plain
+output shows `Public IP assignment: unverified` in this case.
+
+The [NVIDIA BYOC network requirements][byoc-network] require outbound access
+and recommend a dedicated public IP per machine. The echo reports the address
+seen by that service, which may belong to a NAT gateway or proxy. GPUd does
+not test inbound reachability. Even with an assigned public IP, inbound
+connections depend on routing, firewall rules, and a listening service.
+
+[byoc-network]: https://docs.nvidia.com/dgx-cloud/lepton/compute/bring-your-own-compute/requirements/index.html#network-requirements
+
 Private, loopback, link-local and RFC 6598 shared addresses are not public
 assignments. If local assignments cannot be enumerated, the fallback stays empty
 rather than guessing. A dedicated 1:1 public mapping that is not present on a

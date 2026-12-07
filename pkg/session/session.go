@@ -42,19 +42,22 @@ import (
 )
 
 type Op struct {
-	auditLogger         log.AuditLogger
-	machineID           string
-	machineProof        string
-	storedLogin         *pkgmetadata.SessionCredentials
-	pipeInterval        time.Duration
-	enableAutoUpdate    bool
-	autoUpdateExitCode  int
-	rebootCommands      string
-	containerd          configcommon.ContainerdConfig
-	skipUpdateConfig    bool
-	componentsRegistry  components.Registry
-	dataDir             string
-	dbInMemory          bool
+	auditLogger        log.AuditLogger
+	machineID          string
+	machineProof       string
+	storedLogin        *pkgmetadata.SessionCredentials
+	pipeInterval       time.Duration
+	enableAutoUpdate   bool
+	autoUpdateExitCode int
+	rebootCommands     string
+	containerd         configcommon.ContainerdConfig
+	skipUpdateConfig   bool
+	componentsRegistry components.Registry
+	dataDir            string
+	dbInMemory         bool
+
+	experimentalHealthValidation bool
+
 	nvmlInstance        nvidianvml.Instance
 	metricsStore        pkgmetrics.Store
 	savePluginSpecsFunc func(context.Context, pkgcustomplugins.Specs) (bool, error)
@@ -172,6 +175,11 @@ func WithDataDir(dataDir string) OpOption {
 	}
 }
 
+// WithExperimentalHealthValidation preserves the selected collector across auto-updates.
+func WithExperimentalHealthValidation(enabled bool) OpOption {
+	return func(op *Op) { op.experimentalHealthValidation = enabled }
+}
+
 func WithDBInMemory(dbInMemory bool) OpOption {
 	return func(op *Op) {
 		op.dbInMemory = dbInMemory
@@ -234,6 +242,8 @@ type Session struct {
 	token      string
 	dataDir    string
 	dbInMemory bool
+
+	experimentalHealthValidation bool
 
 	dbRW *sql.DB
 	dbRO *sql.DB
@@ -404,6 +414,8 @@ func NewSession(ctx context.Context, epLocalGPUdServer string, epControlPlane st
 		token:        token,
 		dataDir:      dataDir,
 		dbInMemory:   op.dbInMemory,
+
+		experimentalHealthValidation: op.experimentalHealthValidation,
 
 		tokenMu: sync.RWMutex{},
 		dbRW:    op.dbRW,

@@ -48,7 +48,7 @@ func (ss devPortSnapshots) findDrops(device string, port uint, threshold time.Du
 	var downLatest *devPortSnapshot
 	for _, snapshot := range ss {
 		// only "drop" when the "down" events are consecutive
-		if snapshot.state == "active" {
+		if snapshot.state == "active" || snapshot.linkDownedUnavailable {
 			downOldest = nil
 			downLatest = nil
 			continue
