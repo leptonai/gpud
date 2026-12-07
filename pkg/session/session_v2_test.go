@@ -126,6 +126,7 @@ func TestRunV2ConnectionMultiplexesRequestAndResult(t *testing.T) {
 	})
 
 	s := &Session{
+		ctx:            t.Context(),
 		epControlPlane: endpoint,
 		machineID:      "machine-1",
 		machineProof:   "proof",
@@ -365,7 +366,7 @@ func TestRunV2ConnectionRejectsInvalidManagerMessages(t *testing.T) {
 			if reader == nil {
 				reader = make(chan Body, 1)
 			}
-			s := &Session{epControlPlane: endpoint, reader: reader, writer: make(chan Body, 1)}
+			s := &Session{ctx: t.Context(), epControlPlane: endpoint, reader: reader, writer: make(chan Body, 1)}
 			sig := s.runV2Connection(ctx)
 			if sig.statusCode != tt.statusCode || sig.reason != tt.reason {
 				t.Fatalf("runV2Connection() = %+v", sig)
@@ -488,6 +489,7 @@ func TestTryWriteV2RequestHandlesShutdownAndBackpressure(t *testing.T) {
 
 	t.Run("full command queue", func(t *testing.T) {
 		s := &Session{
+			ctx:    t.Context(),
 			reader: make(chan Body, 1),
 			closer: &closeOnce{closer: make(chan any)},
 		}

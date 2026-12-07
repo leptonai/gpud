@@ -321,12 +321,14 @@ func (c *component) Check() components.CheckResult {
 		c.lastMu.Unlock()
 	}()
 
-	if c.nvmlInstance == nil {
+	inst, release := nvidianvml.Acquire(c.nvmlInstance)
+	defer release()
+	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
 		return cr
 	}
-	if !c.nvmlInstance.NVMLExists() {
+	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
 		return cr
@@ -334,7 +336,7 @@ func (c *component) Check() components.CheckResult {
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
-	if err := c.nvmlInstance.InitError(); err != nil {
+	if err := inst.InitError(); err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -344,7 +346,7 @@ func (c *component) Check() components.CheckResult {
 		}
 		return cr
 	}
-	if c.nvmlInstance.ProductName() == "" {
+	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
 		return cr
@@ -384,13 +386,13 @@ func (c *component) Check() components.CheckResult {
 	//   4. collectFabricState() detects the unhealthy state via GetIssues() (fabric_state.go)
 	//   5. This Check() method sets health=Unhealthy based on the report
 	//
-	caps := c.nvmlInstance.Capabilities()
+	caps := inst.Capabilities()
 	// Match the effective family used by NVLink, including product overrides.
 	isRubin := caps.Rubin
 	nonPCIFabric := caps.NonPCIFabricCandidate
 	externalFabric := caps.ExternalFabricCandidate
-	fmRequired := c.nvmlInstance.FabricManagerSupported()
-	if c.nvmlInstance.FabricStateSupported() {
+	fmRequired := inst.FabricManagerSupported()
+	if inst.FabricStateSupported() {
 		cr.FabricStateSupported = true
 
 		// Skip the GPU count check in testing mode (when --gpu-product-name is used).
@@ -422,7 +424,7 @@ func (c *component) Check() components.CheckResult {
 		if !c.testingMode && !nonPCIFabric && c.checkNVSwitchExistsFunc != nil && !c.checkNVSwitchExistsFunc() {
 			log.Logger.Infow("skipping fabric state check because NVSwitch not detected")
 			cr.health = apiv1.HealthStateTypeHealthy
-			cr.reason = c.nvmlInstance.ProductName() + ": NVSwitch not detected, skipping fabric state check"
+			cr.reason = inst.ProductName() + ": NVSwitch not detected, skipping fabric state check"
 			cr.FabricStateReason = cr.reason
 			return cr
 		}
@@ -434,7 +436,7 @@ func (c *component) Check() components.CheckResult {
 			fabric.Report(report).UnsupportedWithoutFabric(caps.ExplicitNVL72, c.checkNVSwitchExistsFunc()) {
 			cr.FabricStateSupported = false
 			cr.health = apiv1.HealthStateTypeHealthy
-			cr.reason = c.nvmlInstance.ProductName() + ": fabric telemetry unsupported and no NVSwitch detected; skipping fabric state check"
+			cr.reason = inst.ProductName() + ": fabric telemetry unsupported and no NVSwitch detected; skipping fabric state check"
 			cr.FabricStateReason = cr.reason
 			return cr
 		}
@@ -492,10 +494,10 @@ func (c *component) Check() components.CheckResult {
 			log.Logger.Warnw("fabric state is not healthy", "reason", report.Reason, "error", report.Err)
 
 			cr.health = apiv1.HealthStateTypeUnhealthy
-			cr.reason = c.nvmlInstance.ProductName() + " with unhealthy fabric state: " + report.Reason
+			cr.reason = inst.ProductName() + " with unhealthy fabric state: " + report.Reason
 		} else {
 			cr.health = apiv1.HealthStateTypeHealthy
-			cr.reason = c.nvmlInstance.ProductName() + " checked fabric state"
+			cr.reason = inst.ProductName() + " checked fabric state"
 		}
 
 		// NVIDIA's NVL72 post-reboot verification includes "Verify that the

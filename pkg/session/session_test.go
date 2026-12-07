@@ -17,6 +17,8 @@ import (
 
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/log"
+	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
+	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
 func TestApplyOpts(t *testing.T) {
@@ -152,25 +154,29 @@ func TestSessionClientRejectsRedirects(t *testing.T) {
 }
 
 func TestStop(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-
-	s := &Session{
-		ctx:         ctx,
-		cancel:      cancel,
-		auditLogger: log.NewNopAuditLogger(),
-		writer:      make(chan Body, 20),
-		reader:      make(chan Body, 20),
-		closer:      &closeOnce{closer: make(chan any)},
-	}
-
-	s.Stop()
-
-	// check if channels are closed
-	if _, ok := <-s.reader; ok {
-		t.Errorf("Reader channel should be closed")
-	}
-	if _, ok := <-s.writer; ok {
-		t.Errorf("Writer channel should be closed")
+	for _, stop := range []string{"stop", "parent cancellation"} {
+		t.Run(stop, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx, stopSession := context.WithCancel(parent)
+			s := &Session{ctx: ctx, cancel: stopSession, reader: make(chan Body)}
+			done := make(chan struct{})
+			go func() {
+				s.serve()
+				close(done)
+			}()
+			if stop == "stop" {
+				s.Stop()
+			} else {
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("request loop did not exit")
+			}
+			s.Stop()
+		})
 	}
 }
 
@@ -373,57 +379,8 @@ func TestStartWriterAndReader(t *testing.T) {
 	waitForExit(readerChans, "reader")
 	waitForExit(writerChans, "writer")
 
-	// Give a bit of time for any pending operations
-	time.Sleep(100 * time.Millisecond)
-
-	// Check if context is already done before calling Stop
-	select {
-	case <-s.ctx.Done():
-		t.Log("Context already canceled before Stop()")
-	default:
-		t.Log("Context still active before Stop()")
-	}
-
 	s.Stop()
-
-	// Give Stop() time to complete
-	time.Sleep(100 * time.Millisecond)
-
-	// Drain any remaining messages and check if channels are closed
-	// A closed channel with data will still return ok=true until drained
-	// First, drain reader channel
-	readerDrainTimeout := time.After(1 * time.Second)
-readerDrain:
-	for {
-		select {
-		case _, ok := <-s.reader:
-			if !ok {
-				// Channel is closed, good
-				break readerDrain
-			}
-			// Still has messages, continue draining
-		case <-readerDrainTimeout:
-			t.Errorf("Reader channel should be closed but timeout while draining")
-			break readerDrain
-		}
-	}
-
-	// Then, drain writer channel
-	writerDrainTimeout := time.After(1 * time.Second)
-writerDrain:
-	for {
-		select {
-		case _, ok := <-s.writer:
-			if !ok {
-				// Channel is closed, good
-				break writerDrain
-			}
-			// Still has messages, continue draining
-		case <-writerDrainTimeout:
-			t.Errorf("Writer channel should be closed but timeout while draining")
-			break writerDrain
-		}
-	}
+	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
 }
 
 func TestReaderWriterServerError(t *testing.T) {
@@ -482,12 +439,7 @@ func TestReaderWriterServerError(t *testing.T) {
 	}
 
 	s.Stop()
-	if _, ok := <-s.reader; ok {
-		t.Errorf("Reader channel should be closed")
-	}
-	if _, ok := <-s.writer; ok {
-		t.Errorf("Writer channel should be closed")
-	}
+	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
 }
 
 func TestCreateHTTPClient(t *testing.T) {
@@ -962,24 +914,7 @@ func TestSessionKeepAlive(t *testing.T) {
 	// Should be able to stop cleanly
 	s.Stop()
 
-	// Channels should be closed
-	select {
-	case _, ok := <-s.reader:
-		if ok {
-			t.Error("Reader channel should be closed")
-		}
-	default:
-		// Channel might be empty but closed, which is fine
-	}
-
-	select {
-	case _, ok := <-s.writer:
-		if ok {
-			t.Error("Writer channel should be closed")
-		}
-	default:
-		// Channel might be empty but closed, which is fine
-	}
+	require.ErrorIs(t, s.ctx.Err(), context.Canceled)
 }
 
 func TestLastPackageTimestamp(t *testing.T) {
@@ -1031,4 +966,27 @@ func TestLastPackageTimestamp(t *testing.T) {
 	// Verify timestamp was updated during concurrent operations
 	finalTime := s.getLastPackageTimestamp()
 	assert.False(finalTime.Equal(now), "Expected timestamp to be updated during concurrent operations")
+}
+
+func TestReadLoginStateAfterRotation(t *testing.T) {
+	ctx := t.Context()
+	db, ro, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, pkgmetadata.CreateTableMetadata(ctx, db))
+	login := pkgmetadata.SessionCredentials{Endpoint: "example.com", Token: "first", MachineID: "machine", MachineProof: "proof", LoginID: "first-login"}
+	require.NoError(t, login.Store(ctx, db))
+	s := &Session{dbRW: db, dbRO: ro, storedLogin: &login, token: login.Token}
+	require.NoError(t, s.commitToken(ctx, login.Token, "rotated"))
+
+	current, active, err := s.ReadLoginState(ctx)
+	require.NoError(t, err)
+	require.True(t, active)
+	require.Equal(t, "rotated", current.Token)
+
+	current.LoginID = "next-login"
+	require.NoError(t, current.Store(ctx, db))
+	latest, active, err := s.ReadLoginState(ctx)
+	require.NoError(t, err)
+	require.False(t, active)
+	require.Equal(t, current, latest)
 }

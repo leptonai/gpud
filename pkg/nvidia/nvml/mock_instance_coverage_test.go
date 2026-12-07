@@ -66,7 +66,7 @@ func TestRefreshNVMLAndExit_ExitBranch_WithMockey(t *testing.T) {
 			return &time.Ticker{C: tickCh}
 		}).Build()
 		mockey.Mock(nvmllib.New).To(func(opts ...nvmllib.OpOption) (nvmllib.Library, error) {
-			return nil, nil
+			return &fullMockLibWrapper{shutdownRet: nvml.SUCCESS}, nil
 		}).Build()
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -90,6 +90,25 @@ func TestRefreshNVMLAndExit_ExitBranch_WithMockey(t *testing.T) {
 			t.Fatal("refreshNVMLAndExit did not exit")
 		}
 		assert.Equal(t, 0, exitCode)
+	})
+}
+
+func TestRefreshNVMLAndExit_CanceledDuringSuccessfulProbe(t *testing.T) {
+	mockey.PatchConvey("a canceled probe releases its reference and leaves the process running", t, func() {
+		ticks := make(chan time.Time, 1)
+		ticks <- time.Now()
+		mockey.Mock(time.NewTicker).Return(&time.Ticker{C: ticks}).Build()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		lib := &countingLibrary{}
+		mockey.Mock(nvmllib.New).To(func(...nvmllib.OpOption) (nvmllib.Library, error) {
+			cancel()
+			return lib, nil
+		}).Build()
+		mockey.Mock(os.Exit).To(func(int) { t.Error("probe exited after cancellation") }).Build()
+
+		refreshNVMLAndExit(ctx)
+		require.Equal(t, 1, lib.shutdowns)
 	})
 }
 
@@ -391,4 +410,56 @@ func TestRefreshNVMLAndExit_CoversFailedLoadLogPath_WithMockey(t *testing.T) {
 		refreshNVMLAndExit(ctx)
 		assert.Equal(t, 1, callCount)
 	})
+}
+
+type countingLibrary struct {
+	nvmllib.Library
+	shutdowns int
+}
+
+func (l *countingLibrary) Shutdown() nvml.Return {
+	l.shutdowns++
+	return nvml.SUCCESS
+}
+
+func TestShutdownWhileNativeWorkIsInFlight(t *testing.T) {
+	lib := &countingLibrary{}
+	inst := &instance{nvmlLib: lib, nvmlExists: true}
+	first, finishFirst := Acquire(inst)
+	second, finishSecond := Acquire(inst)
+	require.True(t, first.NVMLExists())
+	require.True(t, second.NVMLExists())
+
+	require.NoError(t, inst.Shutdown())
+	late, finishLate := Acquire(inst)
+	require.False(t, late.NVMLExists())
+	finishLate()
+	finishFirst()
+	require.Zero(t, lib.shutdowns)
+	finishSecond()
+	require.Equal(t, 1, lib.shutdowns)
+	require.NoError(t, inst.Shutdown())
+	require.Equal(t, 1, lib.shutdowns)
+}
+
+func TestReleaseNativeReferenceOnStartupFailure(t *testing.T) {
+	for _, degraded := range []bool{false, true} {
+		mockey.PatchConvey("release initialized library when construction fails", t, func() {
+			version := "invalid"
+			if degraded {
+				version = "550.120.05"
+			}
+			lib := &countingLibrary{Library: newMockLibrary(version, 12040, nil, errors.New("device enumeration failed"))}
+			mockey.Mock(nvmllib.New).Return(lib, nil).Build()
+			inst, err := New()
+			if degraded {
+				require.NoError(t, err)
+				require.Error(t, inst.InitError())
+				require.NoError(t, inst.Shutdown())
+			} else {
+				require.Error(t, err)
+			}
+			require.Equal(t, 1, lib.shutdowns)
+		})
+	}
 }

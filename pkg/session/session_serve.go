@@ -135,7 +135,18 @@ type DiagnosticAcceptedResponse struct {
 }
 
 func (s *Session) serve() {
-	for body := range s.reader {
+	for s.ctx.Err() == nil {
+		var body Body
+		select {
+		case <-s.ctx.Done():
+			return
+		case b, ok := <-s.reader:
+			if !ok {
+				return
+			}
+			body = b
+		}
+
 		var payload Request
 		if err := json.Unmarshal(body.Data, &payload); err != nil {
 			log.Logger.Errorw("failed to unmarshal request", "error", err, "requestID", body.ReqID)
@@ -155,7 +166,7 @@ func (s *Session) serve() {
 		restartExitCode := -1
 		response := &Response{}
 
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 		handledAsync := s.processRequest(ctx, body.ReqID, payload, response, &restartExitCode)
 		cancel()
 

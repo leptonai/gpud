@@ -188,12 +188,13 @@ func (s *Session) runV2Connection(ctx context.Context) reconnectSignal {
 
 var errV2RequestQueueFull = errors.New("agent request queue is full")
 
-func (s *Session) tryWriteV2Request(ctx context.Context, body Body) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = context.Canceled
-		}
-	}()
+func (s *Session) tryWriteV2Request(ctx context.Context, body Body) error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	select {
 	case <-ctx.Done():

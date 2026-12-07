@@ -23,7 +23,8 @@ func TestNewInitErrors(t *testing.T) {
 		wantError   string
 	}{
 		{name: "library not found", initReturn: nvml.ERROR_LIBRARY_NOT_FOUND, wantMissing: true},
-		{name: "driver not loaded", initReturn: nvml.ERROR_DRIVER_NOT_LOADED, errorString: "Driver Not Loaded", wantMissing: true},
+		{name: "driver not loaded", initReturn: nvml.ERROR_DRIVER_NOT_LOADED, errorString: "ERROR_DRIVER_NOT_LOADED", wantMissing: true},
+		{name: "permission denied retains its error code", initReturn: nvml.ERROR_NO_PERMISSION, errorString: "driver not loaded for this caller", wantError: "failed to initialize NVML: driver not loaded for this caller"},
 		{name: "other error", initReturn: nvml.ERROR_NO_PERMISSION, errorString: "permission denied", wantError: "failed to initialize NVML: permission denied"},
 	}
 

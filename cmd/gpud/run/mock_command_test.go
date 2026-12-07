@@ -7,7 +7,6 @@ import (
 	"database/sql"
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -25,13 +24,6 @@ import (
 	pkgsqlite "github.com/leptonai/gpud/pkg/sqlite"
 	pkgsystemd "github.com/leptonai/gpud/pkg/systemd"
 )
-
-// createTestStateFile creates a minimal test state file for testing
-func createTestStateFile(t *testing.T, dir string) string {
-	stateFile := filepath.Join(dir, "gpud.state")
-	require.NoError(t, os.WriteFile(stateFile, []byte(""), 0644))
-	return stateFile
-}
 
 // TestRecordLoginSuccessState_CreateTableError tests error handling when creating session states table fails.
 func TestRecordLoginSuccessState_CreateTableError(t *testing.T) {
@@ -116,209 +108,42 @@ func TestReadSessionCredentialsFromPersistentFile_SqliteOpenError(t *testing.T) 
 		}).Build()
 
 		ctx := context.Background()
-		_, _, _, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+		_, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to open state file")
 	})
 }
 
-// TestGetSessionCredentialsOptions_ReadError tests getSessionCredentialsOptions with non-state-file-not-found error.
-func TestGetSessionCredentialsOptions_ReadError(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions read error", t, func() {
-		// Create a state file so it's not a "not found" error
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", errors.New("database corrupted")
-		}).Build()
-
-		// With db-in-memory true and a corrupted file, should return nil options
-		opts := getSessionCredentialsOptions(true, tmpDir, "")
-		assert.Empty(t, opts)
-	})
-}
-
-// TestGetSessionCredentialsOptions_IncompleteCredentials tests when only some credentials are present.
-func TestGetSessionCredentialsOptions_IncompleteCredentials(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions incomplete credentials", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		// Only token is present, missing machine ID and endpoint
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "some-token", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil // empty
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			return "", nil // empty
-		}).Build()
-
-		// With incomplete credentials and no fallback endpoint, should return nil
-		opts := getSessionCredentialsOptions(true, tmpDir, "")
-		assert.Empty(t, opts)
-	})
-}
-
-// TestGetSessionCredentialsOptions_WithFallbackEndpoint tests endpoint fallback from CLI flag.
-func TestGetSessionCredentialsOptions_WithFallbackEndpoint(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions with fallback endpoint", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "session-token", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "machine-id-123", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			return "", nil // endpoint empty in DB
-		}).Build()
-
-		// With fallback endpoint, should return options
-		opts := getSessionCredentialsOptions(true, tmpDir, "https://fallback.endpoint.com")
-		assert.NotEmpty(t, opts)
-		assert.Len(t, opts, 3) // token, machine ID, endpoint
-	})
-}
-
-// TestGetSessionCredentialsOptions_AllCredentialsPresent tests full credentials scenario.
-func TestGetSessionCredentialsOptions_AllCredentialsPresent(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions all credentials present", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "session-token", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "machine-id-123", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			switch key {
-			case pkgmetadata.MetadataKeyEndpoint:
-				return "https://stored.endpoint.com", nil
-			case pkgmetadata.MetadataKeyMachineProof:
-				return "machine-proof", nil
-			}
-			return "", nil
-		}).Build()
-
-		opts := getSessionCredentialsOptions(true, tmpDir, "")
-		assert.NotEmpty(t, opts)
-		assert.Len(t, opts, 4) // token, machine ID, endpoint, machine proof
-
-		op := &config.Op{}
-		require.NoError(t, op.ApplyOpts(opts))
-		assert.Equal(t, "machine-proof", op.SessionMachineProof)
-	})
-}
-
-func TestGetSessionCredentialsOptions_MachineProofReadError(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions machine proof read error", t, func() {
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-		mockey.Mock(pkgsqlite.Open).To(func(string, ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error { return nil }).Build()
-		mockey.Mock(pkgmetadata.ReadToken).To(func(context.Context, *sql.DB) (string, error) {
-			return "session-token", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(context.Context, *sql.DB) (string, error) {
-			return "machine-id-123", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(_ context.Context, _ *sql.DB, key string) (string, error) {
-			if key == pkgmetadata.MetadataKeyEndpoint {
-				return "https://stored.endpoint.com", nil
-			}
-			return "", errors.New("machine proof unavailable")
-		}).Build()
-
-		opts := getSessionCredentialsOptions(true, tmpDir, "")
-		require.Len(t, opts, 3)
-	})
-}
-
-// TestGetSessionCredentialsOptions_DBNotInMemory tests that options are nil when not in memory mode.
-func TestGetSessionCredentialsOptions_DBNotInMemory(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("getSessionCredentialsOptions db not in memory", t, func() {
-		// When dbInMemory is false, should return nil immediately without reading
-		opts := getSessionCredentialsOptions(false, tmpDir, "https://endpoint.com")
-		assert.Empty(t, opts)
-	})
+func TestSessionOptionsFromSnapshot(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		stored       pkgmetadata.SessionCredentials
+		fallback     string
+		wantEndpoint string
+	}{
+		{"complete with proof", pkgmetadata.SessionCredentials{MachineID: "machine", Endpoint: "stored", Token: "token", MachineProof: "proof"}, "other", "stored"},
+		{"legacy without proof", pkgmetadata.SessionCredentials{MachineID: "machine", Token: "token"}, "fallback", "fallback"},
+		{"missing token", pkgmetadata.SessionCredentials{MachineID: "machine"}, "fallback", ""},
+		{"missing machine", pkgmetadata.SessionCredentials{Token: "token"}, "fallback", ""},
+		{"missing login", pkgmetadata.SessionCredentials{}, "fallback", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchConvey("load one login snapshot", t, func() {
+				mockey.Mock(readSessionCredentialsFromPersistentFile).Return(tt.stored, nil).Build()
+				opts := getSessionCredentialsOptions(t.Context(), true, t.TempDir(), tt.fallback)
+				if tt.wantEndpoint == "" {
+					require.Empty(t, opts)
+					return
+				}
+				var op config.Op
+				require.NoError(t, op.ApplyOpts(opts))
+				require.Equal(t, tt.wantEndpoint, op.SessionEndpoint)
+				require.Equal(t, tt.stored.MachineID, op.SessionMachineID)
+				require.Equal(t, tt.stored.Token, op.SessionToken)
+				require.Equal(t, tt.stored.MachineProof, op.SessionMachineProof)
+			})
+		})
+	}
 }
 
 // TestParseInfinibandExcludeDevices_AllSpacesAndCommas tests edge case parsing.
@@ -626,51 +451,6 @@ func TestErrStateFileNotFound(t *testing.T) {
 	assert.Contains(t, errStateFileNotFound.Error(), "state file not found")
 }
 
-// TestReadSessionCredentialsFromPersistentFile_AllFieldsSuccess tests successful reading of all fields.
-func TestReadSessionCredentialsFromPersistentFile_AllFieldsSuccess(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("readSessionCredentials all fields success", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "test-session-token", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "test-machine-id", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			if key == pkgmetadata.MetadataKeyEndpoint {
-				return "https://test.endpoint.com", nil
-			}
-			return "", nil
-		}).Build()
-
-		ctx := context.Background()
-		token, machineID, endpoint, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
-
-		require.NoError(t, err)
-		assert.Equal(t, "test-session-token", token)
-		assert.Equal(t, "test-machine-id", machineID)
-		assert.Equal(t, "https://test.endpoint.com", endpoint)
-	})
-}
-
 // TestConfigValidateError tests config validation error handling.
 func TestConfigValidateError(t *testing.T) {
 	cfg := &config.Config{
@@ -695,82 +475,6 @@ func TestConfigValidateSuccess(t *testing.T) {
 
 		err := cfg.Validate()
 		require.NoError(t, err)
-	})
-}
-
-// TestGetSessionCredentialsOptions_TokenEmptyMachineIDSet tests partial credentials.
-func TestGetSessionCredentialsOptions_TokenEmptyMachineIDSet(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("token empty machine ID set", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil // empty token
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "machine-id-123", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			return "https://endpoint.com", nil
-		}).Build()
-
-		// With empty token, should return nil
-		opts := getSessionCredentialsOptions(true, tmpDir, "")
-		assert.Empty(t, opts)
-	})
-}
-
-// TestGetSessionCredentialsOptions_AllEmptyWithFallbackEndpoint tests all empty with fallback.
-func TestGetSessionCredentialsOptions_AllEmptyWithFallbackEndpoint(t *testing.T) {
-	tmpDir := t.TempDir()
-
-	mockey.PatchConvey("all empty with fallback endpoint", t, func() {
-		_ = config.StateFilePath(tmpDir)
-		createTestStateFile(t, tmpDir)
-
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-
-		mockey.Mock(pkgsqlite.Open).To(func(dbPath string, opts ...pkgsqlite.OpOption) (*sql.DB, error) {
-			return &sql.DB{}, nil
-		}).Build()
-
-		mockey.Mock((*sql.DB).Close).To(func(*sql.DB) error {
-			return nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", nil
-		}).Build()
-
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			return "", nil
-		}).Build()
-
-		// Even with fallback endpoint, if token and machine ID are empty, should return nil
-		opts := getSessionCredentialsOptions(true, tmpDir, "https://fallback.com")
-		assert.Empty(t, opts)
 	})
 }
 

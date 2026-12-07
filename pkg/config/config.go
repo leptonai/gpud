@@ -180,6 +180,9 @@ type NVSentinelConfig struct {
 }
 
 func (config *Config) Validate() error {
+	if config == nil {
+		return errors.New("config is required")
+	}
 	if config.ContainerdDanglingPodGracePeriod.Duration < 0 {
 		return errors.New("containerd_dangling_pod_grace_period must not be negative")
 	}

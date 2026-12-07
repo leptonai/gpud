@@ -12,7 +12,7 @@ import (
 
 // processUpdateToken updates the session token in the database with the new token from the control plane.
 // It validates the new token before updating, then schedules the current session to reconnect with the new token.
-func (s *Session) processUpdateToken(payload Request, response *Response) {
+func (s *Session) processUpdateToken(ctx context.Context, payload Request, response *Response) {
 	if payload.Token == "" {
 		response.Error = "token cannot be empty"
 		log.Logger.Errorw("updateToken request with empty token")
@@ -34,7 +34,7 @@ func (s *Session) processUpdateToken(payload Request, response *Response) {
 
 	// Validate the new token before updating
 	log.Logger.Infow("validating new token with control plane")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
 	if err := s.validateTokenWithHealthCheck(ctx, payload.Token); err != nil {
@@ -44,15 +44,11 @@ func (s *Session) processUpdateToken(payload Request, response *Response) {
 	}
 	log.Logger.Infow("new token validated successfully")
 
-	// Save the new token to database
-	if err := pkgmetadata.SetMetadata(ctx, s.dbRW, pkgmetadata.MetadataKeyToken, payload.Token); err != nil {
+	if err := s.commitToken(ctx, cacheToken, payload.Token); err != nil {
 		response.Error = err.Error()
 		log.Logger.Errorw("failed to update token in database", "error", err)
 		return
 	}
-
-	// Update in-memory token
-	s.setToken(payload.Token)
 
 	log.Logger.Infow("token updated successfully in database and memory")
 
@@ -65,6 +61,22 @@ func (s *Session) processUpdateToken(payload Request, response *Response) {
 		}
 		s.requestReconnect()
 	}()
+}
+
+func (s *Session) commitToken(ctx context.Context, oldToken, newToken string) error {
+	s.tokenMu.Lock()
+	defer s.tokenMu.Unlock()
+	if s.storedLogin != nil {
+		expected := *s.storedLogin
+		expected.Token = oldToken
+		if err := expected.RotateToken(ctx, s.dbRW, newToken); err != nil {
+			return err
+		}
+	} else if err := pkgmetadata.SetMetadata(ctx, s.dbRW, pkgmetadata.MetadataKeyToken, newToken); err != nil {
+		return err
+	}
+	s.token = newToken
+	return nil
 }
 
 // validateTokenWithHealthCheck validates the new token using the checkServerHealth mechanism
