@@ -11,13 +11,20 @@ import (
 
 type Op struct {
 	infinibandClassRootDir       string
+	excludedInfinibandDevices    []string
 	infinibandExpectedPortStates *infinibandtypes.ExpectedPortStates
 	debug                        bool
 	jsonWriter                   io.Writer
+	experimentalHealthValidation bool
 	failureInjector              *components.FailureInjector
 }
 
 type OpOption func(*Op)
+
+// WithExperimentalHealthValidation selects health-validation collectors for this scan.
+func WithExperimentalHealthValidation(enabled bool) OpOption {
+	return func(op *Op) { op.experimentalHealthValidation = enabled }
+}
 
 // WithInfinibandExpectedPortStates gives the installed NIC inventory precedence
 // over a product profile. A non-nil zero value explicitly disables the threshold.
@@ -44,6 +51,11 @@ func WithInfinibandClassRootDir(p string) OpOption {
 	return func(op *Op) {
 		op.infinibandClassRootDir = p
 	}
+}
+
+// WithExcludedInfinibandDevices skips the named devices during port collection.
+func WithExcludedInfinibandDevices(devices []string) OpOption {
+	return func(op *Op) { op.excludedInfinibandDevices = devices }
 }
 
 func WithFailureInjector(injector *components.FailureInjector) OpOption {

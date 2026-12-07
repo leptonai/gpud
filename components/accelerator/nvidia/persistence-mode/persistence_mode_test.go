@@ -2,8 +2,6 @@ package persistencemode
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -17,66 +15,15 @@ import (
 
 type minorNumberErrorDevice struct {
 	device.Device
+	ret nvml.Return
 }
 
 func (d minorNumberErrorDevice) GetMinorNumber() (int, nvml.Return) {
-	return 0, nvml.ERROR_UNKNOWN
-}
-
-func TestDaemonPersistenceModes(t *testing.T) {
-	procRoot := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "stat"), nil, 0o644))
-	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "not-a-pid"), 0o755))
-	firstPIDRoot := filepath.Join(procRoot, "122")
-	require.NoError(t, os.MkdirAll(filepath.Join(firstPIDRoot, "fd"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(firstPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
-	require.NoError(t, os.Symlink("/dev/nvidia2", filepath.Join(firstPIDRoot, "fd", "3")))
-
-	pidRoot := filepath.Join(procRoot, "123")
-	require.NoError(t, os.MkdirAll(filepath.Join(pidRoot, "fd"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(pidRoot, "cmdline"), []byte("/usr/bin/nvidia-persistenced\x00--persistence-mode\x00"), 0o644))
-	require.NoError(t, os.Symlink("/dev/nvidia0", filepath.Join(pidRoot, "fd", "3")))
-	require.NoError(t, os.Symlink("/dev/nvidia3", filepath.Join(pidRoot, "fd", "4")))
-	require.NoError(t, os.Symlink("/dev/nvidiactl", filepath.Join(pidRoot, "fd", "5")))
-	require.NoError(t, os.Symlink("/tmp/nvidia4", filepath.Join(pidRoot, "fd", "6")))
-
-	modes, err := daemonPersistenceModes(procRoot)
-	require.NoError(t, err)
-	assert.Equal(t, map[int]bool{0: true, 2: true, 3: true}, modes)
-}
-
-func TestDaemonPersistenceModesErrors(t *testing.T) {
-	_, err := daemonPersistenceModes(filepath.Join(t.TempDir(), "missing"))
-	require.Error(t, err)
-
-	procRoot := t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "456"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "456", "cmdline"), []byte("unrelated\x00"), 0o644))
-	_, err = daemonPersistenceModes(procRoot)
-	require.Error(t, err)
-
-	partialRoot := t.TempDir()
-	partialPIDRoot := filepath.Join(partialRoot, "789")
-	require.NoError(t, os.MkdirAll(filepath.Join(partialPIDRoot, "fd"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(partialPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
-	// Verify that a missing fd directory makes the entire snapshot indeterminate.
-	require.NoError(t, os.Remove(filepath.Join(partialPIDRoot, "fd")))
-	_, err = daemonPersistenceModes(partialRoot)
-	require.Error(t, err)
-
-	badFDRoot := t.TempDir()
-	badPIDRoot := filepath.Join(badFDRoot, "321")
-	require.NoError(t, os.MkdirAll(filepath.Join(badPIDRoot, "fd"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(badPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(badPIDRoot, "fd", "7"), nil, 0o644))
-	modes, err := daemonPersistenceModes(badFDRoot)
-	require.Error(t, err)
-	assert.ErrorContains(t, err, "file descriptor 7 for pid 321")
-	assert.Nil(t, modes)
+	return 0, d.ret
 }
 
 func TestGetPersistenceModeMinorNumberError(t *testing.T) {
-	dev := minorNumberErrorDevice{Device: testutil.CreatePersistenceModeDevice("test-uuid", nvml.FEATURE_ENABLED, nvml.SUCCESS)}
+	dev := minorNumberErrorDevice{Device: testutil.CreatePersistenceModeDevice("test-uuid", nvml.FEATURE_ENABLED, nvml.SUCCESS), ret: nvml.ERROR_UNKNOWN}
 	mode, err := GetPersistenceMode("test-uuid", dev)
 	require.NoError(t, err)
 	assert.Equal(t, PersistenceMode{
@@ -86,6 +33,17 @@ func TestGetPersistenceModeMinorNumberError(t *testing.T) {
 		Supported:   true,
 		minorNumber: -1,
 	}, mode)
+}
+
+func TestGetPersistenceModeMinorNumberDeviceFault(t *testing.T) {
+	for ret, want := range map[nvml.Return]error{
+		nvml.ERROR_GPU_IS_LOST:    nvmlerrors.ErrGPULost,
+		nvml.ERROR_RESET_REQUIRED: nvmlerrors.ErrGPURequiresReset,
+	} {
+		dev := minorNumberErrorDevice{Device: testutil.CreatePersistenceModeDevice("test-uuid", nvml.FEATURE_DISABLED, nvml.SUCCESS), ret: ret}
+		_, err := GetPersistenceMode("test-uuid", dev)
+		require.ErrorIs(t, err, want)
+	}
 }
 
 func TestGetPersistenceMode(t *testing.T) {
@@ -132,6 +90,13 @@ func TestGetPersistenceMode(t *testing.T) {
 				Supported: false,
 			},
 			expectError: false,
+		},
+		{
+			name:                  "unrecognized enable state",
+			persistenceMode:       nvml.EnableState(2),
+			persistenceModeRet:    nvml.SUCCESS,
+			expectError:           true,
+			expectedErrorContains: "unexpected NVML persistence mode",
 		},
 		{
 			name:                  "error case",

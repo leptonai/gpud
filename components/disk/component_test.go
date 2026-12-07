@@ -3582,8 +3582,7 @@ func TestComponent_SuperblockWriteErrorWithMixedEventTypes(t *testing.T) {
 	})
 }
 
-// TestComponent_SuperblockWriteErrorSuggestedActions tests suggested actions logic specifically for superblock write errors
-func TestComponent_SuperblockWriteErrorSuggestedActions(t *testing.T) {
+func TestComponent_DiskFailureSuggestedActions(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
@@ -3679,13 +3678,12 @@ func TestComponent_SuperblockWriteErrorSuggestedActions(t *testing.T) {
 		assert.Equal(t, apiv1.RepairActionTypeHardwareInspection, cr.suggestedActions.RepairActions[0])
 	})
 
-	t.Run("no suggested actions when event store fails", func(t *testing.T) {
-		// Create a component with eventBucket but no rebootEventStore to simulate error
+	t.Run("disk health without a reboot history provider", func(t *testing.T) {
+		bucket := &simpleMockEventBucket{}
 		c := &component{
-			ctx:              ctx,
-			rebootEventStore: nil, // This will cause an error in the Check method
-			eventBucket:      &simpleMockEventBucket{},
-			lookbackPeriod:   time.Hour,
+			ctx:            ctx,
+			eventBucket:    bucket,
+			lookbackPeriod: time.Hour,
 			getTimeNowFunc: func() time.Time {
 				return now
 			},
@@ -3714,15 +3712,16 @@ func TestComponent_SuperblockWriteErrorSuggestedActions(t *testing.T) {
 			},
 		}
 
-		// Run check
-		result := c.Check()
-		cr, ok := result.(*checkResult)
-		require.True(t, ok)
+		state := c.Check().HealthStates()[0]
+		assert.Equal(t, apiv1.HealthStateTypeHealthy, state.Health)
+		assert.Equal(t, "ok", state.Reason)
+		assert.Nil(t, state.SuggestedActions)
 
-		// Should be healthy since no events can be processed
-		assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.health)
-		assert.Equal(t, "ok", cr.reason)
-		assert.Nil(t, cr.suggestedActions)
+		require.NoError(t, bucket.Insert(ctx, eventstore.Event{Time: now, Name: eventNVMeTimeout}))
+		state = c.Check().HealthStates()[0]
+		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+		assert.Equal(t, messageNVMeTimeout, state.Reason)
+		assert.Nil(t, state.SuggestedActions)
 	})
 }
 
@@ -3849,10 +3848,14 @@ func TestComponent_SuperblockWriteErrorEventStoreErrors(t *testing.T) {
 		cr, ok := result.(*checkResult)
 		require.True(t, ok)
 
-		// Should be unhealthy due to reboot event store error
-		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
-		assert.Equal(t, expectedErr, cr.err)
-		assert.Nil(t, cr.suggestedActions)
+		state := cr.HealthStates()[0]
+		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+		assert.Contains(t, state.Reason, messageSuperblockWriteError)
+		assert.Contains(t, state.Reason, "failed to get reboot events")
+		assert.Equal(t, expectedErr.Error(), state.Error)
+		assert.Nil(t, state.SuggestedActions)
+		assert.NotEmpty(t, cr.ExtPartitions)
+		assert.NotEmpty(t, cr.BlockDevices)
 	})
 }
 

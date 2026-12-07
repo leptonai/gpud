@@ -11,6 +11,7 @@ import (
 	"time"
 
 	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
+	"github.com/leptonai/gpud/components/kmsg"
 	nvidiacommon "github.com/leptonai/gpud/pkg/config/common"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
@@ -26,6 +27,12 @@ var (
 // GPUdInstance is the instance of the GPUd dependencies.
 type GPUdInstance struct {
 	RootCtx context.Context
+
+	// ExperimentalHealthValidation selects the opt-in collection library.
+	ExperimentalHealthValidation bool
+
+	kernelOnce sync.Once
+	kernel     *kmsg.Stream
 
 	// MachineID is either the machine ID assigned from the control plane
 	// or the unique UUID of the machine.

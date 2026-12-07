@@ -396,6 +396,20 @@ gpud:
 On older gpud images without the LEP-6439 fix, a denylist-only list disables
 ALL components -- use an explicit allowlist there instead.
 
+### Trying health-validation on canaries
+
+GPUd uses native collectors by default. To try health-validation, use a chart
+and image that support the flag and set this value on a canary release:
+
+```yaml
+gpud:
+  experimentalHealthValidation: true
+```
+
+The setting applies to every GPUd pod in that release. To roll back, set it
+to `false` and upgrade the release. If you use `gpud.commandOverride`, add or
+remove `--experimental-health-validation` in your custom command instead.
+
 ### Extra Environment Variables
 
 Set `gpud.extraEnv` (a list of Kubernetes `EnvVar`s) to add environment

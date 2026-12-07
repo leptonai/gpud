@@ -12,6 +12,7 @@ import (
 const (
 	eventKeyRecoveryTimestamp = "recovery_timestamp"
 	eventKeyKmsgSequence      = "kmsg_sequence"
+	eventKeyKmsgBootID        = "kmsg_boot_id"
 )
 
 func isRecoveryMessage(message kmsg.Message) bool {
@@ -75,7 +76,7 @@ func recoveryDetail(transition *RecoveryActionTransition) *Detail {
 		case 1:
 			detail.EventType = apiv1.EventTypeFatal
 			action = apiv1.RepairActionTypeRebootSystem
-			description = "GPU reset required (R610 PF FLR). Terminate GPU processes before reset; GPUd recommends a system reboot under its existing GPU-reset convention."
+			description = "GPU reset required (PF FLR). Stop clients on the affected GPUs, including any required NVLink peers, then use nvidia-smi -r -i <GPU-IDs>. GPUd groups this under REBOOT_SYSTEM."
 		case 2:
 			detail.EventType = apiv1.EventTypeFatal
 			action = apiv1.RepairActionTypeRebootSystem
@@ -89,10 +90,14 @@ func recoveryDetail(transition *RecoveryActionTransition) *Detail {
 			return &detail
 		case 5:
 			description = "Recover IMEX Domain: operator intervention is required to recover the multi-node IMEX domain. Investigate the originating XIDs and coordinate domain recovery; do not infer a local reboot or hardware failure."
-		case 6, 7:
+		case 6:
 			detail.EventType = apiv1.EventTypeFatal
 			action = apiv1.RepairActionTypeRebootSystem
-			description = "Bus Reset or System Reboot required (R610): reboot the node before restarting GPU applications."
+			description = "Bus Reset required. Stop clients on the affected GPUs, including any required NVLink peers, then use nvidia-smi -r bus -i <GPU-IDs>. GPUd groups this under REBOOT_SYSTEM."
+		case 7:
+			detail.EventType = apiv1.EventTypeFatal
+			action = apiv1.RepairActionTypeRebootSystem
+			description = "System Reboot required. Reboot the system before restarting GPU applications."
 		default:
 			description = fmt.Sprintf("Unknown GPU recovery action 0x%x; investigate the originating XIDs and driver recovery guidance before choosing a repair.", transition.To)
 		}

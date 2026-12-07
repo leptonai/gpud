@@ -58,8 +58,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			c.kmsgSyncer, err = kmsg.NewSyncer(cctx, Match, c.eventBucket)
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, Match, c.eventBucket)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -67,7 +68,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 
 	return c, nil
@@ -199,21 +200,24 @@ func (c *component) Check() components.CheckResult {
 	cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
 	kmsgs, err := c.readAllKmsg(cctx)
 	ccancel()
-	if err != nil {
-		cr.err = err
-		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
-		cr.reason = "failed to read kmsg"
-		cr.health = apiv1.HealthStateTypeUnhealthy
-		log.Logger.Warnw(cr.reason, "error", cr.err)
-		return cr
-	}
-
 	for _, kmsg := range kmsgs {
 		ev, _ := Match(kmsg.Message)
 		if ev == "" {
 			continue
 		}
 		cr.MatchedKmsgs = append(cr.MatchedKmsgs, kmsg)
+	}
+
+	if err != nil {
+		cr.err = err
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		if len(kmsgs) == 0 {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
+		cr.reason = "failed to read kmsg"
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		log.Logger.Warnw(cr.reason, "error", cr.err)
+		return cr
 	}
 
 	cr.reason = "scanned kmsg(s)"

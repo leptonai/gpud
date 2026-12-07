@@ -162,8 +162,9 @@ func newComponent(gpudInstance *components.GPUdInstance, pstoreDir string) (comp
 		}
 
 		if os.Geteuid() == 0 {
-			c.kmsgSyncer, err = kmsg.NewSyncer(cctx, Match, c.eventBucket)
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(cctx, Match, c.eventBucket)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}

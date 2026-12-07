@@ -49,6 +49,13 @@ func sessionProtocolFlag() cli.Flag {
 	}
 }
 
+func experimentalHealthValidationFlag() cli.Flag {
+	return &cli.BoolFlag{
+		Name:  "experimental-health-validation",
+		Usage: "use experimental health-validation collection (default: false)",
+	}
+}
+
 func App() *cli.App {
 	app := cli.NewApp()
 
@@ -83,6 +90,7 @@ nohup sudo gpud run &>> <your log file path> &
 					Name:  "data-dir",
 					Usage: "set the data directory for GPUd state and packages (default: /var/lib/gpud or ~/.gpud for non-root)",
 				},
+				experimentalHealthValidationFlag(),
 				&cli.BoolFlag{
 					Name:  "db-in-memory",
 					Usage: "use in-memory SQLite database (file::memory:?cache=shared) instead of file-based storage; overrides --data-dir for database",
@@ -186,6 +194,7 @@ sudo rm /etc/systemd/system/gpud.service
 					Name:  "data-dir",
 					Usage: "set the data directory for GPUd state and packages (default: /var/lib/gpud or ~/.gpud for non-root)",
 				},
+				experimentalHealthValidationFlag(),
 				&cli.BoolFlag{
 					Name:  "db-in-memory",
 					Usage: "use in-memory SQLite database (file::memory:?cache=shared) instead of file-based storage; overrides --data-dir for database",
@@ -717,6 +726,7 @@ sudo rm /etc/systemd/system/gpud.service
 			Action:       cmdscan.CreateCommand(),
 			OnUsageError: cmdscan.OnUsageError,
 			Flags: []cli.Flag{
+				experimentalHealthValidationFlag(),
 				&cli.StringFlag{
 					Name:  "log-level,l",
 					Usage: "set the logging level [debug, info, warn, error, fatal, panic, dpanic]",

@@ -29,6 +29,11 @@ func TestBucketWithDisablePurge(t *testing.T) {
 	assert.Equal(t, time.Duration(0), internal.retention)
 	assert.Equal(t, time.Duration(0), internal.purgeInterval)
 
+	osBucket, err := store.Bucket("os")
+	require.NoError(t, err)
+	defer osBucket.Close()
+	assert.Equal(t, 30*time.Second, osBucket.(*table).retention)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

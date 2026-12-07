@@ -122,7 +122,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 					bootID = c.getTimeNowFunc().Format(time.RFC3339Nano)
 				}
 			}
-			c.kmsgSyncer, err = kmsg.NewSyncer(
+			c.kmsgSyncer, err = gpudInstance.NewKernelSyncer(
 				cctx,
 				func(line string) (string, string) { return matchWithBootID(line, bootID) },
 				c.eventBucket,
@@ -136,7 +136,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 	}
 	if gpudInstance.EventStore == nil && runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = kmsg.ReadAll
+		c.readAllKmsg = gpudInstance.KernelReader()
 	}
 	if err := c.fabricRegistration.Open(c.ctx, gpudInstance.DBRW, Name, pkghost.BootID()); err != nil {
 		_ = c.Close()
@@ -348,7 +348,7 @@ func (c *component) Check() components.CheckResult {
 		kmsgs, err := c.readAllKmsg(cctx)
 		ccancel()
 		if err != nil {
-			if !caps.ExternalFabricCandidate || caps.Rubin {
+			if (!caps.ExternalFabricCandidate || caps.Rubin) && len(kmsgs) == 0 {
 				cr.err = err
 				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 				cr.reason = "failed to read kmsg"
@@ -358,7 +358,7 @@ func (c *component) Check() components.CheckResult {
 			// A missing kernel log must not mask an independent NVML observation.
 			defer cr.recordKmsgReadError(err)
 		}
-		cr.KmsgScanned = err == nil
+		cr.KmsgScanned = err == nil || len(kmsgs) > 0
 		type kmsgEventWindow struct {
 			name, message string
 			window        int64
@@ -390,6 +390,9 @@ func (c *component) Check() components.CheckResult {
 			// Retain a confirmed rack event even if registration has recovered.
 			// Probe NVML first so an independent device loss can take precedence.
 			defer cr.recordRackLinkEvent(blackwellRack)
+		}
+		if err != nil && (!caps.ExternalFabricCandidate || caps.Rubin) {
+			return cr
 		}
 	}
 

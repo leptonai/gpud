@@ -1,5 +1,13 @@
 # Components
 
+## Persistence mode
+
+GPUd reports a supported GPU as Unhealthy when persistence is disabled. If NVML reports disabled, GPUd checks whether `nvidia-persistenced` holds the GPU's character device open. GPUd matches open GPU devices by their driver major and NVML minor number. If the daemon holds no GPU devices, GPUd can confirm disabled persistence even when the minor number is unavailable. Confirming absence requires visibility into host processes and their file descriptors, including a procfs mount with `hidepid` off. The Kubernetes deployment uses `hostPID: true`.
+
+After one hour of confirmed disabled observations for the same GPU, GPUd suggests `HARDWARE_INSPECTION` and lists each GPU UUID that reached the threshold. Recovery, an inconclusive check for that GPU, or more than two minutes between observations clears its timer. A query failure on another GPU leaves the timer running. An NVML error indicating that a GPU was lost or requires a reset takes precedence in the suggested action. GPUd measures gaps using Linux boot time, including time spent suspended. With the daemon database, a gap of up to two minutes across a GPUd restart on the same boot preserves elapsed time.
+
+NVIDIA documents disabled as the Linux driver default. The one-hour threshold is GPUd policy for hosts configured to require persistence mode. A GPU can remain initialized with persistence mode disabled, for example when the driver uses GPU init-on-probe. Check the affected GPU UUID and the host's startup configuration. Where persistence is required, an administrator can enable it immediately with `nvidia-smi -i <GPU UUID> -pm 1` and verify it on the next check. Configure startup separately to restore the setting after reboot. [NVIDIA driver persistence guide](https://docs.nvidia.com/deploy/driver-persistence/latest/persistence-daemon.html) · [NVIDIA System Management Interface](https://docs.nvidia.com/deploy/nvidia-smi/)
+
 ## Fabric registration
 
 On multi-GPU systems advertising NVML fabric-state support, the NVLink and
@@ -149,7 +157,7 @@ representative production hardware qualification remain release requirements.
 - [**`accelerator-nvidia-nccl`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/nccl): Monitors the NCCL (NVIDIA Collective Communications Library) status. Optional, enabled if the host has NVIDIA GPUs.
 - [**`accelerator-nvidia-nvlink`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/nvlink): Monitors NVIDIA NVLink ports and peer connectivity after [fabric registration](#fabric-registration).
 - [**`accelerator-nvidia-peermem`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/peermem): Monitors the peermem module status. Optional, enabled if the host has NVIDIA GPUs.
-- [**`accelerator-nvidia-persistence-mode`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/persistence-mode): Tracks the NVIDIA persistence mode.
+- [**`accelerator-nvidia-persistence-mode`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/persistence-mode): Checks the effective Linux GPU persistence mode. See [persistence mode](#persistence-mode) for escalation and repair guidance.
 - [**`accelerator-nvidia-power`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/power): Tracks the NVIDIA per-GPU power usage.
 - [**`accelerator-nvidia-processes`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/processes): Tracks the NVIDIA per-GPU processes.
 - [**`accelerator-nvidia-remapped-rows`**](https://pkg.go.dev/github.com/leptonai/gpud/components/accelerator/nvidia/remapped-rows): Tracks the NVIDIA per-GPU remapped rows (which indicates whether to reset the GPU or not).
@@ -169,6 +177,23 @@ representative production hardware qualification remain release requirements.
 - [**`pci`**](https://pkg.go.dev/github.com/leptonai/gpud/components/pci): Tracks the PCI devices and their Access Control Services (ACS) status.
 - [**`tailscale`**](https://pkg.go.dev/github.com/leptonai/gpud/components/tailscale): Tracks the tailscale state (e.g., version) if available.
 
+## Recurring NVMe controller timeouts
+
+GPUd counts the recorded boots on which the host logged an NVMe controller
+reset due to a timeout. Timeouts from any controllers on the same boot count
+once. GPUd suggests a reboot when only the latest boot is affected or the
+history is empty. It suggests hardware inspection when the latest boot and
+at least one earlier recorded boot in the lookback window are affected.
+A later boot without another timeout clears the suggestion. If the reboot-history
+provider is unavailable or the query fails, GPUd reports the recorded timeout
+and leaves the repair action empty.
+
+The two-boot threshold is GPUd policy. On DGX B300 systems with Micron E1.S
+drives, NVIDIA documents a non-destructive firmware issue that can produce a
+controller timeout on every boot. Before acting on a timeout, check the drive
+model and look for independent drive alerts in NVSM or the BMC logs.
+[DGX OS known issue](https://docs.nvidia.com/dgx/dgx-os-7-user-guide/known_issues.html#nvme-opcode-0x2-i-o-cmd-qid-256-timeout) · [DGX B300 service manual](https://docs.nvidia.com/dgx/dgxb300-service-manual/e1s-nvme-data-replacement.html)
+
 ## XID 154 recovery guidance
 
 XID 154 supplements the originating fault. GPUd preserves the numeric recovery-action
@@ -179,12 +204,12 @@ The XID component reports suggested actions; this change adds no automatic repai
 | Destination | GPUd health | Suggested action and preconditions |
 | --- | --- | --- |
 | `0x0` None | Healthy for this recovery report | No new repair. Retain independently actionable originating faults. |
-| `0x1` GPU Reset Required (R610 PF FLR) | Unhealthy | Terminate GPU processes before reset. GPUd uses its existing system-reboot recommendation for GPU-reset conditions. |
+| `0x1` GPU Reset Required (R610 PF FLR) | Unhealthy | Stop GPU clients and reset the affected GPUs with `nvidia-smi -r -i <GPU-IDs>`. GPUd groups this under `REBOOT_SYSTEM`. |
 | `0x2` Node Reboot Required (R610 OS Reboot) | Unhealthy | Reboot the node before restarting applications. A warm reboot is sufficient. |
 | `0x3` Drain P2P | Degraded | Stop new scheduling, quiesce P2P traffic and UVM persistence, then re-query recovery guidance. Reset only if Drain P2P remains. No blind reboot. |
 | `0x4` Drain and Reset | Healthy for this recovery report | Keep the drain/checkpoint guidance as evidence. The remapped-rows component owns pending-remap reboot and remapping-failure decisions. |
 | `0x5` Recover IMEX Domain | Degraded | Operator investigation and coordinated recovery of the multi-node IMEX domain. No inferred local reboot or hardware failure. |
-| `0x6` Bus Reset | Unhealthy | Reboot the node before restarting GPU applications. |
+| `0x6` Bus Reset | Unhealthy | Stop GPU clients and issue a bus reset with `nvidia-smi -r bus -i <GPU-IDs>`. Include any peers required by the NVLink topology. GPUd groups this under `REBOOT_SYSTEM`. |
 | `0x7` System Reboot | Unhealthy | Reboot the node before restarting GPU applications. |
 | Unknown or malformed | Degraded | Investigate the originating XIDs and driver guidance. No guessed reboot. |
 | Legacy event without transition data | Preserve stored severity | Keep the original description and actions. Older native Warning/no-action events remain informational. |
@@ -200,7 +225,9 @@ the full producer timestamp and uses it when ordering recovery transitions.
 For tied timestamps, including older records, a report whose numeric `From`
 matches the current `To` advances the transition chain. This lets a matching None
 retire a request within the same second. Missing timestamps or unmatched ties
-retain the stronger request; a later None or reboot clears it.
+retain the stronger request; a later None or reboot clears it. With the experimental
+collector, kernel sequence orders reports from the same boot. When their order is
+ambiguous, GPUd retains the stronger request.
 
 While the native kmsg stream is running, GPUd drops NVSentinel's XID 154 copies
 before storage or metric counting. NVSentinel stamps journal batches with
@@ -230,8 +257,8 @@ hardware failures.
 
 When combining originating faults with recovery guidance, GPUd selects health and
 actions together: higher health severity wins, then repair priority breaks a tie.
-Both reasons remain visible. Producers persist the classification; reading events
-fills missing details without replacing stored severity, descriptions, or actions.
+Both reasons remain visible. Reads preserve producer classifications, fill missing
+details, and correct the shared bus-reset/system-reboot wording from older GPUd releases.
 
 Sources: [NVIDIA XID catalog](https://docs.nvidia.com/deploy/xid-errors/analyzing-xid-catalog.html)
 and [NVIDIA GPU Recovery Action guidance](https://docs.nvidia.com/deploy/nvidia-smi/index.html#gpu-recovery-action).

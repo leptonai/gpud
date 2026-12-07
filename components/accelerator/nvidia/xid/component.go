@@ -63,10 +63,11 @@ type component struct {
 	getTimeNowFunc   func() time.Time
 	getThresholdFunc func() Thresholds
 
-	rebootEventStore pkghost.RebootEventStore
-	eventBucket      eventstore.Bucket
-	kmsgWatcher      kmsg.Watcher
-	monitoring       atomic.Bool
+	rebootEventStore             pkghost.RebootEventStore
+	eventBucket                  eventstore.Bucket
+	kmsgWatcher                  kmsg.Watcher
+	experimentalHealthValidation bool
+	monitoring                   atomic.Bool
 
 	readAllKmsg  func(context.Context) ([]kmsg.Message, error)
 	extraEventCh chan pendingEvent
@@ -91,9 +92,10 @@ type component struct {
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
 	c := &component{
-		ctx:          cctx,
-		cancel:       ccancel,
-		nvmlInstance: gpudInstance.NVMLInstance,
+		experimentalHealthValidation: gpudInstance.ExperimentalHealthValidation,
+		ctx:                          cctx,
+		cancel:                       ccancel,
+		nvmlInstance:                 gpudInstance.NVMLInstance,
 
 		getTimeNowFunc: func() time.Time {
 			return time.Now().UTC()
@@ -108,6 +110,12 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		c.devices = gpudInstance.NVMLInstance.Devices()
 	}
 
+	matchRecovery := isRecoveryMessage
+	if c.experimentalHealthValidation {
+		matchRecovery = isSensorRecoveryMessage
+	}
+	recoveryDedup := kmsg.WithExactDedupMatch(matchRecovery)
+
 	if gpudInstance.EventStore != nil {
 		var err error
 		c.eventBucket, err = gpudInstance.EventStore.Bucket(Name)
@@ -117,8 +125,9 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		}
 
 		if os.Geteuid() == 0 {
-			c.kmsgWatcher, err = kmsg.NewWatcher(kmsg.WithExactDedupMatch(isRecoveryMessage))
+			c.kmsgWatcher, err = gpudInstance.NewKernelWatcher(cctx, recoveryDedup)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}
@@ -126,9 +135,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 	}
 
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		c.readAllKmsg = func(ctx context.Context) ([]kmsg.Message, error) {
-			return kmsg.ReadAllWithOptions(ctx, kmsg.WithExactDedupMatch(isRecoveryMessage))
-		}
+		c.readAllKmsg = gpudInstance.KernelReader(recoveryDedup)
 	}
 
 	if gpudInstance.NVSentinel != nil && c.eventBucket != nil {
@@ -313,10 +320,10 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	cctx, ccancel := context.WithTimeout(c.ctx, 30*time.Second)
-	kmsgs, err := c.readAllKmsg(cctx)
+	kmsgs, readErr := c.readAllKmsg(cctx)
 	ccancel()
-	if err != nil {
-		cr.err = err
+	if readErr != nil && len(kmsgs) == 0 {
+		cr.err = readErr
 		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.reason = "failed to read kmsg"
 		cr.health = apiv1.HealthStateTypeUnhealthy
@@ -324,8 +331,15 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 
+	var parseErr error
 	for _, kmsg := range kmsgs {
-		xidErr := Match(kmsg.Message)
+		xidErr, err := c.matchKernelMessage(kmsg)
+		if err != nil {
+			if parseErr == nil {
+				parseErr = fmt.Errorf("failed to parse Xid: %w", err)
+			}
+			continue
+		}
 		if xidErr == nil {
 			continue
 		}
@@ -362,10 +376,16 @@ func (c *component) Check() components.CheckResult {
 			payload.Description = foundErr.Detail.Description
 			payload.SubCode = foundErr.Detail.SubCode
 			payload.ErrorStatus = foundErr.Detail.ErrorStatus
+			payload.SubCodeDescription = foundErr.Detail.SubCodeDescription
+			payload.NVLinkRegistersUnavailable = foundErr.Detail.NVLinkRegistersUnavailable
 			payload.SuggestedActionsByGPUd = foundErr.Detail.SuggestedActionsByGPUd
 		}
 		raw, _ := json.Marshal(payload)
 		event := eventstore.Event{Time: foundErr.Kmsg.Timestamp.Time, Name: EventNameErrorXid, ExtraInfo: map[string]string{EventKeyErrorXidData: string(raw)}}
+		if foundErr.Xid == 154 && foundErr.Kmsg.BootID != "" {
+			event.ExtraInfo[eventKeyKmsgSequence] = strconv.Itoa(foundErr.Kmsg.SequenceNumber)
+			event.ExtraInfo[eventKeyKmsgBootID] = foundErr.Kmsg.BootID
+		}
 		if foundErr.Detail != nil {
 			if foundErr.Xid != 154 && (foundErr.Detail.EventType == apiv1.EventTypeCritical || foundErr.Detail.EventType == apiv1.EventTypeFatal) {
 				nonRecoveryUnhealthy = true
@@ -374,9 +394,14 @@ func (c *component) Check() components.CheckResult {
 		}
 		scanEvents = append(scanEvents, event)
 	}
-	state := evolveHealthyState(mergeEvents(nil, scanEvents), c.devices, GetDefaultRebootThreshold())
+	state := evolveHealthyStateWithThresholds(mergeEvents(nil, scanEvents), c.devices, GetDefaultRebootThreshold(), GetDefaultThresholds(), c.experimentalHealthValidation)
 	cr.health = state.Health
-	if nonRecoveryUnhealthy {
+	cr.err = errors.Join(readErr, parseErr)
+	if cr.err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		cr.reason += " (incomplete scan)"
+	}
+	if nonRecoveryUnhealthy || cr.err != nil {
 		cr.health = apiv1.HealthStateTypeUnhealthy
 	}
 	cr.suggestedActions = state.SuggestedActions
@@ -520,6 +545,7 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 	c.monitoring.Store(kmsgCh != nil || c.nvsSource != nil)
 	defer c.monitoring.Store(false)
 
+	replay := collectorReplay{started: time.Now()}
 	ticker := time.NewTicker(updatePeriod)
 	defer ticker.Stop()
 	for {
@@ -537,20 +563,37 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 			if pending.event == nil {
 				continue
 			}
-			recoveryFromNVSentinel := pending.nvsEvent != nil && pending.xid == 154
+			fromNVSentinel := pending.nvsEvent != nil
+			recoveryFromNVSentinel := fromNVSentinel && pending.xid == 154
 			// NVSentinel replays journal batches using processing timestamps.
 			// Prefer the native stream, including over copies queued before Start.
 			if recoveryFromNVSentinel && kmsgCh != nil {
 				continue
 			}
+			deviceID := pending.event.ExtraInfo[EventKeyDeviceUUID]
+			// Check for a twin in the same loop that stores both producers'
+			// events. A native copy can arrive while an NVSentinel event is queued.
+			if fromNVSentinel {
+				pciAddress, _ := pending.nvsEvent.EntityValue("PCI")
+				if c.hasStoredXidTwin(pending.xid, deviceID, pciAddress, pending.event.Time) {
+					if c.nvsSource != nil {
+						c.nvsSource.RecordCoverage(*pending.nvsEvent)
+					}
+					continue
+				}
+			}
 			if err := c.eventBucket.Insert(c.ctx, *pending.event); err != nil {
 				log.Logger.Errorw("failed to create event", "error", err)
 				continue
 			}
-			if recoveryFromNVSentinel {
+			if fromNVSentinel {
+				deviceUUID := convertBusIDToUUID(deviceID, c.devices)
+				if strings.HasPrefix(deviceID, "GPU-") {
+					deviceUUID = deviceID
+				}
 				metricXIDErrs.With(prometheus.Labels{
-					"uuid": convertBusIDToUUID(pending.event.ExtraInfo[EventKeyDeviceUUID], c.devices),
-					"xid":  "154",
+					"uuid": deviceUUID,
+					"xid":  strconv.Itoa(pending.xid),
 				}).Inc()
 			}
 			// Coverage is reported only after the insert succeeds: a failed
@@ -572,7 +615,11 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				}
 				continue
 			}
-			xidErr := Match(message.Message)
+			xidErr, err := c.matchKernelMessage(message)
+			if err != nil {
+				log.Logger.Warnw("failed to parse Xid", "error", err)
+				continue
+			}
 			if xidErr == nil {
 				log.Logger.Debugw("not xid event, skip", "kmsg", message)
 				continue
@@ -621,6 +668,7 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				xidPayload.InvestigatoryHint = xidErr.Detail.InvestigatoryHint
 				xidPayload.Description = xidErr.Detail.Description
 				xidPayload.ErrorStatus = xidErr.Detail.ErrorStatus
+				xidPayload.NVLinkRegistersUnavailable = xidErr.Detail.NVLinkRegistersUnavailable
 				xidPayload.SuggestedActionsByGPUd = xidErr.Detail.SuggestedActionsByGPUd
 			}
 
@@ -641,6 +689,9 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				// timestamp column, including repeated transitions within a second.
 				event.ExtraInfo[eventKeyRecoveryTimestamp] = message.Timestamp.Format(time.RFC3339Nano)
 				event.ExtraInfo[eventKeyKmsgSequence] = strconv.Itoa(message.SequenceNumber)
+				if message.BootID != "" {
+					event.ExtraInfo[eventKeyKmsgBootID] = message.BootID
+				}
 			}
 			// IMPORTANT: Set event.Type from Match() result to preserve precise unit-based severity.
 			//
@@ -672,7 +723,14 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 				logger.Errorw("failed to check event existence", "error", err)
 				continue
 			}
-			if sameEvent != nil {
+			seen := sameEvent != nil
+			if !seen && xidErr.Xid == 154 {
+				seen, err = replay.contains(c.ctx, c.eventBucket, message)
+				if err != nil {
+					logger.Warnw("could not check collector replay, recording recovery event", "error", err)
+				}
+			}
+			if seen {
 				logger.Infow("find the same event, skip inserting it")
 				continue
 			}
@@ -728,7 +786,7 @@ func (c *component) updateCurrentState() (retErr error) {
 	events = c.eventsForHealth(events)
 
 	c.mu.Lock()
-	c.currState = evolveHealthyStateWithThresholds(events, c.devices, rebootThreshold, thresholds)
+	c.currState = evolveHealthyStateWithThresholds(events, c.devices, rebootThreshold, thresholds, c.experimentalHealthValidation)
 	c.currState.Evaluation = apiv1.Evaluated()
 	if !c.monitoring.Load() {
 		c.currState.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)

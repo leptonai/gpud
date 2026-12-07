@@ -272,9 +272,7 @@ func TestEvaluateSuggestedActions(t *testing.T) {
 	})
 
 	t.Run("multiple failure events with single reboot - edge case", func(t *testing.T) {
-		// This test hits the edge case where failureEvents[0] (first in slice) happened before reboot,
-		// even though there are subsequent failures after the reboot.
-		// The current implementation returns nil because it only checks failureEvents[0] against first reboot.
+		// The oldest failure precedes the reboot, but later failures remain actionable.
 		rebootEvents := Events{
 			{
 				Time:    now.Add(-2 * time.Hour),
@@ -309,9 +307,9 @@ func TestEvaluateSuggestedActions(t *testing.T) {
 
 		actions := EvaluateSuggestedActions(rebootEvents, failureEvents, 2)
 
-		// Edge case: returns nil because failureEvents[0] happened before reboot,
-		// even though there are failures after the reboot
-		assert.Nil(t, actions)
+		assert.Equal(t, &apiv1.SuggestedActions{
+			RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+		}, actions)
 	})
 
 	t.Run("multiple failure events with single reboot - should suggest reboot", func(t *testing.T) {

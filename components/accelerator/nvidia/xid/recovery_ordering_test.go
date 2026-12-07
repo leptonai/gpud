@@ -125,8 +125,8 @@ func TestStoredXidTwinNormalizesNativeDeviceIdentity(t *testing.T) {
 				ev.ExtraInfo[EventKeyDeviceUUID] = "PCI:0000:9b:00"
 			}
 			require.NoError(t, c.eventBucket.Insert(context.Background(), ev))
-			assert.True(t, c.hasStoredXidTwin(79, "GPU-native", now))
-			assert.False(t, c.hasStoredXidTwin(79, "GPU-other", now))
+			assert.True(t, c.hasStoredXidTwin(79, "GPU-native", "", now))
+			assert.False(t, c.hasStoredXidTwin(79, "GPU-other", "", now))
 		})
 	}
 }
@@ -150,4 +150,34 @@ func TestRecoveryInformationalRequestIgnoresUnmatchedTiedNone(t *testing.T) {
 	none.Time = time.Unix(2, 0)
 	state := evolveHealthyState(eventstore.Events{none, request}, nil, 2)
 	assert.Equal(t, "XIDComponent is healthy", state.Reason)
+}
+
+func TestRecoveryPCIFunctionIdentity(t *testing.T) {
+	devices := map[string]device.Device{
+		"GPU-a": testutil.NewMockDevice(&mock.Device{}, "", "", "", "000a:bc:01.0"),
+		"GPU-b": testutil.NewMockDevice(&mock.Device{}, "", "", "", "0000000A:BC:01.1"),
+	}
+	require.Equal(t, "GPU-a", xidDeviceKey("PCI:0000000A:BC:01.0", devices))
+	require.Equal(t, "GPU-b", xidDeviceKey("PCI:000a:bc:01.1", devices))
+	require.Empty(t, convertBusIDToUUID("PCI:000a:bc:01", devices))
+	require.Empty(t, convertBusIDToUUID("PCI:1000000a:bc:01.1", devices))
+	delete(devices, "GPU-b")
+	require.Equal(t, "GPU-a", xidDeviceKey("PCI:0000000A:BC:01", devices))
+	require.Equal(t, xidDeviceKey("PCI:0000000A:BC:01.0", nil), xidDeviceKey("000a:bc:01", nil))
+}
+
+func TestStoredBusResetInstructions(t *testing.T) {
+	ev := recoveryEvent(t, "0000:01:00", "0x6 (Bus Reset)")
+	var old xidErrorEventDetail
+	require.NoError(t, json.Unmarshal([]byte(ev.ExtraInfo[EventKeyErrorXidData]), &old))
+	old.Description = "Bus Reset or System Reboot required (R610): reboot the node before restarting GPU applications."
+	old.SuggestedActionsByGPUd.Description = old.Description
+	raw, err := json.Marshal(old)
+	require.NoError(t, err)
+	ev.ExtraInfo[EventKeyErrorXidData] = string(raw)
+	resolved := resolveXIDEvent(ev, nil)
+	require.Contains(t, resolved.Message, "nvidia-smi -r bus -i")
+	state := evolveHealthyState(eventstore.Events{ev}, nil, DefaultRebootThreshold)
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	require.Contains(t, state.SuggestedActions.Description, "nvidia-smi -r bus -i")
 }

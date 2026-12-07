@@ -286,7 +286,7 @@ func TestCheck(t *testing.T) {
 		mockNvml.On("GetMemoryErrorManagementCapabilities").Return(nvidiaproduct.MemoryErrorManagementCapabilities{})
 
 		mockReadAllKmsg := func(_ context.Context) ([]kmsg.Message, error) {
-			return nil, assert.AnError
+			return []kmsg.Message{{Message: "segfault at 123 in libnccl.so.2"}}, assert.AnError
 		}
 
 		comp := &component{
@@ -295,7 +295,7 @@ func TestCheck(t *testing.T) {
 			readAllKmsg:  mockReadAllKmsg,
 		}
 		result := comp.Check()
-		assert.NotNil(t, result)
+		assert.Len(t, result.(*checkResult).MatchedKmsgs, 1)
 		assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.HealthStateType())
 		assert.Contains(t, result.Summary(), "failed to read kmsg")
 	})
@@ -793,9 +793,7 @@ func TestNew_RootSyncerLifecycle(t *testing.T) {
 				mockey.Mock((*kmsg.Syncer).Close).To(func(s *kmsg.Syncer) {
 					closedSyncer = s
 				}).Build()
-				if tc.wantErr == nil {
-					bucket.On("Close").Return().Once()
-				}
+				bucket.On("Close").Return().Once()
 
 				created, err := New(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store})
 				require.NotNil(t, syncerCtx)

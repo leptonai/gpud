@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,6 +17,8 @@ import (
 	"github.com/leptonai/gpud/pkg/eventstore"
 	pkghost "github.com/leptonai/gpud/pkg/host"
 	"github.com/leptonai/gpud/pkg/kmsg"
+	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
+	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 	"github.com/leptonai/gpud/pkg/nvsentinel"
 	"github.com/leptonai/gpud/pkg/nvsentinel/nvsentineltest"
 	"github.com/leptonai/gpud/pkg/sqlite"
@@ -168,25 +171,33 @@ func TestKmsgInsertSuppressedWhenNVSentinelCovers(t *testing.T) {
 	src := nvsentineltest.NewFakeSource()
 	c, _ := newTestComponentWithNVSentinel(t, src)
 
-	kmsgCh := make(chan kmsg.Message, 1)
+	kmsgCh := make(chan kmsg.Message)
 	go c.start(kmsgCh, time.Hour)
 
-	// NVSentinel reports the incident first; the kmsg twin is suppressed.
-	src.Send(newNVSentinelXidEvent("79", ""))
+	// NVSentinel reports the incident first with both device identifiers.
+	ev := newNVSentinelXidEvent("79", "")
+	ev.Entities = []nvsentinel.Entity{
+		{Type: "GPU_UUID", Value: "GPU-abc"},
+		{Type: "PCI", Value: "00000000:05:00.0"},
+	}
+	src.Send(ev)
 
 	ctx := context.Background()
 	require.Eventually(t, func() bool {
-		events, err := c.eventBucket.Get(ctx, time.Now().Add(-time.Hour))
-		return err == nil && len(events) == 1
-	}, 10*time.Second, 50*time.Millisecond)
+		return src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool { return covered.ID == ev.ID })
+	}, 10*time.Second, 10*time.Millisecond)
 
 	kmsgCh <- kmsg.Message{
 		Timestamp: metav1.Now(),
 		Message:   "NVRM: Xid (PCI:0000:05:00): 79, pid='<unknown>', name=<unknown>, GPU has fallen off the bus.",
 	}
 
-	// The kmsg copy must not appear; only the NVSentinel copy stays stored.
-	time.Sleep(time.Second)
+	// Receiving the next message confirms the loop handled the native copy.
+	select {
+	case kmsgCh <- kmsg.Message{}:
+	case <-time.After(10 * time.Second):
+		t.Fatal("native Xid processing did not complete")
+	}
 	events, err := c.eventBucket.Get(ctx, time.Now().Add(-time.Hour))
 	require.NoError(t, err)
 	require.Len(t, events, 1)
@@ -262,14 +273,123 @@ func TestNVSentinelEventSkippedWhenGPUdTwinStored(t *testing.T) {
 		return err == nil && len(events) == 1
 	}, 10*time.Second, 50*time.Millisecond)
 
-	// The NVSentinel copy of the same incident is skipped: one event total.
-	// The NVSentinel event names no GPU entity, so the stored twin matches.
-	src.Send(newNVSentinelXidEvent("79", ""))
-	time.Sleep(time.Second)
+	// The PCI entity identifies the GPU when local inventory is missing.
+	ev := newNVSentinelXidEvent("79", "")
+	ev.Entities = []nvsentinel.Entity{
+		{Type: "GPU_UUID", Value: "GPU-abc"},
+		{Type: "PCI", Value: "00000000:05:00.0"},
+	}
+	src.Send(ev)
+	require.Eventually(t, func() bool {
+		return src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool { return covered.ID == ev.ID })
+	}, 10*time.Second, 10*time.Millisecond)
 
 	events, err := c.eventBucket.Get(ctx, time.Now().Add(-time.Hour))
 	require.NoError(t, err)
 	assert.Len(t, events, 1)
+}
+
+// The driver reports a PCI ID while NVSentinel reports a GPU UUID or PCI
+// address. A matching Xid code alone cannot identify a twin.
+func TestNVSentinelDeduplicatesXidByGPUIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		entities   []nvsentinel.Entity
+		wantEvents int
+	}{
+		{name: "same GPU by UUID", entities: []nvsentinel.Entity{{Type: "GPU_UUID", Value: "GPU-abc"}}, wantEvents: 1},
+		{name: "same GPU by PCI", entities: []nvsentinel.Entity{{Type: "PCI", Value: "00000018:AB:00.0"}}, wantEvents: 1},
+		{name: "different GPU", entities: []nvsentinel.Entity{{Type: "GPU_UUID", Value: "GPU-other"}}, wantEvents: 2},
+		{
+			name: "known UUID conflicts with reported PCI",
+			entities: []nvsentinel.Entity{
+				{Type: "GPU_UUID", Value: "GPU-other"},
+				{Type: "PCI", Value: "00000018:AB:00.0"},
+			},
+			wantEvents: 2,
+		},
+		{name: "different PCI function", entities: []nvsentinel.Entity{{Type: "PCI", Value: "00000018:AB:00.1"}}, wantEvents: 2},
+		{name: "no GPU identity", wantEvents: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := nvsentineltest.NewFakeSource()
+			c, _ := newTestComponentWithNVSentinel(t, src)
+			c.devices = map[string]device.Device{
+				"GPU-abc":   testutil.NewMockDevice(&mock.Device{}, "", "", "", "00000018:AB:00.0"),
+				"GPU-other": testutil.NewMockDevice(&mock.Device{}, "", "", "", "00000019:AB:00.0"),
+			}
+
+			ctx := context.Background()
+			kmsgCh := make(chan kmsg.Message, 1)
+			go c.start(kmsgCh, time.Hour)
+			kmsgCh <- kmsg.Message{
+				Timestamp: metav1.Now(),
+				Message:   "NVRM: Xid (PCI:0018:ab:00): 79, GPU has fallen off the bus.",
+			}
+			require.Eventually(t, func() bool {
+				events, err := c.eventBucket.Get(ctx, time.Now().Add(-time.Hour))
+				return err == nil && len(events) == 1
+			}, 10*time.Second, 10*time.Millisecond)
+
+			ev := newNVSentinelXidEvent("79", "")
+			ev.Entities = tc.entities
+			src.Send(ev)
+			// Coverage is recorded after the loop either finds the stored
+			// twin or persists a distinct event.
+			require.Eventually(t, func() bool {
+				return src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool { return covered.ID == ev.ID })
+			}, 10*time.Second, 10*time.Millisecond)
+			events, err := c.eventBucket.Get(ctx, time.Now().Add(-time.Hour))
+			require.NoError(t, err)
+			assert.Len(t, events, tc.wantEvents)
+		})
+	}
+}
+
+func TestQueuedNVSentinelXidChecksForTwinBeforeInsert(t *testing.T) {
+	src := nvsentineltest.NewFakeSource()
+	c, _ := newTestComponentWithNVSentinel(t, src)
+	ev := newNVSentinelXidEvent("79", "GPU-abc")
+	// The native event becomes durable after the NVSentinel watcher queues
+	// its copy and before the storage loop handles that pending event.
+	c.onNVSentinelEvent(ev)
+	require.NoError(t, c.eventBucket.Insert(context.Background(), eventstore.Event{
+		Time: ev.GeneratedTimestamp,
+		Name: EventNameErrorXid,
+		ExtraInfo: map[string]string{
+			EventKeyErrorXidData: "79",
+			EventKeyDeviceUUID:   "GPU-abc",
+		},
+	}))
+	go c.start(nil, time.Hour)
+	require.Eventually(t, func() bool {
+		return src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool { return covered.ID == ev.ID })
+	}, 10*time.Second, 10*time.Millisecond)
+
+	events, err := c.eventBucket.Get(context.Background(), ev.GeneratedTimestamp.Add(-time.Hour))
+	require.NoError(t, err)
+	assert.Len(t, events, 1)
+}
+
+func TestNVSentinelKeepsRepeatedXidsFromSameSource(t *testing.T) {
+	src := nvsentineltest.NewFakeSource()
+	c, _ := newTestComponentWithNVSentinel(t, src)
+	go c.start(nil, time.Hour)
+
+	first := newNVSentinelXidEvent("79", "GPU-abc")
+	first.GeneratedTimestamp = first.GeneratedTimestamp.Add(-time.Second)
+	second := newNVSentinelXidEvent("79", "GPU-abc")
+	second.ID = "nvs-event-2"
+	src.Send(first)
+	src.Send(second)
+
+	require.Eventually(t, func() bool {
+		return src.Covers(time.Hour, func(covered nvsentinel.HealthEvent) bool { return covered.ID == second.ID })
+	}, 10*time.Second, 10*time.Millisecond)
+
+	events, err := c.eventBucket.Get(context.Background(), first.GeneratedTimestamp.Add(-time.Hour))
+	require.NoError(t, err)
+	require.Len(t, events, 2)
 }
 
 func TestHasStoredXidTwinJSONFormat(t *testing.T) {
@@ -296,16 +416,16 @@ func TestHasStoredXidTwinJSONFormat(t *testing.T) {
 	}))
 
 	// Same Xid and device: twin found.
-	assert.True(t, c.hasStoredXidTwin(79, "GPU-abc", now))
+	assert.True(t, c.hasStoredXidTwin(79, "GPU-abc", "", now))
 
 	// Different Xid: no twin.
-	assert.False(t, c.hasStoredXidTwin(94, "GPU-abc", now))
+	assert.False(t, c.hasStoredXidTwin(94, "GPU-abc", "", now))
 
 	// Different device UUID: no twin.
-	assert.False(t, c.hasStoredXidTwin(79, "GPU-other", now))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-other", "", now))
 
-	// Empty device UUID on the query: still a twin.
-	assert.True(t, c.hasStoredXidTwin(79, "", now))
+	// Without device identity, two reports may describe different GPUs.
+	assert.False(t, c.hasStoredXidTwin(79, "", "", now))
 }
 
 func TestHasStoredXidTwinLegacyFormat(t *testing.T) {
@@ -323,10 +443,9 @@ func TestHasStoredXidTwinLegacyFormat(t *testing.T) {
 		},
 	}))
 
-	assert.True(t, c.hasStoredXidTwin(79, "GPU-abc", now))
-	assert.False(t, c.hasStoredXidTwin(94, "GPU-abc", now))
-	// Legacy event with empty stored UUID: twin when query UUID is also empty.
-	assert.True(t, c.hasStoredXidTwin(79, "", now))
+	assert.True(t, c.hasStoredXidTwin(79, "GPU-abc", "", now))
+	assert.False(t, c.hasStoredXidTwin(94, "GPU-abc", "", now))
+	assert.False(t, c.hasStoredXidTwin(79, "", "", now))
 }
 
 func TestHasStoredXidTwinDifferentEventName(t *testing.T) {
@@ -338,11 +457,12 @@ func TestHasStoredXidTwinDifferentEventName(t *testing.T) {
 		Time: now,
 		Name: "some-other-event",
 		ExtraInfo: map[string]string{
+			EventKeyDeviceUUID:   "GPU-abc",
 			EventKeyErrorXidData: "79",
 		},
 	}))
 
-	assert.False(t, c.hasStoredXidTwin(79, "", now))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", "", now))
 }
 
 func TestHasStoredXidTwinOutsideWindow(t *testing.T) {
@@ -354,11 +474,12 @@ func TestHasStoredXidTwinOutsideWindow(t *testing.T) {
 		Time: old,
 		Name: EventNameErrorXid,
 		ExtraInfo: map[string]string{
+			EventKeyDeviceUUID:   "GPU-abc",
 			EventKeyErrorXidData: "79",
 		},
 	}))
 
-	assert.False(t, c.hasStoredXidTwin(79, "", time.Now().UTC()))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", "", time.Now().UTC()))
 }
 
 func TestHasStoredXidTwinCorruptPayload(t *testing.T) {
@@ -370,18 +491,19 @@ func TestHasStoredXidTwinCorruptPayload(t *testing.T) {
 		Time: now,
 		Name: EventNameErrorXid,
 		ExtraInfo: map[string]string{
+			EventKeyDeviceUUID:   "GPU-abc",
 			EventKeyErrorXidData: "not-json-not-number",
 		},
 	}))
 
-	assert.False(t, c.hasStoredXidTwin(79, "", now))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", "", now))
 }
 
 func TestHasStoredXidTwinGetError(t *testing.T) {
 	c, _ := newTestComponentWithNVSentinel(t, nil)
 	c.eventBucket = &stubEventBucket{getErr: errors.New("lookup failed")}
 
-	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", time.Now().UTC()))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", "", time.Now().UTC()))
 }
 
 func TestNVSentinelXidNonFatalEvent(t *testing.T) {
@@ -584,11 +706,12 @@ func TestHasStoredXidTwinSkipsFutureEvents(t *testing.T) {
 		Time: now.Add(3 * time.Hour),
 		Name: EventNameErrorXid,
 		ExtraInfo: map[string]string{
+			EventKeyDeviceUUID:   "GPU-abc",
 			EventKeyErrorXidData: "79",
 		},
 	}))
 
-	assert.False(t, c.hasStoredXidTwin(79, "", now))
+	assert.False(t, c.hasStoredXidTwin(79, "GPU-abc", "", now))
 }
 
 func TestNewNVSentinelWithoutEventStore(t *testing.T) {
