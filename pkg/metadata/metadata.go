@@ -51,6 +51,8 @@ const (
 	// MetadataKeyControlPlaneLoginSuccess represents the timestamp in unix seconds
 	// when the control plane login was successful.
 	MetadataKeyControlPlaneLoginSuccess = "control_plane_login_success"
+	// MetadataKeyLoginID identifies a successful login across duplicate FIFO wakeups.
+	MetadataKeyLoginID = "login_id"
 )
 
 // SetMetadata sets the value of a metadata entry.
@@ -58,9 +60,66 @@ const (
 // If the metadata entry is found and the value is the same, it is not updated.
 // If the metadata entry is found and the value is different, it is updated.
 func SetMetadata(ctx context.Context, dbRW *sql.DB, key string, value string) error {
+	return setMetadata(ctx, dbRW, key, value)
+}
+
+// SetMetadataBatch makes the supplied fields visible together to readers.
+func SetMetadataBatch(ctx context.Context, dbRW *sql.DB, values map[string]string) error {
+	return writeMetadataBatch(ctx, dbRW, nil, values)
+}
+
+// SetMachineMetadata commits login or startup overrides against the identity
+// observed by the caller. Replacing a machine clears its previous metadata
+// in the same transaction, including any proof or labels omitted by login.
+func SetMachineMetadata(ctx context.Context, dbRW *sql.DB, previousID string, values map[string]string) error {
+	return writeMetadataBatch(ctx, dbRW, &previousID, values)
+}
+
+func writeMetadataBatch(ctx context.Context, dbRW *sql.DB, previousID *string, values map[string]string) error {
+	tx, err := dbRW.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if previousID != nil {
+		current, err := readMetadata(ctx, tx, MetadataKeyMachineID)
+		if err != nil {
+			return err
+		}
+		if current != *previousID {
+			return errors.New("persisted machine ID changed before metadata commit")
+		}
+		next := values[MetadataKeyMachineID]
+		if current == "" && next != "" {
+			// A first assignment can reuse a configured workspace token and endpoint.
+			// A proof or registration record without a machine ID has no known owner.
+			_, err := tx.ExecContext(ctx, "DELETE FROM gpud_metadata WHERE key IN (?, ?, ?, ?)",
+				MetadataKeyMachineProof, MetadataKeyLastSentNodeLabels, MetadataKeyLoginID, MetadataKeyControlPlaneLoginSuccess)
+			if err != nil {
+				return fmt.Errorf("failed to clear unassigned machine metadata: %w", err)
+			}
+		} else if next != "" && current != next {
+			if err := deleteAllMetadata(ctx, tx); err != nil {
+				return fmt.Errorf("failed to clear previous login metadata: %w", err)
+			}
+		}
+	}
+	for key, value := range values {
+		if err := setMetadata(ctx, tx, key, value); err != nil {
+			return fmt.Errorf("failed to record %s: %w", key, err)
+		}
+	}
+	return tx.Commit()
+}
+
+type metadataWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func setMetadata(ctx context.Context, db metadataWriter, key, value string) error {
 	start := time.Now()
 	// Empty values are valid, and concurrent writers must not race to insert a key.
-	_, err := dbRW.ExecContext(ctx, fmt.Sprintf(`
+	_, err := db.ExecContext(ctx, fmt.Sprintf(`
 INSERT INTO %[1]s (%[2]s, %[3]s) VALUES (?, ?)
 ON CONFLICT (%[2]s) DO UPDATE SET %[3]s = excluded.%[3]s
 WHERE %[3]s IS NOT excluded.%[3]s`, tableNameGPUdMetadata, columnKey, columnValue), key, value)
@@ -72,10 +131,16 @@ WHERE %[3]s IS NOT excluded.%[3]s`, tableNameGPUdMetadata, columnKey, columnValu
 // ReadMetadata reads the value of a metadata entry.
 // Returns an empty string and no error, if the metadata entry is not found.
 func ReadMetadata(ctx context.Context, dbRO *sql.DB, key string) (string, error) {
+	return readMetadata(ctx, dbRO, key)
+}
+
+func readMetadata(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, key string) (string, error) {
 	var value string
 
 	start := time.Now()
-	err := dbRO.QueryRowContext(ctx, fmt.Sprintf(`
+	err := db.QueryRowContext(ctx, fmt.Sprintf(`
 SELECT %s FROM %s WHERE %s = ?`, columnValue, tableNameGPUdMetadata, columnKey), key).Scan(&value)
 	pkgmetricsrecorder.RecordSQLiteSelect(time.Since(start).Seconds())
 
@@ -85,13 +150,87 @@ SELECT %s FROM %s WHERE %s = ?`, columnValue, tableNameGPUdMetadata, columnKey),
 	return value, err
 }
 
+// SessionCredentials contains the fields needed to connect to the control plane.
+type SessionCredentials struct {
+	MachineID, Endpoint, Token, MachineProof string
+	LoginID, LoginSuccess                    string
+}
+
+// Complete reports whether a session can authenticate. Older logins can omit the proof.
+func (c SessionCredentials) Complete() bool {
+	return c.MachineID != "" && c.Endpoint != "" && c.Token != ""
+}
+
+// SameLogin recognizes the same committed login after a runtime token rotation.
+// A legacy login without an ID cannot be identified by its timestamp alone.
+func (c SessionCredentials) SameLogin(other SessionCredentials) bool {
+	c.Token = other.Token
+	return c.LoginID != "" && c == other
+}
+
+// Store writes the active credentials together, including an empty legacy proof.
+func (c SessionCredentials) Store(ctx context.Context, db *sql.DB) error {
+	return SetMetadataBatch(ctx, db, map[string]string{
+		MetadataKeyMachineID: c.MachineID, MetadataKeyEndpoint: c.Endpoint,
+		MetadataKeyToken: c.Token, MetadataKeyMachineProof: c.MachineProof,
+		MetadataKeyLoginID: c.LoginID, MetadataKeyControlPlaneLoginSuccess: c.LoginSuccess,
+	})
+}
+
+// RotateToken commits a rotation only if this login is still current. A new
+// login can reuse every credential, including the token.
+func (c SessionCredentials) RotateToken(ctx context.Context, db *sql.DB, token string) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	current, err := readSessionCredentials(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if current != c {
+		return errors.New("session credentials changed during token rotation")
+	}
+	if err := setMetadata(ctx, tx, MetadataKeyToken, token); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReadSessionCredentials reads a single SQLite snapshot across a concurrent login.
+func ReadSessionCredentials(ctx context.Context, db *sql.DB) (SessionCredentials, error) {
+	return readSessionCredentials(ctx, db)
+}
+
+type metadataReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func readSessionCredentials(ctx context.Context, db metadataReader) (SessionCredentials, error) {
+	const query = `SELECT key, COALESCE(value, '') FROM gpud_metadata WHERE key IN (?, ?, ?, ?, ?, ?)`
+	values, err := readMetadataRows(ctx, db, query, MetadataKeyMachineID, MetadataKeyEndpoint, MetadataKeyToken, MetadataKeyMachineProof, MetadataKeyLoginID, MetadataKeyControlPlaneLoginSuccess)
+	if err != nil {
+		return SessionCredentials{}, err
+	}
+	return SessionCredentials{
+		MachineID: values[MetadataKeyMachineID], Endpoint: values[MetadataKeyEndpoint],
+		Token: values[MetadataKeyToken], MachineProof: values[MetadataKeyMachineProof],
+		LoginID: values[MetadataKeyLoginID], LoginSuccess: values[MetadataKeyControlPlaneLoginSuccess],
+	}, nil
+}
+
 // ReadAllMetadata reads all the metadata entries.
 // Returns an empty string and no error, if the metadata entry is not found.
 func ReadAllMetadata(ctx context.Context, dbRO *sql.DB) (map[string]string, error) {
 	selectQuery := fmt.Sprintf("SELECT %s, %s FROM %s", columnKey, columnValue, tableNameGPUdMetadata)
 
+	return readMetadataRows(ctx, dbRO, selectQuery)
+}
+
+func readMetadataRows(ctx context.Context, dbRO metadataReader, query string, args ...any) (map[string]string, error) {
 	start := time.Now()
-	rows, err := dbRO.QueryContext(ctx, selectQuery)
+	rows, err := dbRO.QueryContext(ctx, query, args...)
 	defer func() {
 		pkgmetricsrecorder.RecordSQLiteSelect(time.Since(start).Seconds())
 	}()
@@ -113,5 +252,5 @@ func ReadAllMetadata(ctx context.Context, dbRO *sql.DB) (map[string]string, erro
 		}
 		metadata[key] = value
 	}
-	return metadata, nil
+	return metadata, rows.Err()
 }

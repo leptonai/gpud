@@ -32,6 +32,7 @@ import (
 	"github.com/leptonai/gpud/pkg/httputil"
 	"github.com/leptonai/gpud/pkg/log"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
+	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 	pkgnfschecker "github.com/leptonai/gpud/pkg/nfs-checker"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
@@ -44,6 +45,7 @@ type Op struct {
 	auditLogger        log.AuditLogger
 	machineID          string
 	machineProof       string
+	storedLogin        *pkgmetadata.SessionCredentials
 	pipeInterval       time.Duration
 	enableAutoUpdate   bool
 	autoUpdateExitCode int
@@ -109,6 +111,15 @@ func WithAuditLogger(auditLogger log.AuditLogger) OpOption {
 func WithMachineID(machineID string) OpOption {
 	return func(op *Op) {
 		op.machineID = machineID
+	}
+}
+
+// WithStoredLogin binds the session and its token rotations to the login
+// committed in the runtime database.
+func WithStoredLogin(creds pkgmetadata.SessionCredentials) OpOption {
+	return func(op *Op) {
+		op.machineID, op.machineProof = creds.MachineID, creds.MachineProof
+		op.storedLogin = &creds
 	}
 }
 
@@ -219,6 +230,7 @@ type Session struct {
 
 	machineID    string
 	machineProof string
+	storedLogin  *pkgmetadata.SessionCredentials
 	protocol     Protocol
 
 	// epLocalGPUdServer is the endpoint of the local GPUd server
@@ -397,6 +409,7 @@ func NewSession(ctx context.Context, epLocalGPUdServer string, epControlPlane st
 
 		machineID:    op.machineID,
 		machineProof: op.machineProof,
+		storedLogin:  op.storedLogin,
 		protocol:     protocol,
 		token:        token,
 		dataDir:      dataDir,
@@ -568,7 +581,7 @@ func (s *Session) startWriter(ctx context.Context, writerExit chan reconnectSign
 	reader, writer := io.Pipe()
 	go s.handleWriterPipe(writer, goroutineCloseCh, pipeFinishCh)
 
-	req, err := createSessionRequestWithProof(ctx, s.epControlPlane, s.machineID, "write", s.token, s.machineProof, reader)
+	req, err := createSessionRequestWithProof(ctx, s.epControlPlane, s.machineID, "write", s.getToken(), s.machineProof, reader)
 	if err != nil {
 		sig.err = err
 		log.Logger.Warnw("session writer: error creating request", "error", err)
@@ -660,7 +673,7 @@ func (s *Session) startReader(ctx context.Context, readerExit chan reconnectSign
 		sendReconnectSignal(readerExit, sig)
 	}()
 
-	req, err := createSessionRequestWithProof(ctx, s.epControlPlane, s.machineID, "read", s.token, s.machineProof, nil)
+	req, err := createSessionRequestWithProof(ctx, s.epControlPlane, s.machineID, "read", s.getToken(), s.machineProof, nil)
 	if err != nil {
 		sig.err = err
 		log.Logger.Debugw("session reader: error creating request", "error", err)
@@ -825,6 +838,21 @@ func (s *Session) setToken(token string) {
 	s.token = token
 }
 
+// ReadLoginState reads the runtime login and reports whether this session
+// still owns it. Hold tokenMu across the read so a rotation cannot commit
+// between taking the SQLite snapshot and comparing the active token.
+func (s *Session) ReadLoginState(ctx context.Context) (pkgmetadata.SessionCredentials, bool, error) {
+	s.tokenMu.RLock()
+	defer s.tokenMu.RUnlock()
+	creds, err := pkgmetadata.ReadSessionCredentials(ctx, s.dbRO)
+	if err != nil || s.storedLogin == nil {
+		return creds, false, err
+	}
+	current := *s.storedLogin
+	current.Token = s.token
+	return creds, creds == current, nil
+}
+
 func (s *Session) getToken() string {
 	s.tokenMu.RLock()
 	defer s.tokenMu.RUnlock()
@@ -935,16 +963,8 @@ func (s *Session) persistLoginStatus(ctx context.Context, success bool, message 
 }
 
 func (s *Session) Stop() {
-	select {
-	case <-s.ctx.Done():
-		return
-
-	default:
-		log.Logger.Debugw("closing session...")
-
-		s.cancel()
-		s.closer.Close()
-		close(s.reader)
-		close(s.writer)
-	}
+	// Producers can still be unwinding when Stop returns. Cancellation wakes
+	// the queue consumers without closing channels underneath their senders.
+	s.cancel()
+	s.requestReconnect()
 }

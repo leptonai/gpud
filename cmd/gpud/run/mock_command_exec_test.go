@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -52,7 +53,7 @@ func newTestCLIContext(t *testing.T, values cliFlagValues) *cli.Context {
 	set.String("region", "", "")
 	set.Bool("refresh-session-token", false, "")
 	set.Bool("require-nvidia-driver", false, "")
-	set.String("listen-address", "", "")
+	set.String("listen-address", "127.0.0.1:0", "")
 	set.Bool("pprof", false, "")
 	set.Duration("metrics-retention-period", 0, "")
 	set.Duration("retention-period", 0, "")
@@ -124,7 +125,7 @@ func TestCommand_SuccessPath(t *testing.T) {
 			"endpoint":                               "https://control-plane.example.com",
 			"token":                                  "registration-token",
 			"machine-id":                             "machine-123",
-			"listen-address":                         "127.0.0.1:9999",
+			"listen-address":                         "127.0.0.1:0",
 			"region":                                 "eu-north-1",
 			"version-file":                           filepath.Join(tmpDir, "target_version"),
 			"plugin-specs-file":                      filepath.Join(tmpDir, "plugins.json"),
@@ -183,7 +184,13 @@ func TestCommand_SuccessPath(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, cfg *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, cfg *config.Config, _ *gpudmanager.Manager, listener net.Listener) (*gpudserver.Server, error) {
+			require.NotNil(t, listener)
+			other, err := net.Listen("tcp", listener.Addr().String())
+			if other != nil {
+				_ = other.Close()
+			}
+			require.Error(t, err, "socket must remain reserved until server handoff")
 			receivedCfg = cfg
 			return &gpudserver.Server{}, nil
 		}).Build()
@@ -264,7 +271,7 @@ func TestCommand_NoToken_SystemctlMissing(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager, _ net.Listener) (*gpudserver.Server, error) {
 			return &gpudserver.Server{}, nil
 		}).Build()
 		mockey.Mock(gpudserver.HandleSignals).To(func(_ context.Context, _ context.CancelFunc, _ chan os.Signal, _ chan gpudserver.ServerStopper, _ func(context.Context) error) chan struct{} {
@@ -312,7 +319,7 @@ func TestCommand_SetLookbackPeriods(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager, _ net.Listener) (*gpudserver.Server, error) {
 			return &gpudserver.Server{}, nil
 		}).Build()
 		mockey.Mock(gpudserver.HandleSignals).To(func(_ context.Context, _ context.CancelFunc, _ chan os.Signal, _ chan gpudserver.ServerStopper, _ func(context.Context) error) chan struct{} {
@@ -362,7 +369,7 @@ func TestCommand_SetThresholds(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager, _ net.Listener) (*gpudserver.Server, error) {
 			return &gpudserver.Server{}, nil
 		}).Build()
 		mockey.Mock(gpudserver.HandleSignals).To(func(_ context.Context, _ context.CancelFunc, _ chan os.Signal, _ chan gpudserver.ServerStopper, _ func(context.Context) error) chan struct{} {
@@ -416,7 +423,7 @@ func TestCommand_UsesEventsRetentionForXidAndSxidLookback(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, _ *config.Config, _ *gpudmanager.Manager, _ net.Listener) (*gpudserver.Server, error) {
 			return &gpudserver.Server{}, nil
 		}).Build()
 		mockey.Mock(gpudserver.HandleSignals).To(func(_ context.Context, _ context.CancelFunc, _ chan os.Signal, _ chan gpudserver.ServerStopper, _ func(context.Context) error) chan struct{} {
@@ -457,7 +464,7 @@ func TestCommand_DeprecatedRetentionPeriodFlagStillWorks(t *testing.T) {
 		mockey.Mock((*gpudmanager.Manager).Start).To(func(_ *gpudmanager.Manager, _ context.Context) error {
 			return nil
 		}).Build()
-		mockey.Mock(gpudserver.New).To(func(_ context.Context, _ log.AuditLogger, cfg *config.Config, _ *gpudmanager.Manager) (*gpudserver.Server, error) {
+		mockey.Mock(gpudserver.NewWithListener).To(func(_ context.Context, _ log.AuditLogger, cfg *config.Config, _ *gpudmanager.Manager, _ net.Listener) (*gpudserver.Server, error) {
 			receivedCfg = cfg
 			return &gpudserver.Server{}, nil
 		}).Build()

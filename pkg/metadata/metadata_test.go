@@ -2,6 +2,8 @@ package metadata
 
 import (
 	"context"
+	"database/sql"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -230,4 +232,132 @@ func TestReadAllMetadata_IncludesLastSentNodeLabels(t *testing.T) {
 		MetadataKeyToken:              "token-abc",
 		MetadataKeyLastSentNodeLabels: `{"team":"ml"}`,
 	}, metadata)
+}
+
+func TestSetMetadataBatchRollsBack(t *testing.T) {
+	db, reader, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	original := map[string]string{MetadataKeyEndpoint: "old-endpoint", MetadataKeyToken: "old-token"}
+	require.NoError(t, SetMetadataBatch(ctx, db, original))
+	// Reject the second update regardless of map iteration order.
+	_, err := db.Exec(`CREATE TRIGGER reject_second AFTER UPDATE ON gpud_metadata
+		WHEN (SELECT COUNT(*) FROM gpud_metadata WHERE value LIKE 'new-%') = 2
+		BEGIN SELECT RAISE(ABORT, 'second write rejected'); END`)
+	require.NoError(t, err)
+	err = SetMetadataBatch(ctx, db, map[string]string{MetadataKeyEndpoint: "new-endpoint", MetadataKeyToken: "new-token"})
+	require.ErrorContains(t, err, "second write rejected")
+	actual, err := ReadAllMetadata(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, original, actual)
+}
+
+func TestMachineMetadataReplacement(t *testing.T) {
+	ctx := t.Context()
+	db, reader, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	old := map[string]string{MetadataKeyMachineID: "old", MetadataKeyToken: "old-token", MetadataKeyMachineProof: "old-proof"}
+	next := map[string]string{MetadataKeyMachineID: "next", MetadataKeyToken: "next-token"}
+	require.NoError(t, SetMetadataBatch(ctx, db, old))
+	require.ErrorContains(t, SetMachineMetadata(ctx, db, "stale", next), "machine ID changed")
+	_, err := db.Exec(`CREATE TRIGGER reject_token BEFORE INSERT ON gpud_metadata
+		WHEN NEW.key = 'token' BEGIN SELECT RAISE(ABORT, 'token rejected'); END`)
+	require.NoError(t, err)
+	require.ErrorContains(t, SetMachineMetadata(ctx, db, "old", next), "token rejected")
+	actual, err := ReadAllMetadata(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, old, actual)
+}
+
+func TestInitialMachineAssignmentKeepsWorkspaceSettings(t *testing.T) {
+	ctx := t.Context()
+	db, reader, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	require.NoError(t, SetMetadataBatch(ctx, db, map[string]string{
+		MetadataKeyEndpoint: "example.org", MetadataKeyToken: "workspace-token",
+		MetadataKeyMachineProof: "orphan", MetadataKeyLastSentNodeLabels: "{}",
+		MetadataKeyLoginID: "old", MetadataKeyControlPlaneLoginSuccess: "123",
+	}))
+	require.NoError(t, SetMachineMetadata(ctx, db, "", map[string]string{MetadataKeyMachineID: "first"}))
+	got, err := ReadAllMetadata(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		MetadataKeyMachineID: "first", MetadataKeyEndpoint: "example.org", MetadataKeyToken: "workspace-token",
+	}, got)
+}
+
+func TestConcurrentSessionTokenRotations(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "state.db")
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	peer, err := sqlite.Open(path)
+	require.NoError(t, err)
+	defer func() { _ = peer.Close() }()
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	login := SessionCredentials{MachineID: "node", Endpoint: "login.example", Token: "initial", MachineProof: "proof", LoginID: "login", LoginSuccess: "123"}
+	require.NoError(t, login.Store(ctx, db))
+
+	type result struct {
+		token string
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for token, writer := range map[string]*sql.DB{"first": db, "second": peer} {
+		go func() {
+			<-start
+			results <- result{token, login.RotateToken(ctx, writer, token)}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil {
+		first, second = second, first
+	}
+	require.NoError(t, first.err)
+	require.ErrorContains(t, second.err, "credentials changed")
+	stored, err := ReadSessionCredentials(ctx, db)
+	require.NoError(t, err)
+	require.True(t, login.SameLogin(stored))
+	want := login
+	want.Token = first.token
+	require.Equal(t, want, stored)
+}
+
+func TestLegacySessionTokenRotationRollback(t *testing.T) {
+	ctx := t.Context()
+	db, reader, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	legacy := SessionCredentials{MachineID: "node", Endpoint: "login.example", Token: "original"}
+	require.Error(t, legacy.RotateToken(ctx, db, "replacement"))
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	require.NoError(t, SetMetadataBatch(ctx, db, map[string]string{
+		MetadataKeyMachineID: legacy.MachineID, MetadataKeyEndpoint: legacy.Endpoint, MetadataKeyToken: legacy.Token,
+	}))
+	stored, err := ReadSessionCredentials(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, legacy, stored)
+	require.True(t, stored.Complete())
+	require.False(t, stored.SameLogin(legacy))
+
+	_, err = db.Exec(`CREATE TRIGGER reject_rotation BEFORE UPDATE ON gpud_metadata
+		WHEN NEW.key = 'token' BEGIN SELECT RAISE(ABORT, 'rotation rejected'); END`)
+	require.NoError(t, err)
+	require.ErrorContains(t, legacy.RotateToken(ctx, db, "replacement"), "rotation rejected")
+	stored, err = ReadSessionCredentials(ctx, reader)
+	require.NoError(t, err)
+	require.Equal(t, legacy, stored)
+
+	_, err = db.Exec("DROP TRIGGER reject_rotation")
+	require.NoError(t, err)
+	require.NoError(t, legacy.RotateToken(ctx, db, "replacement"))
+	stored, err = ReadSessionCredentials(ctx, reader)
+	require.NoError(t, err)
+	legacy.Token = "replacement"
+	require.Equal(t, legacy, stored)
 }

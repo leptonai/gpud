@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 
@@ -53,17 +52,10 @@ func New(opts ...OpOption) (Library, error) {
 	if ret == nvml.SUCCESS {
 		return lib, nil
 	}
-	if ret == nvml.ERROR_LIBRARY_NOT_FOUND {
+	if ret == nvml.ERROR_LIBRARY_NOT_FOUND || ret == nvml.ERROR_DRIVER_NOT_LOADED {
 		return nil, ErrNVMLNotFound
 	}
-
-	// e.g., "Driver Not Loaded"
-	es := nvml.ErrorString(ret)
-	if strings.Contains(strings.ToLower(es), "driver not loaded") {
-		return nil, ErrNVMLNotFound
-	}
-
-	return nil, fmt.Errorf("failed to initialize NVML: %s", es)
+	return nil, fmt.Errorf("failed to initialize NVML: %s", nvml.ErrorString(ret))
 }
 
 // 0x0000000000000000 is none

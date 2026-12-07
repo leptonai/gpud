@@ -94,6 +94,8 @@ func GetMachineInfoWithContainerd(nvmlInstance nvidianvml.Instance, cfg configco
 }
 
 func getMachineInfo(nvmlInstance nvidianvml.Instance, containerdConfig configcommon.ContainerdConfig) (*apiv1.MachineInfo, error) {
+	nvmlInstance, release := nvidianvml.Acquire(nvmlInstance)
+	defer release()
 	hostname, _ := os.Hostname()
 	info := &apiv1.MachineInfo{
 		GPUdVersion: version.Version,

@@ -1163,7 +1163,7 @@ func TestMockeyProcessUpdateToken_EmptyToken(t *testing.T) {
 		payload := Request{Token: ""}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Equal(t, "token cannot be empty", resp.Error)
 	})
@@ -1177,7 +1177,7 @@ func TestMockeyProcessUpdateToken_SameToken(t *testing.T) {
 		payload := Request{Token: "existing-token"}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Empty(t, resp.Error)
 	})
@@ -1192,7 +1192,7 @@ func TestMockeyProcessUpdateToken_NilDB(t *testing.T) {
 		payload := Request{Token: "new-token"}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Equal(t, "database connection not available", resp.Error)
 	})
@@ -1212,7 +1212,7 @@ func TestMockeyProcessUpdateToken_HealthCheckFails(t *testing.T) {
 		payload := Request{Token: "bad-new-token"}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Contains(t, resp.Error, "token validation failed")
 		assert.Contains(t, resp.Error, "health check failed with new token")
@@ -1238,7 +1238,7 @@ func TestMockeyProcessUpdateToken_SetMetadataFails(t *testing.T) {
 		payload := Request{Token: "new-token"}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Equal(t, "db write error", resp.Error)
 	})
@@ -1263,7 +1263,7 @@ func TestMockeyProcessUpdateToken_Success(t *testing.T) {
 		payload := Request{Token: "new-token"}
 		resp := &Response{}
 
-		s.processUpdateToken(payload, resp)
+		s.processUpdateToken(t.Context(), payload, resp)
 
 		assert.Empty(t, resp.Error)
 		assert.Equal(t, "new-token", s.getToken())
@@ -1297,7 +1297,7 @@ func TestProcessUpdateTokenValidationAndCanceledReconnect(t *testing.T) {
 				},
 			}
 			response := &Response{}
-			s.processUpdateToken(Request{Token: "new-token"}, response)
+			s.processUpdateToken(t.Context(), Request{Token: "new-token"}, response)
 
 			assert.Equal(t, "token validation failed: failed to create cookie jar: jar creation failed", response.Error)
 			assert.False(t, healthCalled)
@@ -1336,7 +1336,7 @@ func TestProcessUpdateTokenValidationAndCanceledReconnect(t *testing.T) {
 		defer release()
 
 		response := &Response{}
-		s.processUpdateToken(Request{Token: "new-token"}, response)
+		s.processUpdateToken(t.Context(), Request{Token: "new-token"}, response)
 		require.Empty(t, response.Error)
 		assert.Equal(t, "new-token", s.getToken())
 		stored, err := pkgmetadata.ReadToken(context.Background(), dbRO)

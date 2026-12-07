@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -41,37 +40,14 @@ func TestReadSessionCredentialsFromPersistentFile(t *testing.T) {
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyEndpoint, "gpud-manager.example.com"))
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineProof, "machine-proof"))
 
-	gotToken, gotMachineID, gotEndpoint, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	creds, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.NoError(t, err)
 
-	assert.Equal(t, "session-token", gotToken)
-	assert.Equal(t, "assigned-machine-id", gotMachineID)
-	assert.Equal(t, "gpud-manager.example.com", gotEndpoint)
+	assert.Equal(t, "session-token", creds.Token)
+	assert.Equal(t, "assigned-machine-id", creds.MachineID)
+	assert.Equal(t, "gpud-manager.example.com", creds.Endpoint)
 
-	gotMachineProof, err := readMachineProofFromPersistentFile(ctx, tmpDir)
-	require.NoError(t, err)
-	assert.Equal(t, "machine-proof", gotMachineProof)
-}
-
-func TestReadMachineProofFromPersistentFileErrors(t *testing.T) {
-	t.Run("resolve data directory", func(t *testing.T) {
-		parentFile := filepath.Join(t.TempDir(), "file")
-		require.NoError(t, os.WriteFile(parentFile, []byte("data"), 0600))
-
-		_, err := readMachineProofFromPersistentFile(context.Background(), filepath.Join(parentFile, "child"))
-		require.ErrorContains(t, err, "failed to resolve data dir")
-	})
-
-	t.Run("open state file", func(t *testing.T) {
-		mockey.PatchConvey("open state file error", t, func() {
-			mockey.Mock(pkgsqlite.Open).To(func(string, ...pkgsqlite.OpOption) (*sql.DB, error) {
-				return nil, errors.New("open failed")
-			}).Build()
-
-			_, err := readMachineProofFromPersistentFile(context.Background(), t.TempDir())
-			require.ErrorContains(t, err, "failed to open state file")
-		})
-	})
+	assert.Equal(t, "machine-proof", creds.MachineProof)
 }
 
 func TestReadSessionCredentialsFromPersistentFile_StateFileNotFound(t *testing.T) {
@@ -87,7 +63,7 @@ func TestReadSessionCredentialsFromPersistentFile_StateFileNotFound(t *testing.T
 	ctx := context.Background()
 
 	// Call the function - it should return errStateFileNotFound
-	_, _, _, err = readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	_, err = readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, errStateFileNotFound)
 }
@@ -120,11 +96,11 @@ func TestReadSessionCredentialsFromPersistentFile_EmptyMetadata(t *testing.T) {
 
 	// The function should succeed but return empty strings for all values
 	// (ReadMetadata returns empty string + nil error when key doesn't exist)
-	gotToken, gotMachineID, gotEndpoint, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	creds, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.NoError(t, err)
-	assert.Empty(t, gotToken, "token should be empty when not set")
-	assert.Empty(t, gotMachineID, "machine ID should be empty when not set")
-	assert.Empty(t, gotEndpoint, "endpoint should be empty when not set")
+	assert.Empty(t, creds.Token, "token should be empty when not set")
+	assert.Empty(t, creds.MachineID, "machine ID should be empty when not set")
+	assert.Empty(t, creds.Endpoint, "endpoint should be empty when not set")
 }
 
 // TestReadSessionCredentialsFromPersistentFile_PartialMetadata verifies that when only
@@ -152,11 +128,11 @@ func TestReadSessionCredentialsFromPersistentFile_PartialMetadata(t *testing.T) 
 	// Only set token - machine ID and endpoint will be empty
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyToken, "session-token"))
 
-	gotToken, gotMachineID, gotEndpoint, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	creds, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.NoError(t, err)
-	assert.Equal(t, "session-token", gotToken)
-	assert.Empty(t, gotMachineID, "machine ID should be empty when not set")
-	assert.Empty(t, gotEndpoint, "endpoint should be empty when not set")
+	assert.Equal(t, "session-token", creds.Token)
+	assert.Empty(t, creds.MachineID, "machine ID should be empty when not set")
+	assert.Empty(t, creds.Endpoint, "endpoint should be empty when not set")
 }
 
 // TestReadSessionCredentialsFromPersistentFile_TokenAndMachineID verifies that when
@@ -184,11 +160,11 @@ func TestReadSessionCredentialsFromPersistentFile_TokenAndMachineID(t *testing.T
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyToken, "session-token"))
 	require.NoError(t, pkgmetadata.SetMetadata(ctx, dbRW, pkgmetadata.MetadataKeyMachineID, "assigned-machine-id"))
 
-	gotToken, gotMachineID, gotEndpoint, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	creds, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.NoError(t, err)
-	assert.Equal(t, "session-token", gotToken)
-	assert.Equal(t, "assigned-machine-id", gotMachineID)
-	assert.Empty(t, gotEndpoint, "endpoint should be empty when not set")
+	assert.Equal(t, "session-token", creds.Token)
+	assert.Equal(t, "assigned-machine-id", creds.MachineID)
+	assert.Empty(t, creds.Endpoint, "endpoint should be empty when not set")
 }
 
 // TestReadSessionCredentialsFromPersistentFile_InvalidStateFile verifies that when the state
@@ -210,9 +186,9 @@ func TestReadSessionCredentialsFromPersistentFile_InvalidStateFile(t *testing.T)
 	require.NoError(t, err)
 
 	// The function should return an error when trying to open the invalid file
-	_, _, _, err = readSessionCredentialsFromPersistentFile(ctx, tmpDir)
+	_, err = readSessionCredentialsFromPersistentFile(ctx, tmpDir)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to read session token")
+	assert.Contains(t, err.Error(), "not a database")
 }
 
 func TestGetSessionCredentialsOptions(t *testing.T) {
@@ -313,7 +289,7 @@ func TestGetSessionCredentialsOptions(t *testing.T) {
 
 			tt.setupState(t, tmpDir)
 
-			ops := getSessionCredentialsOptions(tt.dbInMemory, tmpDir, tt.controlPlaneEndpoint)
+			ops := getSessionCredentialsOptions(t.Context(), tt.dbInMemory, tmpDir, tt.controlPlaneEndpoint)
 			if tt.wantOps {
 				assert.NotEmpty(t, ops)
 			} else {
@@ -379,92 +355,8 @@ func TestReadSessionCredentialsFromPersistentFile_ResolveDataDirError(t *testing
 		}).Build()
 
 		ctx := context.Background()
-		_, _, _, err := readSessionCredentialsFromPersistentFile(ctx, "/tmp/test")
+		_, err := readSessionCredentialsFromPersistentFile(ctx, "/tmp/test")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to resolve data dir")
-	})
-}
-
-// TestReadSessionCredentialsFromPersistentFile_ReadTokenError tests error when ReadToken fails.
-func TestReadSessionCredentialsFromPersistentFile_ReadTokenError(t *testing.T) {
-	tmpDir := t.TempDir()
-	stateFile := config.StateFilePath(tmpDir)
-	realDB, err := pkgsqlite.Open(stateFile)
-	require.NoError(t, err)
-	// Ping to ensure the database file is created (sql.Open is lazy)
-	require.NoError(t, realDB.Ping())
-	t.Cleanup(func() { _ = realDB.Close() })
-
-	mockey.PatchConvey("readSessionCredentials read token error", t, func() {
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", errors.New("failed to read token")
-		}).Build()
-
-		ctx := context.Background()
-		_, _, _, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read session token")
-	})
-}
-
-// TestReadSessionCredentialsFromPersistentFile_ReadMachineIDError tests error when ReadMachineID fails.
-func TestReadSessionCredentialsFromPersistentFile_ReadMachineIDError(t *testing.T) {
-	tmpDir := t.TempDir()
-	stateFile := config.StateFilePath(tmpDir)
-	realDB, err := pkgsqlite.Open(stateFile)
-	require.NoError(t, err)
-	// Ping to ensure the database file is created (sql.Open is lazy)
-	require.NoError(t, realDB.Ping())
-	t.Cleanup(func() { _ = realDB.Close() })
-
-	mockey.PatchConvey("readSessionCredentials read machine ID error", t, func() {
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "token", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "", errors.New("failed to read machine ID")
-		}).Build()
-
-		ctx := context.Background()
-		_, _, _, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read machine ID")
-	})
-}
-
-// TestReadSessionCredentialsFromPersistentFile_ReadEndpointError tests error when ReadMetadata fails.
-func TestReadSessionCredentialsFromPersistentFile_ReadEndpointError(t *testing.T) {
-	tmpDir := t.TempDir()
-	stateFile := config.StateFilePath(tmpDir)
-	realDB, err := pkgsqlite.Open(stateFile)
-	require.NoError(t, err)
-	// Ping to ensure the database file is created (sql.Open is lazy)
-	require.NoError(t, realDB.Ping())
-	t.Cleanup(func() { _ = realDB.Close() })
-
-	mockey.PatchConvey("readSessionCredentials read endpoint error", t, func() {
-		mockey.Mock(config.ResolveDataDir).To(func(dataDir string) (string, error) {
-			return tmpDir, nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadToken).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "token", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMachineID).To(func(ctx context.Context, db *sql.DB) (string, error) {
-			return "machine-id", nil
-		}).Build()
-		mockey.Mock(pkgmetadata.ReadMetadata).To(func(ctx context.Context, db *sql.DB, key string) (string, error) {
-			return "", errors.New("failed to read endpoint")
-		}).Build()
-
-		ctx := context.Background()
-		_, _, _, err := readSessionCredentialsFromPersistentFile(ctx, tmpDir)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to read endpoint")
 	})
 }
