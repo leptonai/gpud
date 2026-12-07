@@ -26,6 +26,9 @@ import (
 	"github.com/leptonai/gpud/pkg/scan"
 )
 
+// ErrorCode identifies a scan failure in JSON output.
+const ErrorCode = "scan_failed"
+
 // OnUsageError handles failures that occur before the scan action is called.
 // urfave/cli discards the parsed flag set on error, so consult the original
 // arguments for the requested output format.
@@ -53,7 +56,7 @@ func OnUsageError(ctx *cli.Context, err error, _ bool) error {
 		}
 	}
 	if format == common.OutputFormatJSON {
-		return common.WrapOutputError(format, "scan_failed", err)
+		return common.WrapOutputError(format, ErrorCode, err)
 	}
 
 	_, _ = fmt.Fprintf(ctx.App.Writer, "Incorrect Usage: %s\n\n", err)
@@ -68,7 +71,7 @@ func CreateCommand() func(*cli.Context) error {
 			return err
 		}
 		defer func() {
-			retErr = common.WrapOutputError(outputFormat, "scan_failed", retErr)
+			retErr = common.WrapOutputError(outputFormat, ErrorCode, retErr)
 		}()
 
 		var jsonWriter io.Writer
