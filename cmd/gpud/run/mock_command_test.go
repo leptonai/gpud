@@ -323,7 +323,7 @@ func TestGetSessionCredentialsOptions_DBNotInMemory(t *testing.T) {
 
 // TestParseInfinibandExcludeDevices_AllSpacesAndCommas tests edge case parsing.
 func TestParseInfinibandExcludeDevices_AllSpacesAndCommas(t *testing.T) {
-	result := parseInfinibandExcludeDevices("   ,   ,   ")
+	result := common.ParseInfinibandExcludeDevices("   ,   ,   ")
 	assert.Nil(t, result)
 }
 
@@ -358,7 +358,7 @@ func TestParseInfinibandExcludeDevices_ComplexInput(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := parseInfinibandExcludeDevices(tt.input)
+			result := common.ParseInfinibandExcludeDevices(tt.input)
 			assert.Equal(t, tt.expected, result)
 		})
 	}

@@ -1,0 +1,36 @@
+name: health-validation pin
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 6 * * *"
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: health-validation pin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify the upstream main commit
+        shell: bash
+        run: |
+          module=github.com/dsx-ai-factory/health-validation
+          ref=$(git ls-remote --exit-code "https://$module.git" refs/heads/main)
+          sha=${ref%%$'\t'*}
+          latest=$(go list -m -f '{{.Version}}' "$module@$sha")
+          pinned=$(go list -m -f '{{if .Replace}}replacement {{.Replace}}{{else}}{{.Version}}{{end}}' "$module")
+          if [[ "$pinned" != "$latest" ]]; then
+            echo "::error::Pinned $pinned. Upstream main is $sha ($latest). Refresh with go get $module@$sha and go mod tidy."
+            exit 1
+          fi
+          echo "Verified $pinned at $sha"

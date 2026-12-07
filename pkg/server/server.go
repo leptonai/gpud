@@ -331,7 +331,8 @@ func New(ctx context.Context, auditLogger log.AuditLogger, config *lepconfig.Con
 	}
 
 	s.gpudInstance = &components.GPUdInstance{
-		RootCtx: ctx,
+		RootCtx:                      ctx,
+		ExperimentalHealthValidation: config.ExperimentalHealthValidation,
 
 		MachineID: s.machineID,
 
@@ -640,6 +641,7 @@ func (s *Server) updateToken(ctx context.Context, metricsStore pkgmetrics.Store,
 			session.WithComponentsRegistry(s.componentsRegistry),
 			session.WithDataDir(s.dataDir),
 			session.WithDBInMemory(s.dbInMemory),
+			session.WithExperimentalHealthValidation(s.gpudInstance.ExperimentalHealthValidation),
 			session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
 			session.WithMetricsStore(metricsStore),
 			session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {
@@ -714,6 +716,7 @@ func (s *Server) updateToken(ctx context.Context, metricsStore pkgmetrics.Store,
 				session.WithComponentsRegistry(s.componentsRegistry),
 				session.WithDataDir(s.dataDir),
 				session.WithDBInMemory(s.dbInMemory),
+				session.WithExperimentalHealthValidation(s.gpudInstance.ExperimentalHealthValidation),
 				session.WithNvidiaInstance(s.gpudInstance.NVMLInstance),
 				session.WithMetricsStore(metricsStore),
 				session.WithSavePluginSpecsFunc(func(ctx context.Context, specs pkgcustomplugins.Specs) (bool, error) {

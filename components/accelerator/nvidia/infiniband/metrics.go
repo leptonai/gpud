@@ -30,3 +30,18 @@ func init() {
 		metricIbLinkedDowned,
 	)
 }
+
+// Publish a complete inventory so a missing counter or port expires its old series.
+func (c *component) publishLinkDownCounters(current map[string]uint64) {
+	c.lastMu.Lock()
+	defer c.lastMu.Unlock()
+	for label := range c.linkDownCounters {
+		if _, present := current[label]; !present {
+			metricIbLinkedDowned.DeleteLabelValues(label)
+		}
+	}
+	for label, value := range current {
+		metricIbLinkedDowned.WithLabelValues(label).Set(float64(value))
+	}
+	c.linkDownCounters = current
+}

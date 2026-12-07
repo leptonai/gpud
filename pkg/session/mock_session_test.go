@@ -632,12 +632,12 @@ func TestMockeyProcessUpdate_SystemdEnvFileError(t *testing.T) {
 
 		envErr := errors.New("environment file creation failed")
 		var endpoint, dataDir string
-		var dbInMemory bool
+		var envOpts pkdsystemd.EnvOptions
 		var protocols []string
 		var envCalled bool
-		mockey.Mock(pkdsystemd.CreateDefaultEnvFile).To(func(ep, dir string, inMemory bool, protocol ...string) error {
+		mockey.Mock(pkdsystemd.CreateDefaultEnvFileWithOptions).To(func(ep, dir string, opts pkdsystemd.EnvOptions, protocol ...string) error {
 			envCalled = true
-			endpoint, dataDir, dbInMemory, protocols = ep, dir, inMemory, protocol
+			endpoint, dataDir, envOpts, protocols = ep, dir, opts, protocol
 			return envErr
 		}).Build()
 
@@ -663,7 +663,7 @@ func TestMockeyProcessUpdate_SystemdEnvFileError(t *testing.T) {
 		assert.True(t, envCalled)
 		assert.Equal(t, "https://control.example", endpoint)
 		assert.Equal(t, "/tmp/gpud-test-data", dataDir)
-		assert.True(t, dbInMemory)
+		assert.Equal(t, pkdsystemd.EnvOptions{DBInMemory: true}, envOpts)
 		assert.Equal(t, []string{"v2"}, protocols)
 		assert.Equal(t, envErr.Error(), resp.Error)
 		assert.False(t, updateCalled)
