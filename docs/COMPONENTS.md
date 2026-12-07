@@ -169,6 +169,23 @@ representative production hardware qualification remain release requirements.
 - [**`pci`**](https://pkg.go.dev/github.com/leptonai/gpud/components/pci): Tracks the PCI devices and their Access Control Services (ACS) status.
 - [**`tailscale`**](https://pkg.go.dev/github.com/leptonai/gpud/components/tailscale): Tracks the tailscale state (e.g., version) if available.
 
+## Recurring NVMe controller timeouts
+
+GPUd counts the recorded boots on which the host logged an NVMe controller
+reset due to a timeout. Timeouts from any controllers on the same boot count
+once. GPUd suggests a reboot when only the latest boot is affected or the
+history is empty. It suggests hardware inspection when the latest boot and
+at least one earlier recorded boot in the lookback window are affected.
+A later boot without another timeout clears the suggestion. If the reboot-history
+provider is unavailable or the query fails, GPUd reports the recorded timeout
+and leaves the repair action empty.
+
+The two-boot threshold is GPUd policy. On DGX B300 systems with Micron E1.S
+drives, NVIDIA documents a non-destructive firmware issue that can produce a
+controller timeout on every boot. Before acting on a timeout, check the drive
+model and look for independent drive alerts in NVSM or the BMC logs.
+[DGX OS known issue](https://docs.nvidia.com/dgx/dgx-os-7-user-guide/known_issues.html#nvme-opcode-0x2-i-o-cmd-qid-256-timeout) · [DGX B300 service manual](https://docs.nvidia.com/dgx/dgxb300-service-manual/e1s-nvme-data-replacement.html)
+
 ## XID 154 recovery guidance
 
 XID 154 supplements the originating fault. GPUd preserves the numeric recovery-action

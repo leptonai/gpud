@@ -11,6 +11,9 @@ import (
 
 type Events []Event
 
+// BootIDKey identifies the Linux boot in a reboot event's ExtraInfo.
+const BootIDKey = "boot_id"
+
 func (evs Events) Events() apiv1.Events {
 	events := make(apiv1.Events, len(evs))
 	for i, ev := range evs {

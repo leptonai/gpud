@@ -3,7 +3,6 @@ package host
 import (
 	"context"
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 
@@ -24,10 +23,7 @@ type RebootEventStore interface {
 	// in the bucket [EventBucketName].
 	RecordReboot(ctx context.Context) error
 
-	// GetRebootEvents queries all "reboot" events and if any extra buckets are provided,
-	// it will also query the events from the extra buckets, with the same since time.
-	// The returned events do NOT include other events from the "os" component (e.g., kmsg watcher).
-	// The returned events are in the descending order of timestamp (latest event first).
+	// GetRebootEvents returns only reboot events after since, newest first.
 	GetRebootEvents(ctx context.Context, since time.Time) (eventstore.Events, error)
 }
 
@@ -35,20 +31,33 @@ var _ RebootEventStore = &rebootEventStore{}
 
 type rebootEventStore struct {
 	getBootTime func() time.Time
+	getBootID   func() string
 	eventStore  eventstore.Store
+	retention   time.Duration
 
+	recordMu    sync.Mutex
 	bucketMu    sync.Mutex
 	eventBucket eventstore.Bucket
 }
 
 func NewRebootEventStore(eventStore eventstore.Store) RebootEventStore {
+	return NewRebootEventStoreWithRetention(eventStore, eventstore.DefaultRetention)
+}
+
+// NewRebootEventStoreWithRetention skips boot observations older than or equal
+// to retention. A nonpositive retention disables this age check.
+func NewRebootEventStoreWithRetention(eventStore eventstore.Store, retention time.Duration) RebootEventStore {
 	return &rebootEventStore{
 		getBootTime: BootTime,
+		getBootID:   BootID,
 		eventStore:  eventStore,
+		retention:   retention,
 	}
 }
 
 func (s *rebootEventStore) RecordReboot(ctx context.Context) error {
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
 	return recordEvent(ctx, s, time.Now().UTC(), s.getBootTime)
 }
 
@@ -85,10 +94,38 @@ func (s *rebootEventStore) Close() error {
 func recordEvent(ctx context.Context, store *rebootEventStore, now time.Time, getLastRebootTime func() time.Time) error {
 	currentBootTime := getLastRebootTime()
 
-	// if now - event time > retention, then skip
-	if now.Sub(currentBootTime) >= eventstore.DefaultRetention {
-		log.Logger.Debugw("skipping reboot event", "time_since", time.Since(currentBootTime), "retention", eventstore.DefaultRetention)
+	if currentBootTime.IsZero() {
 		return nil
+	}
+	if store.retention > 0 && now.Sub(currentBootTime) >= store.retention {
+		log.Logger.Debugw("skipping reboot event", "time_since", now.Sub(currentBootTime), "retention", store.retention)
+		return nil
+	}
+
+	bucket, err := store.getBucket()
+	if err != nil {
+		return err
+	}
+
+	boots, err := rebootEventsSince(ctx, bucket, time.Time{}, 1)
+	if err != nil {
+		return err
+	}
+	bootID := store.getBootID()
+	if len(boots) > 0 {
+		latest := boots[0]
+		if !currentBootTime.After(latest.Time) {
+			return nil
+		}
+		previousID := latest.ExtraInfo[eventstore.BootIDKey]
+		if bootID != "" && previousID != "" {
+			if bootID == previousID {
+				return nil
+			}
+		} else if currentBootTime.Sub(latest.Time) < time.Minute {
+			// Older records and platforms without a boot ID use timestamp proximity.
+			return nil
+		}
 	}
 
 	curRebootEvent := eventstore.Event{
@@ -97,45 +134,9 @@ func recordEvent(ctx context.Context, store *rebootEventStore, now time.Time, ge
 		Type:    string(apiv1.EventTypeWarning),
 		Message: fmt.Sprintf("system reboot detected %v", currentBootTime),
 	}
-
-	bucket, err := store.getBucket()
-	if err != nil {
-		return err
+	if bootID != "" {
+		curRebootEvent.ExtraInfo = map[string]string{eventstore.BootIDKey: bootID}
 	}
-
-	// to prevent duplicate events
-	// in case boot time syscall returns an already recorded timestamp
-	existing, err := bucket.Find(ctx, curRebootEvent)
-	if err != nil {
-		return err
-	}
-	if existing != nil {
-		return nil
-	}
-
-	prevRebootEvent, err := bucket.Latest(ctx)
-	if err != nil {
-		return err
-	}
-
-	// no previous reboot event
-	if prevRebootEvent == nil {
-		return bucket.Insert(ctx, curRebootEvent)
-	}
-
-	// previous reboot event happened after the current reboot event
-	// thus do not insert the outdated reboot event
-	if !prevRebootEvent.Time.IsZero() && prevRebootEvent.Time.After(currentBootTime) {
-		return nil
-	}
-
-	// reboot already recorded in the last minute, thus skip
-	elapsed := currentBootTime.Sub(prevRebootEvent.Time)
-	if elapsed > 0 && elapsed < time.Minute {
-		return nil
-	}
-
-	// reboot not recorded in the last minute, thus record
 	return bucket.Insert(ctx, curRebootEvent)
 }
 
@@ -144,27 +145,31 @@ func getEvents(ctx context.Context, store *rebootEventStore, since time.Time) (e
 	if err != nil {
 		return nil, err
 	}
-	// we used the same bucket "os" for both reboot and os events
-	// until we migrate, we need manual filtering
-	// otherwise, we will get non-reboot events from the "os" component kmsg watcher
-	allOSEvents, err := rebootBucket.Get(ctx, since)
+	return rebootEventsSince(ctx, rebootBucket, since, 0)
+}
+
+func rebootEventsSince(ctx context.Context, bucket eventstore.Bucket, since time.Time, limit int) (eventstore.Events, error) {
+	// SQLite can use its name index and avoid decoding unrelated OS diagnostics.
+	if reader, ok := bucket.(interface {
+		GetByName(context.Context, time.Time, string, int) (eventstore.Events, error)
+	}); ok {
+		return reader.GetByName(ctx, since, EventNameReboot, limit)
+	}
+	allOSEvents, err := bucket.Get(ctx, since)
 	if err != nil {
 		return nil, err
 	}
 
-	all := make(eventstore.Events, 0, len(allOSEvents)/2)
+	var all eventstore.Events
 	for _, ev := range allOSEvents {
-		// The returned events should NOT include other events from the "os" component (e.g., kmsg watcher).
 		if ev.Name != EventNameReboot {
 			continue
 		}
 		all = append(all, ev)
+		if limit > 0 && len(all) == limit {
+			break
+		}
 	}
-
-	// The returned events are in the descending order of timestamp (latest event first).
-	sort.Slice(all, func(i, j int) bool {
-		return all[i].Time.After(all[j].Time)
-	})
 
 	return all, nil
 }
