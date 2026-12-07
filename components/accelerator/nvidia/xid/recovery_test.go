@@ -189,7 +189,7 @@ func TestRecoveryNVSentinelNoneReport(t *testing.T) {
 	src.Send(ev)
 	require.Eventually(t, func() bool { return c.LastHealthStates()[0].Health == apiv1.HealthStateTypeDegraded }, 10*time.Second, 10*time.Millisecond)
 	assert.Contains(t, c.LastHealthStates()[0].SuggestedActions.Description, "quiesce P2P")
-	assert.False(t, c.hasStoredXidTwin(154, "GPU-recovery", ev.GeneratedTimestamp))
+	assert.False(t, c.hasStoredXidTwin(154, "GPU-recovery", "", ev.GeneratedTimestamp))
 	ev.ID = "recovery-none"
 	ev.GeneratedTimestamp = ev.GeneratedTimestamp.Add(time.Second)
 	ev.Message = recoveryLine("0000:01:00", "0x0 (None)")

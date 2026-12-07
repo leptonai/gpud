@@ -536,20 +536,37 @@ func (c *component) start(kmsgCh <-chan kmsg.Message, updatePeriod time.Duration
 			if pending.event == nil {
 				continue
 			}
-			recoveryFromNVSentinel := pending.nvsEvent != nil && pending.xid == 154
+			fromNVSentinel := pending.nvsEvent != nil
+			recoveryFromNVSentinel := fromNVSentinel && pending.xid == 154
 			// NVSentinel replays journal batches using processing timestamps.
 			// Prefer the native stream, including over copies queued before Start.
 			if recoveryFromNVSentinel && kmsgCh != nil {
 				continue
 			}
+			deviceID := pending.event.ExtraInfo[EventKeyDeviceUUID]
+			// Check for a twin in the same loop that stores both producers'
+			// events. A native copy can arrive while an NVSentinel event is queued.
+			if fromNVSentinel {
+				pciAddress, _ := pending.nvsEvent.EntityValue("PCI")
+				if c.hasStoredXidTwin(pending.xid, deviceID, pciAddress, pending.event.Time) {
+					if c.nvsSource != nil {
+						c.nvsSource.RecordCoverage(*pending.nvsEvent)
+					}
+					continue
+				}
+			}
 			if err := c.eventBucket.Insert(c.ctx, *pending.event); err != nil {
 				log.Logger.Errorw("failed to create event", "error", err)
 				continue
 			}
-			if recoveryFromNVSentinel {
+			if fromNVSentinel {
+				deviceUUID := convertBusIDToUUID(deviceID, c.devices)
+				if strings.HasPrefix(deviceID, "GPU-") {
+					deviceUUID = deviceID
+				}
 				metricXIDErrs.With(prometheus.Labels{
-					"uuid": convertBusIDToUUID(pending.event.ExtraInfo[EventKeyDeviceUUID], c.devices),
-					"xid":  "154",
+					"uuid": deviceUUID,
+					"xid":  strconv.Itoa(pending.xid),
 				}).Inc()
 			}
 			// Coverage is reported only after the insert succeeds: a failed
