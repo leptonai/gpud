@@ -14,11 +14,13 @@ import (
 
 // An older driver lacks these symbols; calling through go-nvml would abort the
 // process, so the wrapper must not reach the underlying device.
-func TestMemoryRepairSymbolAvailability(t *testing.T) {
+func TestDeviceQuerySymbolAvailability(t *testing.T) {
 	for _, tc := range []struct {
 		symbol string
 		call   func(nvlibdevice.Device) nvml.Return
 	}{
+		{"nvmlDeviceGetModuleId", func(d nvlibdevice.Device) nvml.Return { _, ret := d.GetModuleId(); return ret }},
+		{"nvmlDeviceGetPlatformInfo", func(d nvlibdevice.Device) nvml.Return { _, ret := d.GetPlatformInfo(); return ret }},
 		{"nvmlDeviceGetBankRemapperStatus_v1", func(d nvlibdevice.Device) nvml.Return { _, ret := d.GetBankRemapperStatus_v1(); return ret }},
 		{"nvmlDeviceGetRepairStatus", func(d nvlibdevice.Device) nvml.Return { _, ret := d.GetRepairStatus(); return ret }},
 		{"nvmlDeviceGetUnrepairableMemoryFlag_v1", func(d nvlibdevice.Device) nvml.Return { _, ret := d.GetUnrepairableMemoryFlag_v1(); return ret }},
@@ -35,6 +37,8 @@ func TestMemoryRepairSymbolAvailability(t *testing.T) {
 						return nil
 					},
 					devices: []nvlibdevice.Device{testutil.NewMockDevice(&mock.Device{
+						GetModuleIdFunc:     func() (int, nvml.Return) { called = true; return 0, nvml.SUCCESS },
+						GetPlatformInfoFunc: func() (nvml.PlatformInfo, nvml.Return) { called = true; return nvml.PlatformInfo{}, nvml.SUCCESS },
 						GetBankRemapperStatus_v1Func: func() (nvml.EccBankRemapperStatus_v1, nvml.Return) {
 							called = true
 							return nvml.EccBankRemapperStatus_v1{}, nvml.SUCCESS

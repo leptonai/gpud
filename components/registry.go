@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 	"github.com/leptonai/gpud/components/kmsg"
 	nvidiacommon "github.com/leptonai/gpud/pkg/config/common"
 	"github.com/leptonai/gpud/pkg/eventstore"
@@ -39,6 +40,9 @@ type GPUdInstance struct {
 	MachineID string
 
 	KernelModulesToCheck []string
+
+	// One-shot scans use their own NIC inventory. Daemon instances follow live configuration.
+	InfinibandExpectedPortStates *infinibandtypes.ExpectedPortStates
 
 	NVMLInstance         nvidianvml.Instance
 	NVIDIAToolOverwrites nvidiacommon.ToolOverwrites

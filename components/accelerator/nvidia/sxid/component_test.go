@@ -335,6 +335,7 @@ func TestSXIDComponent_States(t *testing.T) {
 	component.currState = s
 	states := component.LastHealthStates()
 	assert.Len(t, states, 1)
+	s.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 	assert.Equal(t, s, states[0])
 
 	startTime := time.Now().Add(-1 * time.Hour)
@@ -1236,6 +1237,7 @@ func TestSXIDComponent_Check_NVMLInitError(t *testing.T) {
 	assert.Contains(t, data.reason, "NVML initialization error")
 	require.NotNil(t, data.suggestedActions)
 	assert.Contains(t, data.suggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
+	require.Equal(t, data.suggestedActions, data.HealthStates()[0].SuggestedActions)
 }
 
 func TestSXIDComponent_Check_EmptyProductName(t *testing.T) {

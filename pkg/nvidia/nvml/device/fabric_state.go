@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -24,6 +25,8 @@ var (
 // FabricState represents fabric state information for a GPU device.
 // This struct encapsulates fabric data from V4, V3 and V1 APIs.
 type FabricState struct {
+	blackwellRack bool
+	APIVersion    uint32
 	// Rubin gates newly interpreted fault bits; legacy families retain their policy.
 	Rubin bool
 	// Cliques is nil for legacy APIs and non-nil for V4, even with no assignments.
@@ -45,12 +48,14 @@ type FabricState struct {
 // FabricStateEntry represents a displayable fabric state entry with formatted fields.
 // This is used for rendering fabric state information in human-readable format.
 type FabricStateEntry struct {
+	Error       string                  `json:"error,omitempty"`
+	APIVersion  uint32                  `json:"api_version,omitempty"`
 	GPUUUID     string                  `json:"gpu_uuid"`
 	CliqueID    *uint32                 `json:"clique_id,omitempty"`
 	Cliques     []apiv1.GPUFabricClique `json:"cliques,omitempty"`
 	ClusterUUID string                  `json:"cluster_uuid,omitempty"`
 	State       string                  `json:"state"`
-	Status      string                  `json:"status"`
+	Status      string                  `json:"status,omitempty"`
 
 	// Summary is converted from HealthSummary using FabricSummaryToString.
 	// NOTE: "NVIDIA H100 80GB HBM3" returns nvml.GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED.
@@ -82,6 +87,11 @@ func (e FabricStateEntry) RenderTable(wr io.Writer) {
 	table.SetBorder(true)
 
 	table.Append([]string{"GPU UUID", e.GPUUUID})
+	if e.Error != "" {
+		table.Append([]string{"Query error", e.Error})
+		table.Render()
+		return
+	}
 	if e.CliqueID != nil {
 		table.Append([]string{"Clique ID (legacy)", fmt.Sprintf("%d", *e.CliqueID)})
 	}
@@ -92,7 +102,9 @@ func (e FabricStateEntry) RenderTable(wr io.Writer) {
 		table.Append([]string{"Cluster UUID", e.ClusterUUID})
 	}
 	table.Append([]string{"State", e.State})
-	table.Append([]string{"Status", e.Status})
+	if e.Status != "" {
+		table.Append([]string{"Status", e.Status})
+	}
 	if e.Summary != "" {
 		table.Append([]string{"Health Summary", e.Summary})
 	}
@@ -128,12 +140,17 @@ func (e FabricStateEntry) RenderTable(wr io.Writer) {
 func (fs FabricState) ToEntry(gpuUUID string) FabricStateEntry {
 	entry := FabricStateEntry{
 		GPUUUID:     gpuUUID,
+		APIVersion:  fs.APIVersion,
 		CliqueID:    fs.LegacyCliqueID(),
 		Cliques:     fs.Cliques,
 		ClusterUUID: fs.ClusterUUID,
 		State:       FabricStateToString(fs.State),
-		Status:      FabricStatusToString(fs.Status),
 		Summary:     FabricSummaryToString(fs.HealthSummary),
+	}
+
+	// NVML defines the probe error status only after registration completes.
+	if fs.State == nvml.GPU_FABRIC_STATE_COMPLETED {
+		entry.Status = FabricStatusToString(fs.Status)
 	}
 
 	// Parse health mask into health snapshot
@@ -203,7 +220,7 @@ func (fs FabricState) GetHealthIssues() []string {
 	}
 
 	// Add health mask issues
-	healthIssues := getHealthMaskIssues(fs.HealthMask, fs.Rubin && product.RubinHealthRulesEnabled())
+	healthIssues := getHealthMaskIssues(fs.HealthMask, fs.blackwellRack || (fs.Rubin && product.RubinHealthRulesEnabled()))
 	issues = append(issues, healthIssues...)
 
 	sort.Strings(issues)
@@ -212,7 +229,7 @@ func (fs FabricState) GetHealthIssues() []string {
 
 // getHealthMaskIssues extracts health issues from a health mask.
 // Returns a list of human-readable issue descriptions.
-func getHealthMaskIssues(mask uint32, rubin ...bool) []string {
+func getHealthMaskIssues(mask uint32, extendedHealth ...bool) []string {
 	issues := make([]string, 0)
 
 	// Check bandwidth
@@ -239,9 +256,9 @@ func getHealthMaskIssues(mask uint32, rubin ...bool) []string {
 		issues = append(issues, "access timeout recovery in progress")
 	}
 
-	// Decoding is universal; additional fault sources are enabled only for
-	// opted-in Rubin installations. Do not tighten legacy-family health.
-	if len(rubin) == 0 || !rubin[0] {
+	// GB200/GB300 rack candidates and opted-in Rubin systems check the
+	// extended fabric health fields. Other families retain their policy.
+	if len(extendedHealth) == 0 || !extendedHealth[0] {
 		return issues
 	}
 	// Check fabric configuration. NOT_SUPPORTED means the driver/GPU does not report
@@ -457,7 +474,7 @@ func (d *nvDevice) GetFabricState() (FabricState, error) {
 				}
 				return cliques[i].ID < cliques[j].ID
 			})
-			state := FabricState{Rubin: d.rubin, Cliques: cliques, ClusterUUID: formatClusterUUID(info.ClusterUuid),
+			state := FabricState{APIVersion: 4, Rubin: d.rubin, Cliques: cliques, ClusterUUID: formatClusterUUID(info.ClusterUuid),
 				State: info.State, Status: nvml.Return(info.Status), HealthMask: info.HealthMask, HealthSummary: info.HealthSummary}
 			if legacy := state.LegacyCliqueID(); legacy != nil {
 				state.CliqueID = *legacy
@@ -485,6 +502,8 @@ func (d *nvDevice) GetFabricState() (FabricState, error) {
 		info, ret := handler.V3()
 		if ret == nvml.SUCCESS {
 			return FabricState{
+				APIVersion:    3,
+				blackwellRack: d.blackwellRack,
 				Rubin:         d.rubin,
 				CliqueID:      info.CliqueId,
 				ClusterUUID:   formatClusterUUID(info.ClusterUuid),
@@ -494,7 +513,7 @@ func (d *nvDevice) GetFabricState() (FabricState, error) {
 				HealthSummary: info.HealthSummary,
 			}, nil
 		}
-		if !d.rubin {
+		if !d.rubin && !d.blackwellRack {
 			log.Logger.Debugw("falling back to legacy fabric API", "v3Error", ret)
 		} else {
 			// Only API compatibility failures justify a V1 fallback. V1 has no
@@ -540,6 +559,7 @@ func (d *nvDevice) GetFabricState() (FabricState, error) {
 
 	// V1 success
 	return FabricState{
+		APIVersion:    1,
 		Rubin:         d.rubin,
 		CliqueID:      infoV1.CliqueId,
 		ClusterUUID:   formatClusterUUID(infoV1.ClusterUuid),
@@ -560,4 +580,16 @@ func formatClusterUUID(raw [16]uint8) string {
 	hex.Encode(buf, raw[:])
 	s := string(buf)
 	return fmt.Sprintf("%s-%s-%s-%s-%s", s[0:8], s[8:12], s[12:16], s[16:20], s[20:])
+}
+
+// HealthFieldsAvailable requires the core fabric flags. Unsupported fields
+// remain visible and never stand for a successful health observation.
+func (fs FabricState) HealthFieldsAvailable() bool {
+	h := ParseHealthMask(fs.HealthMask)
+	for _, value := range []string{h.Bandwidth, h.RouteRecoveryProgress, h.RouteUnhealthy, h.AccessTimeoutRecovery} {
+		if value == "Not Supported" || strings.HasPrefix(value, "Unknown(") {
+			return false
+		}
+	}
+	return fs.HealthSummary > nvml.GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED && fs.HealthSummary <= nvml.GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY
 }

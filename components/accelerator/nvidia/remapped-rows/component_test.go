@@ -518,7 +518,7 @@ func TestCheckOnceRemappingIssueDetection(t *testing.T) {
 
 	// Verify the component detects both pending and failed remapping issues
 	assert.Contains(t, states[0].Reason, "needs reset")
-	assert.Contains(t, states[0].Reason, "qualifies for RMA")
+	assert.Contains(t, states[0].Reason, "reported a row remapping failure")
 
 	// Verify suggested actions are set appropriately
 	require.NotNil(t, states[0].SuggestedActions)
@@ -877,8 +877,8 @@ func TestComponentStates(t *testing.T) {
 			default:
 				issues := make([]string, 0)
 				for _, row := range tt.remappedRows {
-					if row.QualifiesForRMA() {
-						issues = append(issues, fmt.Sprintf("%s qualifies for RMA (row remapping failed, remapped due to %d uncorrectable error(s))", row.UUID, row.RemappedDueToUncorrectableErrors))
+					if row.RemappingFailed {
+						issues = append(issues, fmt.Sprintf("%s reported a row remapping failure (%d uncorrectable remaps). Run NVIDIA Field Diagnostics to determine RMA eligibility", row.UUID, row.RemappedDueToUncorrectableErrors))
 					}
 					if row.RequiresReset() {
 						issues = append(issues, fmt.Sprintf("%s needs reset (detected pending row remapping)", row.UUID))
@@ -905,7 +905,7 @@ func TestComponentStates(t *testing.T) {
 			assert.Equal(t, tt.expectedSuggestedAction, state.SuggestedActions)
 
 			if tt.expectContainsRMAMessage {
-				assert.Contains(t, state.Reason, "qualifies for RMA")
+				assert.Contains(t, state.Reason, "reported a row remapping failure")
 			}
 			if tt.expectContainsResetMessage {
 				assert.Contains(t, state.Reason, "needs reset")
@@ -1164,7 +1164,7 @@ func TestStateTransitions(t *testing.T) {
 	states = c.LastHealthStates()
 	require.Len(t, states, 1)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
-	assert.Contains(t, states[0].Reason, "qualifies for RMA")
+	assert.Contains(t, states[0].Reason, "reported a row remapping failure")
 	require.NotNil(t, c.lastCheckResult.suggestedActions, "Failed state should have suggestedActions")
 	assert.Equal(t, "row remapping failure requires hardware inspection", c.lastCheckResult.suggestedActions.Description)
 	require.Len(t, c.lastCheckResult.suggestedActions.RepairActions, 1)
@@ -1176,8 +1176,8 @@ func TestStateTransitions(t *testing.T) {
 	states = c.LastHealthStates()
 	require.Len(t, states, 1)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
-	assert.Contains(t, states[0].Reason, "qualifies for RMA") // RMA message due to failed
-	assert.Contains(t, states[0].Reason, "needs reset")       // Reset message due to pending
+	assert.Contains(t, states[0].Reason, "reported a row remapping failure") // RMA message due to failed
+	assert.Contains(t, states[0].Reason, "needs reset")                      // Reset message due to pending
 	require.NotNil(t, c.lastCheckResult.suggestedActions, "Pending and Failed state should have suggestedActions")
 	assert.Equal(t, "row remapping failure requires hardware inspection", c.lastCheckResult.suggestedActions.Description, "Failed suggestion should take precedence")
 	require.Len(t, c.lastCheckResult.suggestedActions.RepairActions, 1)
@@ -1261,7 +1261,7 @@ func TestRemappedRowsThresholds(t *testing.T) {
 		description         string
 	}{
 		{0, false, apiv1.HealthStateTypeHealthy, "No errors"},
-		{1, true, apiv1.HealthStateTypeUnhealthy, "Minimum threshold for RMA qualification"},
+		{1, true, apiv1.HealthStateTypeUnhealthy, "Failure flag with one uncorrectable remap"},
 		{5, true, apiv1.HealthStateTypeUnhealthy, "Multiple errors"},
 		{100, true, apiv1.HealthStateTypeUnhealthy, "Large number of errors"},
 	}
@@ -1287,8 +1287,8 @@ func TestRemappedRowsThresholds(t *testing.T) {
 			assert.Equal(t, tc.expectedHealth, states[0].Health)
 
 			if tc.expectedHealth == apiv1.HealthStateTypeUnhealthy {
-				assert.Contains(t, states[0].Reason, "qualifies for RMA")
-				assert.Contains(t, states[0].Reason, fmt.Sprintf("%d uncorrectable error", tc.uncorrectableErrors))
+				assert.Contains(t, states[0].Reason, "reported a row remapping failure")
+				assert.Contains(t, states[0].Reason, fmt.Sprintf("%d uncorrectable remaps", tc.uncorrectableErrors))
 			}
 		})
 	}
@@ -1399,16 +1399,16 @@ func TestCheckOnceWithMultipleGPUs(t *testing.T) {
 	// Verify component state
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health)
 
-	// Check for both GPU2 and GPU3 issues in the reason (now uses PCI bus ID)
-	assert.Contains(t, data.reason, "0000:02:00.0 needs reset")
-	assert.Contains(t, data.reason, "0000:03:00.0 qualifies for RMA")
+	// Check for both GPU2 and GPU3 issues in the reason by GPU UUID
+	assert.Contains(t, data.reason, "GPU2 needs reset")
+	assert.Contains(t, data.reason, "GPU3 reported a row remapping failure")
 
 	// Check health states API
 	states := c.LastHealthStates()
 	require.Len(t, states, 1)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
 	assert.Contains(t, states[0].Reason, "needs reset")
-	assert.Contains(t, states[0].Reason, "qualifies for RMA")
+	assert.Contains(t, states[0].Reason, "reported a row remapping failure")
 
 	// Verify suggested actions are set appropriately
 	// RMA should take precedence over reset for suggested actions
@@ -1448,8 +1448,8 @@ func TestErrorHandlingInAccessors(t *testing.T) {
 				// Simulate error for remapped rows
 				return RemappedRows{}, errors.New("NVML error getting remapped rows")
 			},
-			// Preserve the existing health policy for earlier GPU families.
-			expectedHealth: apiv1.HealthStateTypeHealthy,
+			// Failed queries must never be overwritten by a successful final state.
+			expectedHealth: apiv1.HealthStateTypeUnhealthy,
 		},
 	}
 

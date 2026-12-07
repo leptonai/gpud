@@ -3,8 +3,8 @@ package processes
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -18,10 +18,7 @@ import (
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 )
 
-// Processes represents the current clock events from the nvmlDeviceGetCurrentClocksEventReasons API.
-// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1g7e505374454a0d4fc7339b6c885656d6
-// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1ga115e41a14b747cb334a0e7b49ae1941
-// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlClocksEventReasons.html#group__nvmlClocksEventReasons
+// Processes records the compute processes that NVML reports for one GPU.
 type Processes struct {
 	// Represents the GPU UUID.
 	UUID string `json:"uuid"`
@@ -37,7 +34,8 @@ type Processes struct {
 	GetComputeRunningProcessesSupported bool `json:"get_compute_running_processes_supported"`
 
 	// GetProcessUtilizationSupported is true if the device supports the getProcessUtilization API.
-	GetProcessUtilizationSupported bool `json:"get_process_utilization_supported"`
+	GetProcessUtilizationSupported bool   `json:"get_process_utilization_supported"`
+	UtilizationError               string `json:"utilization_error,omitempty"`
 }
 
 // Process describes a single GPU-backed process observed through NVML.
@@ -103,6 +101,35 @@ func getProcesses(uuid string, dev device.Device, newProcessFunc func(pid int32)
 		return procs, fmt.Errorf("failed to get device compute processes: %v", nvml.ErrorString(ret))
 	}
 
+	if len(computeProcs) == 0 {
+		return procs, nil
+	}
+
+	// NVML accepts a timestamp and returns samples for all PIDs on this GPU.
+	// https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html
+	var latest map[uint32]nvml.ProcessUtilizationSample
+	var utilizationErr error
+	samples, ret := dev.GetProcessUtilization(0)
+	switch {
+	case ret == nvml.SUCCESS:
+		latest = make(map[uint32]nvml.ProcessUtilizationSample)
+		for _, sample := range samples {
+			if previous, ok := latest[sample.Pid]; !ok || previous.TimeStamp < sample.TimeStamp {
+				latest[sample.Pid] = sample
+			}
+		}
+	case nvmlerrors.IsNotFoundError(ret):
+		// Idle processes can have no recent utilization sample.
+	case nvmlerrors.IsNotSupportError(ret):
+		procs.GetProcessUtilizationSupported = false
+	case nvmlerrors.IsGPULostError(ret):
+		return procs, nvmlerrors.ErrGPULost
+	case nvmlerrors.IsGPURequiresReset(ret):
+		return procs, nvmlerrors.ErrGPURequiresReset
+	default:
+		utilizationErr = fmt.Errorf("failed to get process utilization: %w", ret)
+	}
+
 	for _, proc := range computeProcs {
 		pid, ok := int32FromUint32(proc.Pid)
 		if !ok {
@@ -141,36 +168,6 @@ func getProcesses(uuid string, dev device.Device, newProcessFunc func(pid int32)
 		}
 		createTime := metav1.Unix(createTimeUnixMS/1000, 0)
 
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1gb0ea5236f5e69e63bf53684a11c233bd
-		memUtil := uint32(0)
-		utils, ret := dev.GetProcessUtilization(uint64(proc.Pid))
-		if nvmlerrors.IsNotSupportError(ret) {
-			procs.GetProcessUtilizationSupported = false
-			return procs, nil
-		}
-		if nvmlerrors.IsNotFoundError(ret) {
-			continue
-		}
-		if nvmlerrors.IsGPULostError(ret) {
-			return procs, nvmlerrors.ErrGPULost
-		}
-		if nvmlerrors.IsGPURequiresReset(ret) {
-			return procs, nvmlerrors.ErrGPURequiresReset
-		}
-		if ret != nvml.SUCCESS { // not a "not supported" error, not a success return, thus return an error here
-			return procs, fmt.Errorf("failed to get process %d utilization (%v)", proc.Pid, nvml.ErrorString(ret))
-		}
-
-		if len(utils) > 0 {
-			// sort by last seen timestamp, so that first is the latest
-			sort.Slice(utils, func(i, j int) bool {
-				return utils[i].TimeStamp > utils[j].TimeStamp
-			})
-
-			// ref. https://docs.nvidia.com/deploy/nvml-api/structnvmlProcessUtilizationSample__t.html#structnvmlProcessUtilizationSample__t
-			memUtil = utils[0].MemUtil
-		}
-
 		status, err := procObject.Status()
 		if err != nil {
 			if nvmlerrors.IsNoSuchFileOrDirectoryError(err) {
@@ -204,7 +201,7 @@ func getProcesses(uuid string, dev device.Device, newProcessFunc func(pid int32)
 			badEnvVars = nil
 		}
 
-		procs.RunningProcesses = append(procs.RunningProcesses, Process{
+		entry := Process{
 			PID: proc.Pid,
 
 			Status:       status,
@@ -215,14 +212,18 @@ func getProcesses(uuid string, dev device.Device, newProcessFunc func(pid int32)
 			CmdArgs:    args,
 			CreateTime: createTime,
 
-			GPUUsedPercent: memUtil,
-
-			// "Amount of used GPU memory in bytes."
-			// ref. https://docs.nvidia.com/deploy/nvml-api/structnvmlProcessInfo__t.html#structnvmlProcessInfo__t
-			GPUUsedMemoryBytes:          proc.UsedGpuMemory,
-			GPUUsedMemoryBytesHumanized: humanize.IBytes(proc.UsedGpuMemory),
-		})
+			GPUUsedPercent: latest[proc.Pid].SmUtil,
+		}
+		// NVML_VALUE_NOT_AVAILABLE is all ones in the unsigned memory field.
+		if proc.UsedGpuMemory != math.MaxUint64 {
+			entry.GPUUsedMemoryBytes = proc.UsedGpuMemory
+			entry.GPUUsedMemoryBytesHumanized = humanize.IBytes(proc.UsedGpuMemory)
+		}
+		procs.RunningProcesses = append(procs.RunningProcesses, entry)
 	}
 
-	return procs, nil
+	if utilizationErr != nil {
+		procs.UtilizationError = utilizationErr.Error()
+	}
+	return procs, utilizationErr
 }

@@ -1,17 +1,31 @@
 package temperature
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 )
+
+func memoryTemperatureField(t *testing.T, value uint32, ret nvml.Return) func([]nvml.FieldValue) nvml.Return {
+	t.Helper()
+	return func(fields []nvml.FieldValue) nvml.Return {
+		require.Len(t, fields, 1)
+		require.EqualValues(t, nvml.FI_DEV_MEMORY_TEMP, fields[0].FieldId)
+		fields[0].NvmlReturn = uint32(ret)
+		fields[0].ValueType = uint32(nvml.VALUE_TYPE_UNSIGNED_INT)
+		binary.NativeEndian.PutUint32(fields[0].Value[:], value)
+		return nvml.SUCCESS
+	}
+}
 
 func TestGetTemperature(t *testing.T) {
 	testUUID := "GPU-12345678"
@@ -372,15 +386,10 @@ func TestGetTemperature(t *testing.T) {
 			mockDevice := &testutil.MockDevice{
 				Device: &mock.Device{
 					GetTemperatureFunc: func(sensor nvml.TemperatureSensors) (uint32, nvml.Return) {
-						switch sensor {
-						case nvml.TEMPERATURE_GPU:
-							return tt.currentTemp, tt.currentTempReturn
-						case temperatureSensorMemory:
-							return tt.currentHBMTemp, tt.currentHBMTempReturn
-						default:
-							return 0, nvml.ERROR_INVALID_ARGUMENT
-						}
+						require.Equal(t, nvml.TEMPERATURE_GPU, sensor)
+						return tt.currentTemp, tt.currentTempReturn
 					},
+					GetFieldValuesFunc: memoryTemperatureField(t, tt.currentHBMTemp, tt.currentHBMTempReturn),
 					GetMarginTemperatureFunc: func() (nvml.MarginTemperature, nvml.Return) {
 						return nvml.MarginTemperature{MarginTemperature: tt.marginTemp}, tt.marginTempReturn
 					},
@@ -407,6 +416,16 @@ func TestGetTemperature(t *testing.T) {
 			// We don't expect errors from GetTemperature
 			assert.NoError(t, err)
 
+			for name, ret := range map[string]nvml.Return{
+				"shutdown": tt.shutdownTempReturn, "slowdown": tt.slowdownTempReturn,
+				"memory_max": tt.memMaxTempReturn, "gpu_max": tt.gpuMaxTempReturn,
+			} {
+				if ret == nvml.ERROR_UNKNOWN {
+					require.Equal(t, nvml.ErrorString(ret), temperature.ThresholdReadErrors[name])
+				} else {
+					require.NotContains(t, temperature.ThresholdReadErrors, name)
+				}
+			}
 			// Check all temperature fields
 			assert.Equal(t, tt.expectedTemperature.UUID, temperature.UUID)
 			assert.Equal(t, tt.expectedTemperature.CurrentCelsiusGPUCore, temperature.CurrentCelsiusGPUCore)
@@ -484,6 +503,7 @@ func TestGetTemperatureEdgeCases(t *testing.T) {
 	t.Run("zero temperature", func(t *testing.T) {
 		mockDevice := &testutil.MockDevice{
 			Device: &mock.Device{
+				GetFieldValuesFunc: memoryTemperatureField(t, 0, nvml.ERROR_NOT_SUPPORTED),
 				GetTemperatureFunc: func(_ nvml.TemperatureSensors) (uint32, nvml.Return) {
 					return 0, nvml.SUCCESS
 				},
@@ -506,6 +526,7 @@ func TestGetTemperatureEdgeCases(t *testing.T) {
 	t.Run("high temperature", func(t *testing.T) {
 		mockDevice := &testutil.MockDevice{
 			Device: &mock.Device{
+				GetFieldValuesFunc: memoryTemperatureField(t, 0, nvml.ERROR_NOT_SUPPORTED),
 				GetTemperatureFunc: func(_ nvml.TemperatureSensors) (uint32, nvml.Return) {
 					return 99, nvml.SUCCESS
 				},
@@ -528,6 +549,7 @@ func TestGetTemperatureEdgeCases(t *testing.T) {
 	t.Run("temperature at threshold", func(t *testing.T) {
 		mockDevice := &testutil.MockDevice{
 			Device: &mock.Device{
+				GetFieldValuesFunc: memoryTemperatureField(t, 0, nvml.ERROR_NOT_SUPPORTED),
 				GetTemperatureFunc: func(_ nvml.TemperatureSensors) (uint32, nvml.Return) {
 					return 100, nvml.SUCCESS
 				},
@@ -687,15 +709,10 @@ func TestGetTemperatureWithGPULostErrorCases(t *testing.T) {
 			mockDevice := &testutil.MockDevice{
 				Device: &mock.Device{
 					GetTemperatureFunc: func(sensor nvml.TemperatureSensors) (uint32, nvml.Return) {
-						switch sensor {
-						case nvml.TEMPERATURE_GPU:
-							return 0, tc.currentTempRet
-						case temperatureSensorMemory:
-							return 0, tc.hbmTempRet
-						default:
-							return 0, nvml.ERROR_INVALID_ARGUMENT
-						}
+						require.Equal(t, nvml.TEMPERATURE_GPU, sensor)
+						return 0, tc.currentTempRet
 					},
+					GetFieldValuesFunc: memoryTemperatureField(t, 0, tc.hbmTempRet),
 					GetMarginTemperatureFunc: func() (nvml.MarginTemperature, nvml.Return) {
 						return nvml.MarginTemperature{}, tc.marginTempRet
 					},
@@ -740,6 +757,7 @@ func TestGetTemperatureWithGPURequiresResetErrorCases(t *testing.T) {
 		shutdownThreshRet  nvml.Return
 		slowdownThreshRet  nvml.Return
 		memMaxThreshRet    nvml.Return
+		gpuMaxThreshRet    nvml.Return
 		expectedErrorMatch bool
 	}{
 		{
@@ -803,6 +821,11 @@ func TestGetTemperatureWithGPURequiresResetErrorCases(t *testing.T) {
 			expectedErrorMatch: true,
 		},
 		{
+			name:               "GPU reset required in GPU max threshold",
+			gpuMaxThreshRet:    nvml.ERROR_RESET_REQUIRED,
+			expectedErrorMatch: true,
+		},
+		{
 			name:               "No GPU reset required errors",
 			currentTempRet:     nvml.SUCCESS,
 			hbmTempRet:         nvml.SUCCESS,
@@ -821,15 +844,10 @@ func TestGetTemperatureWithGPURequiresResetErrorCases(t *testing.T) {
 			mockDevice := &testutil.MockDevice{
 				Device: &mock.Device{
 					GetTemperatureFunc: func(sensor nvml.TemperatureSensors) (uint32, nvml.Return) {
-						switch sensor {
-						case nvml.TEMPERATURE_GPU:
-							return 0, tc.currentTempRet
-						case temperatureSensorMemory:
-							return 0, tc.hbmTempRet
-						default:
-							return 0, nvml.ERROR_INVALID_ARGUMENT
-						}
+						require.Equal(t, nvml.TEMPERATURE_GPU, sensor)
+						return 0, tc.currentTempRet
 					},
+					GetFieldValuesFunc: memoryTemperatureField(t, 0, tc.hbmTempRet),
 					GetMarginTemperatureFunc: func() (nvml.MarginTemperature, nvml.Return) {
 						return nvml.MarginTemperature{}, tc.marginTempRet
 					},
@@ -842,7 +860,7 @@ func TestGetTemperatureWithGPURequiresResetErrorCases(t *testing.T) {
 						case nvml.TEMPERATURE_THRESHOLD_MEM_MAX:
 							return 0, tc.memMaxThreshRet
 						case nvml.TEMPERATURE_THRESHOLD_GPU_MAX:
-							return 0, nvml.SUCCESS
+							return 0, tc.gpuMaxThreshRet
 						default:
 							return 0, nvml.ERROR_INVALID_ARGUMENT
 						}
@@ -857,6 +875,51 @@ func TestGetTemperatureWithGPURequiresResetErrorCases(t *testing.T) {
 				assert.True(t, errors.Is(err, nvmlerrors.ErrGPURequiresReset), "Expected GPU requires reset error for case: %s", tc.name)
 			} else {
 				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMemoryTemperatureFieldResults(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		batch, field nvml.Return
+		kind         nvml.ValueType
+		raw          uint64
+		want         uint32
+		err          string
+	}{
+		{name: "batch failed", batch: nvml.ERROR_GPU_IS_LOST, err: nvml.ERROR_GPU_IS_LOST.Error()},
+		{name: "field failed", field: nvml.ERROR_NOT_SUPPORTED, err: nvml.ERROR_NOT_SUPPORTED.Error()},
+		{name: "measured zero", kind: nvml.VALUE_TYPE_UNSIGNED_INT},
+		{name: "short", kind: nvml.VALUE_TYPE_UNSIGNED_SHORT, raw: 42, want: 42},
+		{name: "signed int", kind: nvml.VALUE_TYPE_SIGNED_INT, raw: 61, want: 61},
+		{name: "long long", kind: nvml.VALUE_TYPE_UNSIGNED_LONG_LONG, raw: 71, want: 71},
+		{name: "negative", kind: nvml.VALUE_TYPE_SIGNED_LONG_LONG, raw: ^uint64(0), err: "outside uint32 range"},
+		{name: "unsupported encoding", kind: nvml.VALUE_TYPE_COUNT, err: "unexpected value type"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := &testutil.MockDevice{Device: &mock.Device{GetFieldValuesFunc: func(fields []nvml.FieldValue) nvml.Return {
+				require.Len(t, fields, 1)
+				require.EqualValues(t, nvml.FI_DEV_MEMORY_TEMP, fields[0].FieldId)
+				fields[0].NvmlReturn = uint32(tc.field)
+				fields[0].ValueType = uint32(tc.kind)
+				switch tc.kind {
+				case nvml.VALUE_TYPE_UNSIGNED_SHORT:
+					binary.NativeEndian.PutUint16(fields[0].Value[:], uint16(tc.raw))
+				case nvml.VALUE_TYPE_SIGNED_INT, nvml.VALUE_TYPE_UNSIGNED_INT:
+					binary.NativeEndian.PutUint32(fields[0].Value[:], uint32(tc.raw))
+				default:
+					binary.NativeEndian.PutUint64(fields[0].Value[:], tc.raw)
+				}
+				return tc.batch
+			}}}
+			value, err := memoryTemperature(dev)
+			if tc.err != "" {
+				require.ErrorContains(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, value)
 			}
 		})
 	}

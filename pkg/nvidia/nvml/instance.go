@@ -272,7 +272,11 @@ func newInstance(refreshCtx context.Context, refreshNVML func(context.Context), 
 			if failureInjector != nil && failureInjector.GPUProductNameOverride != "" {
 				effectiveArch = ""
 			}
-			opts = append(opts, device.WithRubin(nvidiaproduct.IsRubin(productName, effectiveArch)))
+			caps := nvidiaproduct.CapabilitiesForGPU(productName, effectiveArch, nvidiaproduct.HostLinkUnknown)
+			opts = append(opts, device.WithRubin(caps.Rubin))
+			if caps.ExternalFabricCandidate && !caps.Rubin {
+				opts = append(opts, device.WithBlackwellRack())
+			}
 
 			// Always pass driver major version so devices can gate V3 fabric API calls.
 			// nvmlDeviceGetGpuFabricInfoV requires driver >= 550; calling it on older

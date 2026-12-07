@@ -174,9 +174,13 @@ func (c *component) Check() components.CheckResult {
 	var uptime time.Duration
 	var disabled []string
 	cr := &checkResult{
-		ts: now.UTC(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         now.UTC(),
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		inspect := c.inspection.observe(c.ctx, uptime, disabled)
 		if len(inspect) > 0 && cr.suggestedActions == nil {
 			cr.suggestedActions = &apiv1.SuggestedActions{
@@ -194,17 +198,20 @@ func (c *component) Check() components.CheckResult {
 	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := inst.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -217,10 +224,14 @@ func (c *component) Check() components.CheckResult {
 	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
 	devs := inst.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 	var queryErrors []error
 	for _, uuid := range slices.Sorted(maps.Keys(devs)) {
 		persistenceMode, err := c.getPersistenceModeFunc(uuid, devs[uuid])
@@ -358,6 +369,8 @@ func (c *component) Check() components.CheckResult {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
+	apiv1.Evaluation
+
 	PersistenceModes []PersistenceMode `json:"persistence_modes,omitempty"`
 
 	// timestamp of the last check
@@ -422,22 +435,24 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
-		Time:      metav1.NewTime(cr.ts),
-		Component: Name,
-		Name:      Name,
-		Reason:    cr.reason,
-		Error:     cr.getError(),
-		Health:    cr.health,
+		Evaluation: cr.Evaluation,
+		Time:       metav1.NewTime(cr.ts),
+		Component:  Name,
+		Name:       Name,
+		Reason:     cr.reason,
+		Error:      cr.getError(),
+		Health:     cr.health,
 	}
 
 	// propagate suggested actions to health state if present

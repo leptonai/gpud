@@ -223,24 +223,14 @@ func TestScan_SuccessWithGPUInfo(t *testing.T) {
 			return types.ExpectedPortStates{AtLeastPorts: 8, AtLeastRate: 400}, nil
 		}).Build()
 
-		setDefaultCalled := false
-		mockey.Mock(infiniband.SetDefaultExpectedPortStates).To(func(states types.ExpectedPortStates) {
-			setDefaultCalled = true
-			assert.Equal(t, 8, states.AtLeastPorts)
-			assert.Equal(t, 400, states.AtLeastRate)
-		}).Build()
-
-		// Mock all.All() to return an empty list
-		mockey.Mock(all.All).To(func() []all.Component {
-			return []all.Component{}
-		}).Build()
+		captured := captureScanIBProfile()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := Scan(ctx)
 		require.NoError(t, err)
-		assert.True(t, setDefaultCalled, "SetDefaultExpectedPortStates should have been called")
+		require.Equal(t, types.ExpectedPortStates{AtLeastPorts: 8, AtLeastRate: 400}, *captured)
 	})
 }
 
@@ -266,22 +256,14 @@ func TestScan_UnsupportedGPUForInfiniband(t *testing.T) {
 			return types.ExpectedPortStates{}, infiniband.ErrNoExpectedPortStates
 		}).Build()
 
-		setDefaultCalled := false
-		mockey.Mock(infiniband.SetDefaultExpectedPortStates).To(func(states types.ExpectedPortStates) {
-			setDefaultCalled = true
-		}).Build()
-
-		// Mock all.All() to return an empty list
-		mockey.Mock(all.All).To(func() []all.Component {
-			return []all.Component{}
-		}).Build()
+		captured := captureScanIBProfile()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := Scan(ctx)
 		require.NoError(t, err)
-		assert.False(t, setDefaultCalled, "SetDefaultExpectedPortStates should not have been called for unsupported GPU")
+		require.Equal(t, types.ExpectedPortStates{}, *captured)
 	})
 }
 
@@ -690,22 +672,14 @@ func TestScan_EmptyGPUProductName(t *testing.T) {
 			}, nil
 		}).Build()
 
-		setDefaultCalled := false
-		mockey.Mock(infiniband.SetDefaultExpectedPortStates).To(func(states types.ExpectedPortStates) {
-			setDefaultCalled = true
-		}).Build()
-
-		mockey.Mock(all.All).To(func() []all.Component {
-			return []all.Component{}
-		}).Build()
+		captured := captureScanIBProfile()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := Scan(ctx)
 		require.NoError(t, err)
-		// SetDefaultExpectedPortStates should not be called when product name is empty
-		assert.False(t, setDefaultCalled)
+		require.Equal(t, types.ExpectedPortStates{}, *captured)
 	})
 }
 
@@ -725,22 +699,14 @@ func TestScan_NilGPUInfo(t *testing.T) {
 			}, nil
 		}).Build()
 
-		setDefaultCalled := false
-		mockey.Mock(infiniband.SetDefaultExpectedPortStates).To(func(states types.ExpectedPortStates) {
-			setDefaultCalled = true
-		}).Build()
-
-		mockey.Mock(all.All).To(func() []all.Component {
-			return []all.Component{}
-		}).Build()
+		captured := captureScanIBProfile()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
 		err := Scan(ctx)
 		require.NoError(t, err)
-		// SetDefaultExpectedPortStates should not be called when GPU info is nil
-		assert.False(t, setDefaultCalled)
+		require.Equal(t, types.ExpectedPortStates{}, *captured)
 	})
 }
 
@@ -829,14 +795,7 @@ func TestScan_A100GPU(t *testing.T) {
 			return types.ExpectedPortStates{AtLeastPorts: 1, AtLeastRate: 200}, nil
 		}).Build()
 
-		var capturedStates types.ExpectedPortStates
-		mockey.Mock(infiniband.SetDefaultExpectedPortStates).To(func(states types.ExpectedPortStates) {
-			capturedStates = states
-		}).Build()
-
-		mockey.Mock(all.All).To(func() []all.Component {
-			return []all.Component{}
-		}).Build()
+		capturedStates := captureScanIBProfile()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1085,4 +1044,13 @@ func TestOp_ApplyOpts(t *testing.T) {
 		assert.True(t, op.debug)
 		assert.Equal(t, injector, op.failureInjector)
 	})
+}
+
+func captureScanIBProfile() *types.ExpectedPortStates {
+	var profile types.ExpectedPortStates
+	mockey.Mock(all.All).Return([]all.Component{{InitFunc: func(instance *components.GPUdInstance) (components.Component, error) {
+		profile = *instance.InfinibandExpectedPortStates
+		return &mockComponent{supported: false}, nil
+	}}}).Build()
+	return &profile
 }

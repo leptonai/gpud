@@ -223,6 +223,12 @@ func TestCheck_Success(t *testing.T) {
 	assert.Equal(t, "all 1 GPU(s) were checked, no utilization issue found", data.reason)
 	assert.Len(t, data.Utilizations, 1)
 	assert.Equal(t, utilization, data.Utilizations[0])
+
+	utilization.Supported = false
+	state := component.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedUnsupported, state.NotEvaluatedReason)
+	require.False(t, metricGPUUtilPercent.DeleteLabelValues(uuid))
+	require.False(t, metricMemoryUtilPercent.DeleteLabelValues(uuid))
 }
 
 func TestCheck_UtilizationError(t *testing.T) {

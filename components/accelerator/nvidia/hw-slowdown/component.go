@@ -187,9 +187,13 @@ func (c *component) Check() components.CheckResult {
 	log.Logger.Infow("checking nvidia gpu clock events for hw slowdown")
 
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         c.getTimeNowFunc(),
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -200,17 +204,20 @@ func (c *component) Check() components.CheckResult {
 	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := inst.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -223,6 +230,7 @@ func (c *component) Check() components.CheckResult {
 	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
@@ -230,6 +238,7 @@ func (c *component) Check() components.CheckResult {
 		driverVersion, err := c.getSystemDriverVersionFunc()
 		if err != nil {
 			cr.err = err
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			cr.reason = "error getting driver version"
 			log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -239,6 +248,7 @@ func (c *component) Check() components.CheckResult {
 		major, _, _, err := c.parseDriverVersionFunc(driverVersion)
 		if err != nil {
 			cr.err = err
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			cr.reason = "error parsing driver version"
 			log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -247,15 +257,21 @@ func (c *component) Check() components.CheckResult {
 		if !c.checkClockEventsSupportedFunc(major) {
 			cr.health = apiv1.HealthStateTypeHealthy
 			cr.reason = fmt.Sprintf("clock events not supported for driver version %s", driverVersion)
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 			return cr
 		}
 	}
 
 	devs := inst.Devices()
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
 	for uuid, dev := range devs {
 		supported, err := c.getClockEventsSupportedFunc(dev)
 		if err != nil {
 			cr.err = err
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			cr.reason = "error getting clock events supported"
 			log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -265,12 +281,15 @@ func (c *component) Check() components.CheckResult {
 		if !supported {
 			cr.health = apiv1.HealthStateTypeHealthy
 			cr.reason = "clock events not supported"
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 			return cr
 		}
 
 		clockEvents, err := c.getClockEventsFunc(uuid, dev)
 		if err != nil {
 			cr.err = err
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			cr.health = apiv1.HealthStateTypeUnhealthy
 			cr.reason = "error getting clock events"
 			log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -330,6 +349,8 @@ func (c *component) Check() components.CheckResult {
 			ccancel()
 			if err != nil {
 				cr.err = err
+				cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 				cr.health = apiv1.HealthStateTypeUnhealthy
 				cr.reason = "error finding clock events"
 				log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -342,6 +363,8 @@ func (c *component) Check() components.CheckResult {
 
 			if err := c.eventBucket.Insert(c.ctx, *ev); err != nil {
 				cr.err = err
+				cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+				cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 				cr.health = apiv1.HealthStateTypeUnhealthy
 				cr.reason = "error inserting clock events"
 				log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -355,12 +378,14 @@ func (c *component) Check() components.CheckResult {
 		// no time window to evaluate /state
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "no time window to evaluate states"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
 	if c.eventBucket == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "no event bucket"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
@@ -370,6 +395,7 @@ func (c *component) Check() components.CheckResult {
 	ccancel()
 	if err != nil {
 		cr.err = err
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = "error getting clock events from db"
 		log.Logger.Warnw(cr.reason, "error", cr.err)
@@ -398,6 +424,12 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 
+	for _, event := range latestEvents {
+		if uuid := event.ExtraInfo["gpu_uuid"]; uuid != "" {
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+		}
+	}
+
 	// hw slowdown events happened and beyond its threshold
 	cr.health = apiv1.HealthStateTypeUnhealthy
 	cr.reason = fmt.Sprintf("hw slowdown events frequency per minute %.2f (total events per minute count %d) exceeded threshold %.2f for the last %s", freqPerMin, totalEvents, c.freqPerMinThreshold, c.freqPerMinEvaluationWindow)
@@ -414,6 +446,9 @@ func (c *component) Check() components.CheckResult {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
+	affectedGPUUUIDs []string
+	apiv1.Evaluation
+
 	ClockEvents []ClockEvents `json:"clock_events,omitempty"`
 
 	// timestamp of the last check
@@ -478,16 +513,18 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
+		Evaluation:       cr.Evaluation,
 		Time:             metav1.NewTime(cr.ts),
 		Component:        Name,
 		Name:             Name,
@@ -501,5 +538,6 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		b, _ := json.Marshal(cr)
 		state.ExtraInfo = map[string]string{"data": string(b)}
 	}
+	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
 	return apiv1.HealthStates{state}
 }

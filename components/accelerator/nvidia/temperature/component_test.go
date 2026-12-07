@@ -29,6 +29,7 @@ type mockNVMLInstance struct {
 	devices  map[string]device.Device
 	exists   bool
 	prodName string
+	arch     string
 }
 
 // NewMockNVMLInstance creates a new mockNVMLInstance with default settings
@@ -58,7 +59,7 @@ func (m *mockNVMLInstance) ProductName() string {
 }
 
 func (m *mockNVMLInstance) Architecture() string {
-	return ""
+	return m.arch
 }
 
 func (m *mockNVMLInstance) Brand() string {
@@ -257,6 +258,14 @@ func TestCheck_HBMTemperatureExceedingThreshold(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeDegraded, data.health)
 	assert.Contains(t, data.reason, "HBM temperature anomalies detected")
 	assert.Contains(t, data.reason, "HBM temperature is 110 °C exceeding the threshold 100 °C")
+
+	temperature.GPUCoreReadError = "sensor unavailable"
+	state := component.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.Equal(t, apiv1.HealthStateTypeDegraded, state.Health)
+	require.Contains(t, state.Reason, "HBM temperature")
+	require.Contains(t, state.ExtraInfo["gpu_uuids"], uuid)
+	require.False(t, metricCurrentCelsius.DeleteLabelValues(uuid))
 }
 
 func TestCheck_CurrentTemperatureExceedingThreshold(t *testing.T) {
@@ -404,7 +413,7 @@ func TestCheck_TemperatureError(t *testing.T) {
 
 	require.NotNil(t, data, "data should not be nil")
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health, "data should be marked unhealthy")
-	assert.Equal(t, errExpected, data.err)
+	assert.ErrorIs(t, data.err, errExpected)
 	assert.Equal(t, "error getting temperature", data.reason)
 }
 
@@ -426,7 +435,7 @@ func TestCheck_NoDevices(t *testing.T) {
 
 	require.NotNil(t, data, "data should not be nil")
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, data.health, "data should be marked healthy")
-	assert.Contains(t, data.reason, "all 0")
+	assert.Contains(t, data.reason, "0 visible GPU")
 	assert.Empty(t, data.Temperatures)
 }
 
@@ -1148,6 +1157,14 @@ func TestCheckResult_String(t *testing.T) {
 		assert.Contains(t, result, "n/a")
 	})
 
+	t.Run("unavailable sensors and thresholds", func(t *testing.T) {
+		cr := &checkResult{Temperatures: []Temperature{{GPUCoreReadError: "not supported", UsedPercentMemMax: "0.0"}}}
+		table := cr.String()
+		require.NotContains(t, table, "0 °C")
+		require.NotContains(t, table, "0.0 %")
+		require.Contains(t, table, "n/a")
+	})
+
 	t.Run("with multiple temperatures", func(t *testing.T) {
 		cr := &checkResult{
 			Temperatures: []Temperature{
@@ -1550,4 +1567,54 @@ func TestCheck_GPURequiresResetSuggestedActions(t *testing.T) {
 	require.Len(t, states, 1)
 	assert.NotNil(t, states[0].SuggestedActions)
 	assert.Contains(t, states[0].SuggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
+}
+
+func TestBlackwellSignedMarginAndMissingHBM(t *testing.T) {
+	original := GetDefaultThresholds()
+	t.Cleanup(func() { SetDefaultMarginThreshold(original) })
+	SetDefaultMarginThreshold(Thresholds{CelsiusSlowdownMargin: 5})
+	const uuid = "test-signed-margin"
+	inst := NewMockNVMLInstance(map[string]device.Device{uuid: nil})
+	inst.arch = "blackwell"
+	temp := Temperature{MarginTemperatureSupported: true, HBMTemperatureSupported: true, ThresholdCelsiusMemMax: 90, UsedPercentSlowdown: "0.0"}
+	c := mustComponent(t, MockTemperatureComponent(t.Context(), inst, func(string, device.Device) (Temperature, error) { return temp, nil }))
+	for _, margin := range []int32{0, -2} {
+		temp.ThresholdCelsiusSlowdownMargin = margin
+		state := c.Check().HealthStates()[0]
+		require.Equal(t, apiv1.HealthStateTypeDegraded, state.Health)
+		require.True(t, *state.Evaluated)
+		require.Contains(t, state.Reason, "margin")
+	}
+	temp.HBMTemperatureSupported = false
+	state := c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.Equal(t, apiv1.HealthStateTypeDegraded, state.Health)
+	require.False(t, metricCurrentHBMCelsius.DeleteLabelValues(uuid))
+	require.False(t, metricMemMaxUsedPercent.DeleteLabelValues(uuid))
+	require.True(t, metricMarginCelsius.DeleteLabelValues(uuid))
+}
+
+func TestTemperatureRetainsIndependentGPUObservations(t *testing.T) {
+	temp := Temperature{UUID: "GPU-hot", CurrentCelsiusGPUCore: 95, ThresholdCelsiusGPUMax: 85, UsedPercentSlowdown: "0"}
+	devs := map[string]device.Device{"GPU-hot": nil, "GPU-query": nil, "GPU-reset": nil}
+	c := mustComponent(t, MockTemperatureComponent(t.Context(), NewMockNVMLInstance(devs), func(uuid string, _ device.Device) (Temperature, error) {
+		switch uuid {
+		case "GPU-reset":
+			return Temperature{}, nvmlerrors.ErrGPURequiresReset
+		case "GPU-query":
+			return Temperature{}, errors.New("telemetry unavailable")
+		default:
+			return temp, nil
+		}
+	}))
+	cr := c.Check().(*checkResult)
+	require.Equal(t, []Temperature{temp}, cr.Temperatures)
+	state := c.LastHealthStates()[0]
+	require.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.JSONEq(t, `["GPU-hot","GPU-query","GPU-reset"]`, state.ExtraInfo["gpu_uuids"])
+	require.Contains(t, state.Reason, "95 °C")
+	require.Contains(t, state.Error, "GPU-query: telemetry unavailable")
+	require.Contains(t, state.Error, "GPU-reset: GPU requires reset")
+	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, state.SuggestedActions.RepairActions)
 }

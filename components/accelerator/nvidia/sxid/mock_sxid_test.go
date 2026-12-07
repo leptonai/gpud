@@ -144,10 +144,12 @@ func TestSXIDComponent_SetHealthyErrors(t *testing.T) {
 
 			err := c.SetHealthy()
 			require.ErrorIs(t, err, tt.wantErr)
+			want := initialState
 			if tt.wantContext != "" {
 				assert.ErrorContains(t, err, tt.wantContext)
+				want.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 			}
-			assert.Equal(t, initialState, c.currState)
+			assert.Equal(t, want, c.currState)
 		})
 	}
 }
@@ -1460,6 +1462,7 @@ func TestLastHealthStates_WithMockey(t *testing.T) {
 
 		states := comp.LastHealthStates()
 		require.Len(t, states, 1)
+		expectedState.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		assert.Equal(t, expectedState, states[0])
 	})
 }

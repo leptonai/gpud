@@ -24,6 +24,9 @@ func getPeerNVLinkP2PStatus(dev device.Device, peer device.Device) (string, erro
 	// because operators diagnose the broken-topology case from that command's
 	// `OK`/`NS` matrix, while per-link NVLink port state alone can miss it.
 	status, ret := dev.GetP2PStatus(peer, nvml.P2P_CAPS_INDEX_NVLINK)
+	if err := deviceFault(ret); err != nil {
+		return "", err
+	}
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("failed to get nvlink p2p status: %s", nvml.ErrorString(ret))
 	}

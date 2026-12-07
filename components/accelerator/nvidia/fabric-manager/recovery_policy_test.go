@@ -44,7 +44,11 @@ func TestFabricUnavailableAcrossBootsDoesNotRequestReboot(t *testing.T) {
 					cr := c.Check().(*checkResult)
 					require.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
 					require.Contains(t, cr.reason, "did not complete")
-					require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeIgnoreNoActionRequired}, cr.HealthStates()[0].SuggestedActions.RepairActions)
+					action := apiv1.RepairActionTypeIgnoreNoActionRequired
+					if product.MayHaveExternalFabricByGPUProduct(name) {
+						action = apiv1.RepairActionTypeCheckSharedFabric
+					}
+					require.Equal(t, []apiv1.RepairActionType{action}, cr.HealthStates()[0].SuggestedActions.RepairActions)
 					require.Contains(t, cr.suggestedActions.Description, "Inspect fabric")
 				}
 				// An explicit fault does not prove that rebooting this host can repair it.

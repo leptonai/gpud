@@ -7,12 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/olekukonko/tablewriter"
-	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -119,9 +120,13 @@ func (c *component) Check() components.CheckResult {
 	log.Logger.Infow("checking nvidia gpu temperature")
 
 	cr := &checkResult{
-		ts: c.getTimeNowFunc(),
+		Evaluation: apiv1.Evaluated(),
+		ts:         c.getTimeNowFunc(),
 	}
 	defer func() {
+		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
@@ -132,17 +137,20 @@ func (c *component) Check() components.CheckResult {
 	if inst == nil {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML instance is nil"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	if !inst.NVMLExists() {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML library is not loaded"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedUnsupported)
 		return cr
 	}
 	// Check for NVML initialization errors first.
 	// This handles cases like "error getting device handle for index 'N': Unknown Error"
 	// which corresponds to nvidia-smi showing "Unable to determine the device handle for GPU".
 	if err := inst.InitError(); err != nil {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		cr.health = apiv1.HealthStateTypeUnhealthy
 		cr.reason = fmt.Sprintf("NVML initialization error: %v", err)
 		cr.suggestedActions = &apiv1.SuggestedActions{
@@ -155,59 +163,49 @@ func (c *component) Check() components.CheckResult {
 	if inst.ProductName() == "" {
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = "NVIDIA NVML is loaded but GPU is not detected (missing product name)"
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
 		return cr
 	}
 
 	marginThreshold := GetDefaultThresholds()
+	caps := inst.Capabilities()
+	blackwell := !caps.Rubin && (caps.ExternalFabricCandidate || inst.Architecture() == "blackwell")
 
 	gpuTempThresholdExceeded := make([]string, 0)
 	hbmTempThresholdExceeded := make([]string, 0)
 	marginThresholdExceeded := make([]string, 0)
 
 	devs := inst.Devices()
-	for uuid, dev := range devs {
+	if len(devs) == 0 {
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+	}
+	var withoutThresholds []string
+	for _, uuid := range slices.Sorted(maps.Keys(devs)) {
+		dev := devs[uuid]
 		temp, err := c.getTemperatureFunc(uuid, dev)
 		if err != nil {
-			cr.err = err
-			cr.health = apiv1.HealthStateTypeUnhealthy
+			clearTemperatureGauges(uuid)
+			cr.err = errors.Join(cr.err, fmt.Errorf("%s: %w", uuid, err))
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			cr.reason = "error getting temperature"
-
-			if errors.Is(err, nvmlerrors.ErrGPURequiresReset) {
-				cr.reason = nvmlerrors.ErrGPURequiresReset.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPURequiresReset.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			if errors.Is(err, nvmlerrors.ErrGPULost) {
-				cr.reason = nvmlerrors.ErrGPULost.Error()
-				cr.suggestedActions = &apiv1.SuggestedActions{
-					Description: nvmlerrors.ErrGPULost.Error(),
-					RepairActions: []apiv1.RepairActionType{
-						apiv1.RepairActionTypeRebootSystem,
-					},
-				}
-			}
-
-			log.Logger.Warnw(cr.reason, "uuid", uuid, "error", cr.err)
-			return cr
+			log.Logger.Warnw(cr.reason, "uuid", uuid, "error", err)
+			continue
 		}
 
-		// nvmlDeviceGetMarginTemperature reports the thermal margin to the nearest slowdown
-		// threshold as defined by NVML. NVML does not specify GPU core vs HBM; it is
-		// whichever slowdown threshold is nearest (driver-defined).
-		// ref. https://docs.nvidia.com/deploy/nvml-api/group__nvmlDeviceQueries.html#group__nvmlDeviceQueries_1g42db93dc04fc99d253eadc2037a5232d
-		//
-		// NOTE: Some older GPUs or H100 may return ThresholdCelsiusSlowdownMargin of 0 or negative values,
-		// indicating the margin temperature feature is not reliably supported.
-		// We skip the margin check in such cases to avoid false positive alerts.
-		// A threshold of 0 disables the margin check, while <= 0 readings are treated as unreliable.
-		if temp.ThresholdCelsiusSlowdown > 0 && temp.MarginTemperatureSupported &&
-			marginThreshold.CelsiusSlowdownMargin > 0 &&
-			temp.ThresholdCelsiusSlowdownMargin > 0 {
+		// Blackwell's signed margin is meaningful at and below zero, even
+		// when the independent absolute slowdown threshold is unavailable.
+		// Retain the existing nonpositive-reading workaround on older GPUs.
+		checkMargin := temp.MarginTemperatureSupported && marginThreshold.CelsiusSlowdownMargin > 0 &&
+			(blackwell || (temp.ThresholdCelsiusSlowdown > 0 && temp.ThresholdCelsiusSlowdownMargin > 0))
+		checkCore := temp.ThresholdCelsiusGPUMax > 0 && temp.GPUCoreReadError == ""
+		checkHBM := temp.ThresholdCelsiusMemMax > 0 && temp.HBMTemperatureSupported
+		if temp.GPUCoreReadError != "" || temp.HBMReadError != "" || len(temp.ThresholdReadErrors) > 0 || (temp.ThresholdCelsiusMemMax > 0 && !checkHBM) || (blackwell && marginThreshold.CelsiusSlowdownMargin > 0 && !checkMargin) {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
+		} else if !checkMargin && !checkCore && !checkHBM {
+			withoutThresholds = append(withoutThresholds, uuid)
+		}
+		if checkMargin {
 			// margin left less than the threshold, indicating the GPU is approaching the slowdown threshold
 			// e.g.,
 			// 5°C margin left means the GPU is approaching the slowdown threshold at 82°C
@@ -217,6 +215,7 @@ func (c *component) Check() components.CheckResult {
 				// 5°C margin left, when we set the threshold to 10°C
 				// so that we can alert in advance before it's too late,
 				// before the slowdown already happened
+				cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 				marginThresholdExceeded = append(marginThresholdExceeded,
 					fmt.Sprintf("%s has only %d °C margin left to slowdown (threshold %d °C)",
 						uuid,
@@ -227,7 +226,8 @@ func (c *component) Check() components.CheckResult {
 			}
 		}
 
-		if temp.ThresholdCelsiusGPUMax > 0 && temp.CurrentCelsiusGPUCore > temp.ThresholdCelsiusGPUMax {
+		if checkCore && temp.CurrentCelsiusGPUCore > temp.ThresholdCelsiusGPUMax {
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			gpuTempThresholdExceeded = append(gpuTempThresholdExceeded,
 				fmt.Sprintf("%s current temperature is %d °C exceeding the threshold %d °C",
 					uuid,
@@ -239,7 +239,8 @@ func (c *component) Check() components.CheckResult {
 
 		// same logic as DCGM "VerifyHBMTemperature" that alerts "DCGM_FR_TEMP_VIOLATION",
 		// use "DCGM_FI_DEV_MEM_MAX_OP_TEMP" to get the max HBM temperature threshold "NVML_TEMPERATURE_THRESHOLD_MEM_MAX"
-		if temp.ThresholdCelsiusMemMax > 0 && temp.HBMTemperatureSupported && temp.CurrentCelsiusHBM > temp.ThresholdCelsiusMemMax {
+		if checkHBM && temp.CurrentCelsiusHBM > temp.ThresholdCelsiusMemMax {
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			hbmTempThresholdExceeded = append(hbmTempThresholdExceeded,
 				fmt.Sprintf("%s HBM temperature is %d °C exceeding the threshold %d °C",
 					uuid,
@@ -251,39 +252,74 @@ func (c *component) Check() components.CheckResult {
 
 		cr.Temperatures = append(cr.Temperatures, temp)
 
-		metricCurrentCelsius.With(prometheus.Labels{"uuid": uuid}).Set(float64(temp.CurrentCelsiusGPUCore))
-		metricCurrentHBMCelsius.With(prometheus.Labels{"uuid": uuid}).Set(float64(temp.CurrentCelsiusHBM))
-		metricThresholdSlowdownCelsius.With(prometheus.Labels{"uuid": uuid}).Set(float64(temp.ThresholdCelsiusSlowdown))
-		metricThresholdMemMaxCelsius.With(prometheus.Labels{"uuid": uuid}).Set(float64(temp.ThresholdCelsiusMemMax))
-		metricMarginCelsius.With(prometheus.Labels{"uuid": uuid}).Set(float64(temp.ThresholdCelsiusSlowdownMargin))
+		setTemperatureGauge(metricCurrentCelsius, uuid, float64(temp.CurrentCelsiusGPUCore), temp.GPUCoreReadError == "")
+		setTemperatureGauge(metricCurrentHBMCelsius, uuid, float64(temp.CurrentCelsiusHBM), temp.HBMTemperatureSupported)
+		setTemperatureGauge(metricThresholdSlowdownCelsius, uuid, float64(temp.ThresholdCelsiusSlowdown), temp.ThresholdCelsiusSlowdown > 0)
+		setTemperatureGauge(metricThresholdMemMaxCelsius, uuid, float64(temp.ThresholdCelsiusMemMax), temp.ThresholdCelsiusMemMax > 0)
+		setTemperatureGauge(metricMarginCelsius, uuid, float64(temp.ThresholdCelsiusSlowdownMargin), temp.MarginTemperatureSupported)
 
 		slowdownPct, err := temp.GetUsedPercentSlowdown()
 		if err != nil {
-			cr.err = err
-			cr.health = apiv1.HealthStateTypeUnhealthy
+			metricSlowdownUsedPercent.DeleteLabelValues(uuid)
+			cr.err = errors.Join(cr.err, fmt.Errorf("%s: %w", uuid, err))
+			cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, uuid)
 			cr.reason = "error getting used percent for slowdown"
-			log.Logger.Warnw(cr.reason, "uuid", uuid, "error", cr.err)
-			return cr
+			log.Logger.Warnw(cr.reason, "uuid", uuid, "error", err)
+		} else {
+			setTemperatureGauge(metricSlowdownUsedPercent, uuid, slowdownPct, temp.GPUCoreReadError == "" && temp.ThresholdCelsiusSlowdown > 0)
 		}
-		metricSlowdownUsedPercent.With(prometheus.Labels{"uuid": uuid}).Set(slowdownPct)
+		if checkHBM {
+			metricMemMaxUsedPercent.WithLabelValues(uuid).Set(float64(temp.CurrentCelsiusHBM) / float64(temp.ThresholdCelsiusMemMax) * 100)
+		} else {
+			metricMemMaxUsedPercent.DeleteLabelValues(uuid)
+		}
+	}
 
-		memMaxPct := 0.0
-		if temp.ThresholdCelsiusMemMax > 0 && temp.HBMTemperatureSupported {
-			memMaxPct = float64(temp.CurrentCelsiusHBM) / float64(temp.ThresholdCelsiusMemMax) * 100
+	if len(withoutThresholds) > 0 {
+		cr.affectedGPUUUIDs = append(cr.affectedGPUUUIDs, withoutThresholds...)
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		if len(withoutThresholds) == len(devs) {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedExpectedValues)
 		}
-		metricMemMaxUsedPercent.With(prometheus.Labels{"uuid": uuid}).Set(memMaxPct)
+	}
+
+	var anomalies []string
+	if len(marginThresholdExceeded) > 0 {
+		anomalies = append(anomalies, "margin threshold exceeded: "+strings.Join(marginThresholdExceeded, ", "))
+	}
+	if len(gpuTempThresholdExceeded) > 0 {
+		anomalies = append(anomalies, "GPU temperature anomalies detected: "+strings.Join(gpuTempThresholdExceeded, ", "))
+	}
+	if len(hbmTempThresholdExceeded) > 0 {
+		anomalies = append(anomalies, "HBM temperature anomalies detected: "+strings.Join(hbmTempThresholdExceeded, ", "))
 	}
 
 	switch {
-	case len(marginThresholdExceeded) > 0:
+	case cr.err != nil:
+		cr.health = apiv1.HealthStateTypeUnhealthy
+		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPartial)
+		if len(cr.Temperatures) == 0 {
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
+		}
+		for _, fault := range []error{nvmlerrors.ErrGPULost, nvmlerrors.ErrGPURequiresReset} {
+			if errors.Is(cr.err, fault) {
+				cr.reason = fault.Error()
+				cr.suggestedActions = &apiv1.SuggestedActions{
+					Description:   cr.reason,
+					RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+				}
+				break
+			}
+		}
+		if len(anomalies) > 0 {
+			cr.reason += "; " + strings.Join(anomalies, "; ")
+		}
+	case len(anomalies) > 0:
 		cr.health = apiv1.HealthStateTypeDegraded
-		cr.reason = fmt.Sprintf("margin threshold exceeded: %s", strings.Join(marginThresholdExceeded, ", "))
-	case len(gpuTempThresholdExceeded) > 0:
-		cr.health = apiv1.HealthStateTypeDegraded
-		cr.reason = fmt.Sprintf("GPU temperature anomalies detected: %s", strings.Join(gpuTempThresholdExceeded, ", "))
-	case len(hbmTempThresholdExceeded) > 0:
-		cr.health = apiv1.HealthStateTypeDegraded
-		cr.reason = fmt.Sprintf("HBM temperature anomalies detected: %s", strings.Join(hbmTempThresholdExceeded, ", "))
+		cr.reason = strings.Join(anomalies, "; ")
+	case !*cr.Evaluated:
+		cr.health = apiv1.HealthStateTypeHealthy
+		cr.reason = fmt.Sprintf("temperature evaluation incomplete for %d visible GPU(s)", len(devs))
 	default:
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = fmt.Sprintf("all %d GPU(s) were checked, no temperature issue found", len(devs))
@@ -295,6 +331,9 @@ func (c *component) Check() components.CheckResult {
 var _ components.CheckResult = &checkResult{}
 
 type checkResult struct {
+	affectedGPUUUIDs []string
+	apiv1.Evaluation
+
 	Temperatures []Temperature `json:"temperatures,omitempty"`
 
 	// timestamp of the last check
@@ -326,6 +365,17 @@ func (cr *checkResult) String() string {
 	table := tablewriter.NewWriter(buf)
 	table.SetHeader([]string{"GPU UUID", "GPU Bus ID", "GPU temp", "HBM temp", "HBM temp threshold", "HBM used %", "Margin to slowdown"})
 	for _, temp := range cr.Temperatures {
+		coreTemp := "n/a"
+		if temp.GPUCoreReadError == "" {
+			coreTemp = fmt.Sprintf("%d °C", temp.CurrentCelsiusGPUCore)
+		}
+		hbmLimit, hbmPercent := "n/a", "n/a"
+		if temp.ThresholdCelsiusMemMax > 0 {
+			hbmLimit = fmt.Sprintf("%d °C", temp.ThresholdCelsiusMemMax)
+			if temp.HBMTemperatureSupported {
+				hbmPercent = fmt.Sprintf("%s %%", temp.UsedPercentMemMax)
+			}
+		}
 		hbmTemp := "n/a"
 		if temp.HBMTemperatureSupported {
 			hbmTemp = fmt.Sprintf("%d °C", temp.CurrentCelsiusHBM)
@@ -337,10 +387,10 @@ func (cr *checkResult) String() string {
 		table.Append([]string{
 			temp.UUID,
 			temp.BusID,
-			fmt.Sprintf("%d °C", temp.CurrentCelsiusGPUCore),
+			coreTemp,
 			hbmTemp,
-			fmt.Sprintf("%d °C", temp.ThresholdCelsiusMemMax),
-			fmt.Sprintf("%s %%", temp.UsedPercentMemMax),
+			hbmLimit,
+			hbmPercent,
 			marginTemp,
 		})
 	}
@@ -371,22 +421,24 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 	if cr == nil {
 		return apiv1.HealthStates{
 			{
-				Time:      metav1.NewTime(time.Now().UTC()),
-				Component: Name,
-				Name:      Name,
-				Health:    apiv1.HealthStateTypeHealthy,
-				Reason:    "no data yet",
+				Time:       metav1.NewTime(time.Now().UTC()),
+				Component:  Name,
+				Name:       Name,
+				Health:     apiv1.HealthStateTypeHealthy,
+				Reason:     "no data yet",
+				Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData),
 			},
 		}
 	}
 
 	state := apiv1.HealthState{
-		Time:      metav1.NewTime(cr.ts),
-		Component: Name,
-		Name:      Name,
-		Reason:    cr.reason,
-		Error:     cr.getError(),
-		Health:    cr.health,
+		Evaluation: cr.Evaluation,
+		Time:       metav1.NewTime(cr.ts),
+		Component:  Name,
+		Name:       Name,
+		Reason:     cr.reason,
+		Error:      cr.getError(),
+		Health:     cr.health,
 	}
 
 	// propagate suggested actions to health state if present
@@ -398,5 +450,6 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		b, _ := json.Marshal(cr)
 		state.ExtraInfo = map[string]string{"data": string(b)}
 	}
+	state.SetAffectedGPUs(cr.affectedGPUUUIDs...)
 	return apiv1.HealthStates{state}
 }

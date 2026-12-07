@@ -13,12 +13,7 @@ type Thresholds struct {
 }
 
 // ThresholdCelsiusSlowdownMargin is the default thermal margin threshold.
-// A value of 0 effectively disables margin-based degraded detection, since only
-// margins <= 0 will trigger the check.
-//
-// For GB200/Blackwell GPUs, the slowdown threshold is approximately 87°C.
-// A margin of 5°C corresponds to an alert at ~82°C.
-// A margin of 10°C corresponds to an alert at ~77°C.
+// A value of zero disables margin-based alerts.
 const ThresholdCelsiusSlowdownMargin int32 = 0
 
 var (

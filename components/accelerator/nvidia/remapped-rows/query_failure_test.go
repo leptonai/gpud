@@ -134,3 +134,68 @@ func TestDeviceFailureRecoveryPreservesHardwareInspection(t *testing.T) {
 		}
 	}
 }
+
+func TestUnsupportedRowReadings(t *testing.T) {
+	dev := testutil.NewMockDevice(&mock.Device{}, "blackwell", "NVIDIA", "", "0000:01:00.0")
+	c, err := New(&components.GPUdInstance{RootCtx: t.Context(), NVMLInstance: &mockNVMLInstance{
+		getDevicesFunc:     func() map[string]device.Device { return map[string]device.Device{"GPU-a": dev, "GPU-b": dev} },
+		getProductNameFunc: func() string { return "NVIDIA GB300" },
+		getMemoryErrorManagementCapabilitiesFunc: func() product.MemoryErrorManagementCapabilities {
+			return product.MemoryErrorManagementCapabilities{RowRemapping: true}
+		},
+	}})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close()) }()
+	for _, tc := range []struct {
+		name                    string
+		allUnsupported, pending bool
+		coverage                string
+		health                  apiv1.HealthStateType
+	}{
+		{"all unavailable", true, false, apiv1.NotEvaluatedUnsupported, apiv1.HealthStateTypeHealthy},
+		{"one unavailable", false, false, apiv1.NotEvaluatedPartial, apiv1.HealthStateTypeHealthy},
+		{"pending and unavailable", false, true, apiv1.NotEvaluatedPartial, apiv1.HealthStateTypeUnhealthy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mustComponent(t, c).getRemappedRowsFunc = func(uuid string, _ device.Device) (RemappedRows, error) {
+				return RemappedRows{UUID: uuid, Supported: !tc.allUnsupported && uuid == "GPU-a", RemappingPending: tc.pending && uuid == "GPU-a"}, nil
+			}
+			result := c.Check()
+			state := result.HealthStates()[0]
+			require.Equal(t, tc.coverage, state.NotEvaluatedReason)
+			require.Equal(t, tc.health, state.Health)
+			require.Contains(t, state.Reason, "GPU-b")
+			require.Contains(t, state.ExtraInfo["gpu_uuids"], "GPU-b")
+			require.NotContains(t, state.Reason, "2 devices support")
+			require.Contains(t, result.String(), "N/A")
+		})
+	}
+}
+
+func TestEnabledRepairRulesRequireReadableFlags(t *testing.T) {
+	dev := testutil.NewMockDevice(&mock.Device{}, "rubin", "NVIDIA", "", "0000:01:00.0")
+	inst := &mockNVMLInstance{architecture: "rubin",
+		getDevicesFunc:     func() map[string]device.Device { return map[string]device.Device{"GPU-a": dev} },
+		getProductNameFunc: func() string { return "NVIDIA Graphics Device" },
+		getMemoryErrorManagementCapabilitiesFunc: func() product.MemoryErrorManagementCapabilities {
+			return product.MemoryErrorManagementCapabilities{RowRemapping: true}
+		},
+	}
+	comp, err := New(&components.GPUdInstance{RootCtx: t.Context(), NVMLInstance: inst})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, comp.Close()) }()
+	c := mustComponent(t, comp)
+	c.getRemappedRowsFunc = func(string, device.Device) (RemappedRows, error) {
+		return RemappedRows{UUID: "GPU-a", Supported: true}, nil
+	}
+	c.getMemoryRepairStatusFunc = func(string, device.Device) (MemoryRepairStatus, error) {
+		return MemoryRepairStatus{UUID: "GPU-a", BankRemapperSupported: true, RepairStatusSupported: true}, nil
+	}
+	t.Setenv(product.EnvEnableRubinHealthRules, "")
+	require.True(t, *c.Check().HealthStates()[0].Evaluated)
+	t.Setenv(product.EnvEnableRubinHealthRules, "true")
+	state := c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.JSONEq(t, `["GPU-a"]`, state.ExtraInfo["gpu_uuids"])
+	require.Nil(t, state.SuggestedActions)
+}

@@ -5,6 +5,7 @@ package processes
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -372,7 +373,7 @@ func TestGetProcesses_NotSupported_ProcessUtilization(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return nil, nvml.ERROR_NOT_SUPPORTED
 			},
 		}
@@ -384,6 +385,7 @@ func TestGetProcesses_NotSupported_ProcessUtilization(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Equal(t, testUUID, result.UUID)
 		assert.False(t, result.GetProcessUtilizationSupported)
+		require.Len(t, result.RunningProcesses, 1)
 	})
 }
 
@@ -405,7 +407,7 @@ func TestGetProcesses_NotFound_ProcessUtilization(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return nil, nvml.ERROR_NOT_FOUND
 			},
 		}
@@ -414,10 +416,10 @@ func TestGetProcesses_NotFound_ProcessUtilization(t *testing.T) {
 
 		result, err := getProcesses(testUUID, dev, newProcessFunc)
 
-		// Should skip the process and return success
+		// A missing utilization sample does not remove the running process.
 		assert.NoError(t, err)
 		assert.Equal(t, testUUID, result.UUID)
-		assert.Empty(t, result.RunningProcesses)
+		require.Len(t, result.RunningProcesses, 1)
 	})
 }
 
@@ -439,7 +441,7 @@ func TestGetProcesses_GPULost_ProcessUtilization(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return nil, nvml.ERROR_GPU_IS_LOST
 			},
 		}
@@ -471,7 +473,7 @@ func TestGetProcesses_GPURequiresReset_ProcessUtilization(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return nil, nvml.ERROR_RESET_REQUIRED
 			},
 		}
@@ -503,18 +505,26 @@ func TestGetProcesses_UnknownError_ProcessUtilization(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return nil, nvml.ERROR_UNKNOWN
 			},
 		}
 
 		dev := testutil.NewMockDevice(mockDevice, "test-arch", "test-brand", "test-cuda", "test-pci")
 
-		_, err := getProcesses(testUUID, dev, newProcessFunc)
-
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "failed to get process")
-		assert.Contains(t, err.Error(), "utilization")
+		procs, err := getProcesses(testUUID, dev, newProcessFunc)
+		require.ErrorIs(t, err, nvml.ERROR_UNKNOWN)
+		require.Contains(t, procs.UtilizationError, "failed to get process utilization")
+		require.Len(t, procs.RunningProcesses, 1)
+		require.Equal(t, uint32(1234), procs.RunningProcesses[0].PID)
+		c := createMockProcessesComponent(t.Context(), func() map[string]device.Device {
+			return map[string]device.Device{testUUID: dev}
+		}, func(string, device.Device) (Processes, error) { return procs, err })
+		defer func() { require.NoError(t, c.Close()) }()
+		cr := c.Check().(*checkResult)
+		require.Equal(t, []Processes{procs}, cr.Processes)
+		require.Equal(t, apiv1.NotEvaluatedPartial, cr.HealthStates()[0].NotEvaluatedReason)
+		require.True(t, metricRunningProcesses.DeleteLabelValues(testUUID))
 	})
 }
 
@@ -537,7 +547,7 @@ func TestGetProcesses_StatusError(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -574,7 +584,7 @@ func TestGetProcesses_EnvironError(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -611,7 +621,7 @@ func TestGetProcesses_ZombieProcess(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -652,7 +662,7 @@ func TestGetProcesses_BadCUDAEnvVars(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -688,7 +698,7 @@ func TestGetProcesses_ProcessNotRunning(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{}, nvml.SUCCESS
 			},
 		}
@@ -719,7 +729,7 @@ func TestGetProcesses_CmdlineSliceError(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{}, nvml.SUCCESS
 			},
 		}
@@ -752,7 +762,7 @@ func TestGetProcesses_CreateTimeError(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{}, nvml.SUCCESS
 			},
 		}
@@ -807,9 +817,9 @@ func TestGetProcesses_SuccessfulCollection(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024 * 1024 * 100}, // 100MB
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
-					{Pid: 1234, MemUtil: 75, TimeStamp: 123456789},
+					{Pid: 1234, SmUtil: 75, MemUtil: 11, TimeStamp: 123456789},
 				}, nvml.SUCCESS
 			},
 		}
@@ -1168,14 +1178,15 @@ func TestGetProcesses_MultipleUtilizationSamples(t *testing.T) {
 			GetComputeRunningProcessesFunc: func() ([]nvml.ProcessInfo, nvml.Return) {
 				return []nvml.ProcessInfo{
 					{Pid: 1234, UsedGpuMemory: 1024},
+					{Pid: 5678, UsedGpuMemory: math.MaxUint64},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
-				// Return multiple samples with different timestamps
-				// The one with highest timestamp should be used
+			GetProcessUtilizationFunc: func(since uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+				require.Zero(t, since)
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 30, TimeStamp: 100}, // Older
-					{Pid: 1234, MemUtil: 50, TimeStamp: 300}, // Newest - should be used
+					{Pid: 1234, SmUtil: 50, MemUtil: 12, TimeStamp: 300},
+					{Pid: 5678, SmUtil: 99, TimeStamp: 500},
 					{Pid: 1234, MemUtil: 40, TimeStamp: 200}, // Middle
 				}, nvml.SUCCESS
 			},
@@ -1186,8 +1197,12 @@ func TestGetProcesses_MultipleUtilizationSamples(t *testing.T) {
 		result, err := getProcesses(testUUID, dev, newProcessFunc)
 
 		assert.NoError(t, err)
-		require.Len(t, result.RunningProcesses, 1)
-		// Should use the sample with highest timestamp (300), which has MemUtil 50
+		require.Len(t, mockDevice.GetProcessUtilizationCalls(), 1)
+		require.Len(t, result.RunningProcesses, 2)
+		assert.Equal(t, uint32(99), result.RunningProcesses[1].GPUUsedPercent)
+		require.Zero(t, result.RunningProcesses[1].GPUUsedMemoryBytes)
+		require.Empty(t, result.RunningProcesses[1].GPUUsedMemoryBytesHumanized)
+		// The newest sample for PID 1234 reports 50% SM utilization.
 		assert.Equal(t, uint32(50), result.RunningProcesses[0].GPUUsedPercent)
 	})
 }
@@ -1212,7 +1227,7 @@ func TestGetProcesses_EmptyUtilizationSamples(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{}, nvml.SUCCESS
 			},
 		}
@@ -1247,7 +1262,7 @@ func TestGetProcesses_StatusNoSuchFileOrDirectory(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -1284,7 +1299,7 @@ func TestGetProcesses_EnvironNoSuchFileOrDirectory(t *testing.T) {
 					{Pid: 1234, UsedGpuMemory: 1024},
 				}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{
 					{Pid: 1234, MemUtil: 50},
 				}, nvml.SUCCESS
@@ -1308,7 +1323,7 @@ func TestGetProcesses_NewProcessError_WithMockey(t *testing.T) {
 			GetComputeRunningProcessesFunc: func() ([]nvml.ProcessInfo, nvml.Return) {
 				return []nvml.ProcessInfo{{Pid: 1234, UsedGpuMemory: 1024}}, nvml.SUCCESS
 			},
-			GetProcessUtilizationFunc: func(pid uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
+			GetProcessUtilizationFunc: func(_ uint64) ([]nvml.ProcessUtilizationSample, nvml.Return) {
 				return []nvml.ProcessUtilizationSample{{Pid: 1234, MemUtil: 10, TimeStamp: 1}}, nvml.SUCCESS
 			},
 		}
@@ -1322,4 +1337,36 @@ func TestGetProcesses_NewProcessError_WithMockey(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to get process")
 	})
+}
+
+func TestProcessEnumerationCoverageAndMetrics(t *testing.T) {
+	const a, b = "GPU-proc-a", "GPU-proc-b"
+	supported := map[string]bool{a: true, b: true}
+	var queryErr error
+	c := createMockProcessesComponent(context.Background(), func() map[string]device.Device {
+		return map[string]device.Device{a: nil, b: nil}
+	}, func(uuid string, _ device.Device) (Processes, error) {
+		return Processes{UUID: uuid, GetComputeRunningProcessesSupported: supported[uuid]}, queryErr
+	})
+	defer func() { require.NoError(t, c.Close()) }()
+	state := c.Check().HealthStates()[0]
+	require.True(t, *state.Evaluated)
+	require.True(t, metricRunningProcesses.DeleteLabelValues(a), "a successful empty query publishes zero")
+	c.Check()
+	supported[a] = false
+	state = c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedPartial, state.NotEvaluatedReason)
+	require.JSONEq(t, `["GPU-proc-a"]`, state.ExtraInfo["gpu_uuids"])
+	require.False(t, metricRunningProcesses.DeleteLabelValues(a))
+	supported[b] = false
+	state = c.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedUnsupported, state.NotEvaluatedReason)
+	require.False(t, metricRunningProcesses.DeleteLabelValues(b))
+	supported[a], supported[b] = true, true
+	c.Check()
+	queryErr = errors.New("query failed")
+	state = c.Check().HealthStates()[0]
+	require.JSONEq(t, `["GPU-proc-a","GPU-proc-b"]`, state.ExtraInfo["gpu_uuids"])
+	require.False(t, metricRunningProcesses.DeleteLabelValues(a))
+	require.False(t, metricRunningProcesses.DeleteLabelValues(b))
 }

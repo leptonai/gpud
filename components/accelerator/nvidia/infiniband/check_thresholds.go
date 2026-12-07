@@ -3,6 +3,7 @@ package infiniband
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -58,18 +59,22 @@ func checkPortsAndRate(ports []types.IBPort, expectedPhysicalStates []string, at
 // It returns an error, if and only if the number of active IB ports that are >= atLeastRate
 // is less than the expected number of ports (lower than the thresholds).
 func EvaluatePortsAndRate(allPorts []types.IBPort, atLeastPorts int, atLeastRate int) ([]types.IBPort, error) {
+	return evaluatePortsAndRate(allPorts, atLeastPorts, atLeastRate, false)
+}
+
+func evaluatePortsAndRate(allPorts []types.IBPort, atLeastPorts, atLeastRate int, requireActive bool) ([]types.IBPort, error) {
 	if atLeastPorts == 0 && atLeastRate == 0 {
 		return nil, nil
 	}
 
-	// maps from device name to its state
-	devStates := make(map[string]string, len(allPorts))
-	for _, port := range allPorts {
-		devStates[port.Device] = port.State
-	}
-
 	// select all "up" devices, and count the ones that match the expected rate with ">="
 	portsWithLinkUp := checkPortsAndRate(allPorts, []string{"LinkUp"}, atLeastRate)
+	if requireActive {
+		// LinkUp also occurs while the subnet manager is still initializing a port.
+		portsWithLinkUp = slices.DeleteFunc(portsWithLinkUp, func(p types.IBPort) bool {
+			return !strings.EqualFold(p.State, "Active")
+		})
+	}
 	if len(portsWithLinkUp) >= atLeastPorts {
 		return nil, nil
 	}

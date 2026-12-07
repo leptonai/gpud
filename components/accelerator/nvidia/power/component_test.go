@@ -213,6 +213,16 @@ func TestCheckOnce_Success(t *testing.T) {
 	assert.Equal(t, "all 1 GPU(s) were checked, no power issue found", lastCheckResult.reason)
 	assert.Len(t, lastCheckResult.Powers, 1)
 	assert.Equal(t, power, lastCheckResult.Powers[0])
+
+	// Either limit can supply the denominator. An unsupported usage reading cannot.
+	power.GetPowerLimitSupported, power.EnforcedLimitMilliWatts = false, 0
+	state := component.Check().HealthStates()[0]
+	require.True(t, *state.Evaluated)
+	power.GetPowerUsageSupported = false
+	state = component.Check().HealthStates()[0]
+	require.Equal(t, apiv1.NotEvaluatedUnsupported, state.NotEvaluatedReason)
+	require.False(t, metricCurrentUsageMilliWatts.DeleteLabelValues(uuid))
+	require.False(t, metricUsedPercent.DeleteLabelValues(uuid))
 }
 
 func TestCheckOnce_PowerError(t *testing.T) {

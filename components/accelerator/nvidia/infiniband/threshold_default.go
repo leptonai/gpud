@@ -23,12 +23,10 @@ var gpuPortConfigs = map[string]types.ExpectedPortStates{
 	// ref. https://docs.nvidia.com/dgx/dgxb200-user-guide/introduction-to-dgxb200.html
 	"b200": {AtLeastPorts: 8, AtLeastRate: 400},
 
-	// "Multiple racks connect with NVIDIA Quantum InfiniBand to scale up to hundreds of thousands of GB200 Superchips."
-	// "NVIDIA Quantum-2 InfiniBand switches deliver 400Gb/s throughput,"
-	// ref. https://www.nvidia.com/en-us/data-center/gb200-nvl2/
-	// ref. https://www.nvidia.com/en-us/data-center/dgx-superpod-gb200/
-	// ref. https://www.nvidia.com/en-us/networking/infiniband-switching/
-	"gb200": {AtLeastPorts: 8, AtLeastRate: 400},
+	// DGX GB200 NVL72 has four single-port ConnectX-7 cluster NICs per tray.
+	// Storage and management DPUs are a separate network.
+	// https://docs.nvidia.com/dgx/dgxgb200-user-guide/hardware.html
+	"gb200": {AtLeastPorts: 4, AtLeastRate: 400},
 }
 
 // ErrNoExpectedPortStates reports that the GPU product does not have a known InfiniBand profile.
@@ -52,4 +50,35 @@ func SupportsInfinibandPortRate(gpuProductName string) (types.ExpectedPortStates
 	}
 
 	return gpuPortConfigs[longestMatch], nil
+}
+
+// Defaults require explicit InfiniBand intent; zero legacy thresholds also
+// describe Ethernet installations. Never replace a partially specified profile.
+func resolveExpectedPortStates(product string, configured types.ExpectedPortStates) types.ExpectedPortStates {
+	product = strings.ToLower(product)
+	gb300 := strings.Contains(product, "gb300")
+	if configured.Enabled == nil {
+		// A complete Blackwell tray profile requires operational InfiniBand ports.
+		if (gb300 || strings.Contains(product, "gb200")) && !configured.IsZero() {
+			enabled := true
+			configured.Enabled = &enabled
+		}
+		return configured
+	}
+	if !*configured.Enabled {
+		return types.ExpectedPortStates{}
+	}
+	if configured.AtLeastPorts == 0 && configured.AtLeastRate == 0 {
+		// GB300 also supports Ethernet and dual-plane ports. Only a deployment
+		// requesting the reference IB profile should use four 800 Gb/s ports.
+		if gb300 {
+			configured.AtLeastPorts, configured.AtLeastRate = 4, 800
+			return configured
+		}
+		if defaults, err := SupportsInfinibandPortRate(product); err == nil {
+			defaults.Enabled = configured.Enabled
+			return defaults
+		}
+	}
+	return configured
 }

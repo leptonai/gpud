@@ -54,7 +54,10 @@ func TestLegacyNVLinkStateResetRequired(t *testing.T) {
 		require.Equal(t, "GPU-h100", result.UUID)
 		require.Equal(t, "0000:01:00.0", result.BusID)
 		require.True(t, result.Supported)
-		require.Equal(t, NVLinkStates{{Link: 0, FeatureEnabled: true, ReplayErrors: 7, RecoveryErrors: 7, CRCErrors: 7}}, result.States)
+		require.Equal(t, NVLinkStates{{
+			Link: 0, FeatureEnabled: true, ReplayErrors: 7, RecoveryErrors: 7, CRCErrors: 7,
+			Errors: map[string]string{"throughput_raw_tx_bytes": "not_collected", "throughput_raw_rx_bytes": "not_collected"},
+		}}, result.States)
 		require.Equal(t, []int{0, 1}, queried)
 	})
 }

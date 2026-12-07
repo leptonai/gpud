@@ -160,6 +160,10 @@ func TestFabricState_ToEntry(t *testing.T) {
 	assert.Equal(t, "Completed", entry.State)
 	assert.Equal(t, "Success", entry.Status)
 	assert.Equal(t, "Healthy", entry.Summary)
+	for _, status := range []nvml.Return{nvml.SUCCESS, nvml.ERROR_UNKNOWN} {
+		fs.State, fs.Status = nvml.GPU_FABRIC_STATE_IN_PROGRESS, status
+		assert.Empty(t, fs.ToEntry("GPU-12345").Status)
+	}
 }
 
 // TestFabricStateEntry_RenderTable tests the RenderTable method.
@@ -1204,4 +1208,19 @@ func TestTestDevice_GetTotalEccErrors_GPUReset(t *testing.T) {
 	count2, ret2 := td2.GetTotalEccErrors(nvml.MEMORY_ERROR_TYPE_CORRECTED, nvml.VOLATILE_ECC)
 	assert.Equal(t, nvml.SUCCESS, ret2)
 	assert.Equal(t, uint64(42), count2)
+}
+
+func TestFabricV3QueryFailureIsNotHiddenByV1(t *testing.T) {
+	mockey.PatchConvey("unknown query errors must not fall back to less complete telemetry", t, func() {
+		mockey.Mock(nvml.GpuFabricInfoHandler.V3).To(func(_ nvml.GpuFabricInfoHandler) (nvml.GpuFabricInfo_v3, nvml.Return) {
+			return nvml.GpuFabricInfo_v3{}, nvml.ERROR_UNKNOWN
+		}).Build()
+		md := &mock.Device{GetGpuFabricInfoVFunc: func() nvml.GpuFabricInfoHandler { return nvml.GpuFabricInfoHandler{} }, GetGpuFabricInfoFunc: func() (nvml.GpuFabricInfo, nvml.Return) {
+			t.Fatal("V1 must not be called after a real query failure")
+			return nvml.GpuFabricInfo{}, nvml.SUCCESS
+		}}
+		dev := &nvDevice{Device: newStubDevice(md), driverMajor: MinDriverVersionForV3FabricAPI, blackwellRack: true}
+		_, err := dev.GetFabricState()
+		require.Error(t, err)
+	})
 }

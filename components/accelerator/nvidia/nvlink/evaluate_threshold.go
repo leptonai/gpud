@@ -115,6 +115,23 @@ func evaluateHealthStateWithThresholds(cr *checkResult) {
 		}
 	}
 
+	// On a rack, unavailable port telemetry can leave the configured minimum
+	// undecidable. An independently confirmed all-pairs outage already returned above.
+	if cr.ExternalFabric && len(cr.UnsupportedNVLinkUUIDs) > 0 {
+		required := 1
+		if cr.ExpectedLinkStates != nil && !cr.ExpectedLinkStates.IsZero() {
+			required = cr.ExpectedLinkStates.AtLeastGPUsWithAllLinksFeatureEnabled
+		} else if len(cr.PeerNVLinkOKGPUUUIDs) > 0 {
+			required = 0 // The implicit all-links-down check has positive peer evidence.
+		}
+		active := len(cr.ActiveNVLinkUUIDs)
+		if active < required && active+len(cr.UnsupportedNVLinkUUIDs) >= required {
+			cr.health = apiv1.HealthStateTypeDegraded
+			cr.reason = fmt.Sprintf("cannot verify %d GPUs with active NVLink: %d confirmed active, %d unavailable", required, active, len(cr.UnsupportedNVLinkUUIDs))
+			return
+		}
+	}
+
 	if cr.ExpectedLinkStates == nil || cr.ExpectedLinkStates.IsZero() {
 		// WHY: even without an explicit operator threshold, a multi-GPU
 		// NVLink-capable system should not report healthy when *zero* GPUs have
