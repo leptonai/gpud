@@ -42,6 +42,10 @@ gpud:
   # explicit allowlist there instead.
   components: []
 
+  # Use health-validation collectors for this release. Enable only on canaries
+  # running a GPUd image that supports --experimental-health-validation.
+  experimentalHealthValidation: false
+
   # The endpoint for the control plane.
   endpoint: "gpud-manager-prod01.dgxc-lepton.nvidia.com"
 

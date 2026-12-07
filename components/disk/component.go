@@ -110,7 +110,7 @@ const (
 
 // New creates a disk component.
 func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
-	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), kmsg.NewSyncer)
+	return newComponent(gpudInstance, runtime.GOOS, os.Geteuid(), gpudInstance.NewKernelSyncer)
 }
 
 func newComponent(
@@ -120,7 +120,7 @@ func newComponent(
 	newKmsgSyncerFunc func(ctx context.Context, matchFunc kmsg.MatchFunc, eventBucket eventstore.Bucket, opts ...kmsg.OpOption) (*kmsg.Syncer, error),
 ) (components.Component, error) {
 	if newKmsgSyncerFunc == nil {
-		newKmsgSyncerFunc = kmsg.NewSyncer
+		newKmsgSyncerFunc = gpudInstance.NewKernelSyncer
 	}
 
 	cctx, ccancel := context.WithCancel(gpudInstance.RootCtx)
@@ -228,6 +228,7 @@ func newComponent(
 				kmsg.WithCacheKeyTruncateSeconds(300),
 			)
 			if err != nil {
+				c.eventBucket.Close()
 				ccancel()
 				return nil, err
 			}

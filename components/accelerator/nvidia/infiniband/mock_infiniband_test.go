@@ -25,6 +25,7 @@ import (
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	nvidiaproduct "github.com/leptonai/gpud/pkg/nvidia/product"
+	"github.com/leptonai/gpud/pkg/nvsentinel"
 	"github.com/leptonai/gpud/pkg/nvsentinel/nvsentineltest"
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
@@ -161,6 +162,40 @@ func TestNew_WithMockey(t *testing.T) {
 		assert.NotNil(t, tc.getTimeNowFunc)
 		assert.NotNil(t, tc.getThresholdsFunc)
 		assert.NotNil(t, tc.getClassDevicesFunc)
+	})
+}
+
+func TestCloseCancelsPortStore(t *testing.T) {
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	t.Cleanup(cleanup)
+	c, err := New(&components.GPUdInstance{RootCtx: t.Context(), DBRW: dbRW, DBRO: dbRO})
+	require.NoError(t, err)
+	store := c.(*component).ibPortsStore
+	require.NoError(t, c.Close())
+	err = store.Insert(time.Now(), []types.IBPort{{Device: "mlx5_0", Port: 1, LinkLayer: "InfiniBand"}})
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, t.Context().Err())
+}
+
+func TestFailedSensorStartupReleasesNVSentinelSubscription(t *testing.T) {
+	mockey.PatchConvey("kernel sensor cannot open the configured input", t, func() {
+		t.Setenv("KMSG_FILE_PATH", "/unsupported/kmsg")
+		mockey.Mock(os.Geteuid).Return(0).Build()
+		subscriptions := 0
+		mockey.Mock((*nvsentineltest.FakeSource).Subscribe).To(func(*nvsentineltest.FakeSource) (<-chan nvsentinel.HealthEvent, func()) {
+			subscriptions++
+			return make(chan nvsentinel.HealthEvent), func() { subscriptions-- }
+		}).Build()
+
+		c, err := New(&components.GPUdInstance{
+			RootCtx:                      t.Context(),
+			EventStore:                   &mockEventStoreIB{bucket: &mockEventBucketIB{}},
+			NVSentinel:                   nvsentineltest.NewFakeSource(),
+			ExperimentalHealthValidation: true,
+		})
+		require.ErrorContains(t, err, "KMSG_FILE_PATH")
+		require.Nil(t, c)
+		require.Zero(t, subscriptions)
 	})
 }
 

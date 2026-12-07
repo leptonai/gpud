@@ -17,10 +17,14 @@ import (
 type stubWatcher struct {
 	ch       chan Message
 	watchErr error
+	closed   bool
 }
 
 func (s *stubWatcher) Watch() (<-chan Message, error) { return s.ch, s.watchErr }
-func (s *stubWatcher) Close() error                   { return nil }
+func (s *stubWatcher) Close() error {
+	s.closed = true
+	return nil
+}
 
 type findResult struct {
 	ev  *eventstore.Event
@@ -141,12 +145,11 @@ func TestNewSyncer_NewWatcherError_WithMockey(t *testing.T) {
 }
 
 func TestNewSyncer_WatchError(t *testing.T) {
-	ch := make(chan Message)
-	sw := &stubWatcher{ch: ch, watchErr: errors.New("watch failed")}
-	bucket := &stubBucket{}
-
-	_, err := newSyncer(context.Background(), sw, func(string) (string, string) { return "", "" }, bucket)
-	require.Error(t, err)
+	sw := &stubWatcher{watchErr: errors.New("watch failed")}
+	_, err := NewSyncer(t.Context(), func(string) (string, string) { return "", "" }, &stubBucket{},
+		WithWatcherFactory(func(...OpOption) (Watcher, error) { return sw, nil }))
+	require.ErrorIs(t, err, sw.watchErr)
+	require.True(t, sw.closed)
 }
 
 func TestSyncer_SyncBranches(t *testing.T) {

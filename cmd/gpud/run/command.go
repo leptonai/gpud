@@ -366,7 +366,7 @@ func Command(cliContext *cli.Context) error {
 	// When enabled, the containerd component will report the socket file as missing
 	containerdSocketMissing := cliContext.Bool("containerd-socket-missing")
 
-	ibExcludedDevices := parseInfinibandExcludeDevices(ibExcludeDevicesStr)
+	ibExcludedDevices := common.ParseInfinibandExcludeDevices(ibExcludeDevicesStr)
 	if len(ibExcludedDevices) > 0 {
 		log.Logger.Infow("excluding infiniband devices from monitoring", "devices", ibExcludedDevices)
 	}
@@ -422,6 +422,7 @@ func Command(cliContext *cli.Context) error {
 	cfg.LsblkCommands = lsblkCommands
 	cfg.BlockdevUsageCommands = blockdevUsageCommands
 	cfg.NFSHostRoot = nfsHostRoot
+	cfg.ExperimentalHealthValidation = cliContext.Bool("experimental-health-validation")
 	cfg.ContainerdServiceActiveCommands = containerdServiceActiveCommands
 	cfg.Containerd = containerdConfig
 	cfg.ContainerdDanglingPodGracePeriod = metav1.Duration{Duration: containerdDanglingPodGracePeriod}
@@ -684,24 +685,4 @@ func parseThresholds(raw string, name string) (map[int]thresholdOverrideJSON, er
 		}
 	}
 	return thresholds.Overrides, nil
-}
-
-func parseInfinibandExcludeDevices(s string) []string {
-	if s == "" {
-		return nil
-	}
-
-	parts := strings.Split(s, ",")
-	devices := make([]string, 0, len(parts))
-	for _, d := range parts {
-		d = strings.TrimSpace(d)
-		if d == "" {
-			continue
-		}
-		devices = append(devices, d)
-	}
-	if len(devices) == 0 {
-		return nil
-	}
-	return devices
 }

@@ -17,6 +17,7 @@ const (
 )
 
 type Op struct {
+	newWatcher              func(...OpOption) (Watcher, error)
 	cacheKeyTruncateSeconds int
 	disableDedup            bool
 	eventDedupWindowFunc    EventDedupWindowFunc
@@ -127,7 +128,7 @@ func (d *deduper) addCache(m Message) int {
 func (d *deduper) addCacheWithWindow(m Message, truncateSeconds int, expiration time.Duration) int {
 	k := m.cacheKeyWithTruncateSeconds(truncateSeconds)
 	if d.exactDedupMatch != nil && d.exactDedupMatch(m) {
-		k = fmt.Sprintf("exact-%d-%d-%s", m.Timestamp.UnixNano(), m.SequenceNumber, m.Message)
+		k = fmt.Sprintf("exact-%s-%d-%d-%s", m.BootID, m.Timestamp.UnixNano(), m.SequenceNumber, m.Message)
 	}
 
 	var freq int

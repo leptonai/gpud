@@ -453,7 +453,7 @@ func TestSXIDComponent_Check_Error(t *testing.T) {
 
 	// Mock the readAllKmsg function to return an error
 	component.readAllKmsg = func(_ context.Context) ([]kmsg.Message, error) {
-		return nil, errors.New("test error")
+		return []kmsg.Message{{Message: "nvidia-nvswitch3: SXid (PCI:0000:05:00.0): 12028, Non-fatal, Link 32 egress non-posted PRIV error (First)"}}, errors.New("test error")
 	}
 
 	// Run the check
@@ -464,6 +464,7 @@ func TestSXIDComponent_Check_Error(t *testing.T) {
 	assert.True(t, ok, "Result should be of type *checkResult")
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, data.health)
 	assert.Contains(t, data.reason, "failed to read kmsg")
+	assert.Len(t, data.FoundErrors, 1)
 }
 
 func TestSXIDComponent_Check_NoNVML(t *testing.T) {

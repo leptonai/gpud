@@ -106,7 +106,7 @@ func (s *ibPortsStore) LastEvents(since time.Time) ([]Event, error) {
 
 func (s *ibPortsStore) lastEvents(device string, port uint, since time.Time) ([]Event, error) {
 	//nolint:gosec // Table and column names are internal store identifiers, not user input.
-	query := fmt.Sprintf(`SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s FROM %s WHERE %s = ? AND %s = ? AND %s != ""`,
+	query := fmt.Sprintf(`SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, '') = ? FROM %s WHERE %s = ? AND %s = ? AND %s != ""`,
 		historyTableColumnTimestamp,
 		historyTableColumnDevice,
 		historyTableColumnPort,
@@ -117,12 +117,13 @@ func (s *ibPortsStore) lastEvents(device string, port uint, since time.Time) ([]
 		historyTableColumnTotalLinkDowned,
 		historyTableColumnEventType,
 		historyTableColumnEventReason,
+		historyTableColumnExtraInfo,
 		s.historyTable,
 		historyTableColumnDevice,
 		historyTableColumnPort,
 		historyTableColumnEventType,
 	)
-	params := []any{device, port}
+	params := []any{linkDownedUnavailable, device, port}
 
 	if !since.IsZero() {
 		query += fmt.Sprintf(` AND %s >= ?`, historyTableColumnTimestamp)
@@ -171,6 +172,7 @@ func (s *ibPortsStore) lastEvents(device string, port uint, since time.Time) ([]
 			&port.TotalLinkDowned,
 			&eventType,
 			&eventReason,
+			&port.LinkDownedUnavailable,
 		); err != nil {
 			return nil, err
 		}

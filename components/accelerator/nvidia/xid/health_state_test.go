@@ -438,7 +438,7 @@ func Test_SubCodeDifferentiatesSameUnit(t *testing.T) {
 
 			assert.Contains(t, reason, "NVLINK_NETIR_ERROR", "Message should use mnemonic")
 			assert.Contains(t, reason, "149.", "Message should include dot sub-code when present")
-			assert.Contains(t, reason, "149."+fmt.Sprintf("%d", tc.subCodeValue))
+			assert.Contains(t, reason, fmt.Sprintf("149.%X", tc.subCodeValue))
 		})
 	}
 }
@@ -494,7 +494,7 @@ func Test_buildMessage_Format(t *testing.T) {
 			ErrorStatus:        0,
 		}
 		reason := xidErr.buildMessage(nil)
-		assert.Equal(t, "XID 149.37 (err status 0x00000000) NVLINK_NETIR_ERROR detected on GPU PCI:0000:00:00", reason)
+		assert.Equal(t, "XID 149.25 (err status 0x00000000) NVLINK_NETIR_ERROR detected on GPU PCI:0000:00:00", reason)
 	})
 
 	t.Run("without subcode", func(t *testing.T) {
@@ -530,8 +530,8 @@ func Test_buildMessage_Format(t *testing.T) {
 		reasonSoftware := xidErrSoftware.buildMessage(nil)
 
 		assert.NotEqual(t, reasonPeer, reasonSoftware)
-		assert.Contains(t, reasonPeer, "149.37")
-		assert.Contains(t, reasonSoftware, "149.38")
+		assert.Contains(t, reasonPeer, "149.25")
+		assert.Contains(t, reasonSoftware, "149.26")
 	})
 }
 
@@ -586,7 +586,7 @@ func Test_StatusAwareMessages(t *testing.T) {
 
 			assert.Contains(t, reason, tc.expectedMnemonic)
 			assert.Contains(t, reason, xidErr.DeviceUUID)
-			assert.Contains(t, reason, fmt.Sprintf("%d.%d", xidErr.Xid, tc.expectedSub))
+			assert.Contains(t, reason, fmt.Sprintf("%d.%X", xidErr.Xid, tc.expectedSub))
 			assert.Equal(t, tc.expectedEvent, xidErr.Detail.EventType)
 			assert.Equal(t, tc.expectedSub, xidErr.Detail.SubCode)
 		})
@@ -637,7 +637,7 @@ func Test_HealthStateReason_NVLinkXIDs(t *testing.T) {
 			expectedXid:     149,
 			expectedSubCode: 37,
 			expectedContains: []string{
-				"XID 149.37",
+				"XID 149.25",
 				"err status 0x00000000",
 				"NVLINK_NETIR_ERROR",
 				"GPU PCI:0000:04:00",
@@ -649,7 +649,7 @@ func Test_HealthStateReason_NVLinkXIDs(t *testing.T) {
 			expectedXid:     149,
 			expectedSubCode: 38,
 			expectedContains: []string{
-				"XID 149.38",
+				"XID 149.26",
 				"err status 0x00000000",
 				"NVLINK_NETIR_ERROR",
 				"GPU PCI:0000:04:00",
@@ -859,7 +859,7 @@ func Test_HealthStateReason_evolveHealthyState_Integration(t *testing.T) {
 			},
 			expectedHealth: apiv1.HealthStateTypeUnhealthy,
 			expectedContains: []string{
-				"XID 149.37",
+				"XID 149.25",
 				"err status 0x00000000",
 				"NVLINK_NETIR_ERROR",
 			},

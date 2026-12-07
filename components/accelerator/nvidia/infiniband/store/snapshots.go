@@ -14,9 +14,10 @@ import (
 // devPortSnapshot is a snapshot of the state
 // and its total link downed count of an IB port.
 type devPortSnapshot struct {
-	ts              time.Time
-	state           string
-	totalLinkDowned uint64
+	ts                    time.Time
+	state                 string
+	totalLinkDowned       uint64
+	linkDownedUnavailable bool
 }
 
 // devPortSnapshots is a list of [ibPortSnapshot]s for the same device and port.
@@ -35,16 +36,17 @@ func (s *ibPortsStore) readDevPortSnapshots(device string, port uint, since time
 	s.configMu.RUnlock()
 
 	//nolint:gosec // Table and column names are internal store identifiers, not user input.
-	query := fmt.Sprintf(`SELECT %s, %s, %s FROM %s WHERE %s = ? AND %s = ?`,
+	query := fmt.Sprintf(`SELECT %s, %s, %s, COALESCE(%s, '') = ? FROM %s WHERE %s = ? AND %s = ?`,
 		historyTableColumnTimestamp,
 		historyTableColumnState,
 		historyTableColumnTotalLinkDowned,
+		historyTableColumnExtraInfo,
 		historyTable,
 		historyTableColumnDevice,
 		historyTableColumnPort,
 	)
 
-	params := []any{device, port}
+	params := []any{linkDownedUnavailable, device, port}
 
 	if !since.IsZero() {
 		query += fmt.Sprintf(` AND %s >= ?`, historyTableColumnTimestamp)
@@ -73,17 +75,12 @@ func (s *ibPortsStore) readDevPortSnapshots(device string, port uint, since time
 	snapshots := make([]devPortSnapshot, 0)
 	for rows.Next() {
 		var ts int64
-		var state string
-		var totalLinkDowned uint64
-		if err := rows.Scan(&ts, &state, &totalLinkDowned); err != nil {
+		var snapshot devPortSnapshot
+		if err := rows.Scan(&ts, &snapshot.state, &snapshot.totalLinkDowned, &snapshot.linkDownedUnavailable); err != nil {
 			return nil, err
 		}
 
-		snapshot := devPortSnapshot{
-			ts:              time.Unix(ts, 0).UTC(),
-			state:           state,
-			totalLinkDowned: totalLinkDowned,
-		}
+		snapshot.ts = time.Unix(ts, 0).UTC()
 		snapshots = append(snapshots, snapshot)
 	}
 	if err = rows.Err(); err != nil {

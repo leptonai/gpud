@@ -134,7 +134,7 @@ func TestRecoveryNeverDiagnosesHardwareFromRepeatedGuidance(t *testing.T) {
 	for _, to := range []string{"0x1 (PF FLR)", "0x4 (Drain and Reset)", "0x2 (OS Reboot)", "0x6 (Bus Reset)", "0x7 (System Reboot)"} {
 		events = append(eventstore.Events{recoveryEvent(t, "0000:01:00", to), {Name: "reboot"}}, events...)
 	}
-	state := evolveHealthyStateWithThresholds(events, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}})
+	state := evolveHealthyStateWithThresholds(events, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}}, false)
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
 	require.NotNil(t, state.SuggestedActions)
 	assert.Equal(t, apiv1.RepairActionTypeRebootSystem, state.SuggestedActions.RepairActions[0])

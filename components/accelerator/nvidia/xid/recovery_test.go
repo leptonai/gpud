@@ -145,7 +145,7 @@ func TestRecoveryRebootCycles(t *testing.T) {
 	assert.Equal(t, apiv1.RepairActionTypeRebootSystem, state.SuggestedActions.RepairActions[0])
 	state = evolveHealthyState(eventstore.Events{a, r, r, a}, nil, 2)
 	assert.Equal(t, apiv1.RepairActionTypeRebootSystem, state.SuggestedActions.RepairActions[0])
-	state = evolveHealthyStateWithThresholds(eventstore.Events{a, r, a}, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}})
+	state = evolveHealthyStateWithThresholds(eventstore.Events{a, r, a}, nil, 2, Thresholds{Overrides: map[int]ThresholdOverride{154: {RebootThreshold: 1}}}, false)
 	assert.Equal(t, apiv1.RepairActionTypeRebootSystem, state.SuggestedActions.RepairActions[0], "XID 154 does not diagnose hardware failure, even with a threshold override")
 }
 
