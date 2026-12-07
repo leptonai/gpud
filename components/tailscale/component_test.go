@@ -147,9 +147,11 @@ func TestTailscalePeriodicRecheck(t *testing.T) {
 		defer ticker.Stop()
 		ticks := make(chan time.Time, 1)
 		ticker.C = ticks
-		mockey.Mock(time.NewTicker).To(func(_ time.Duration) *time.Ticker {
-			return ticker
-		}).Build()
+		// Keep the polling assertion on its own real ticker.
+		mockey.Mock(time.NewTicker).
+			When(func(period time.Duration) bool { return period == time.Minute }).
+			Return(ticker).
+			Build()
 
 		c := mockComponent(context.Background(), false, true, nil)
 		defer func() { assert.NoError(t, c.Close()) }()

@@ -910,9 +910,11 @@ func TestPCIStartEventGating(t *testing.T) {
 	mockey.PatchConvey("background checks respect latest event", t, func() {
 		fastTicker := time.NewTicker(time.Millisecond)
 		defer fastTicker.Stop()
-		mockey.Mock(time.NewTicker).To(func(_ time.Duration) *time.Ticker {
-			return fastTicker
-		}).Build()
+		// Keep the polling assertion on its own real ticker.
+		mockey.Mock(time.NewTicker).
+			When(func(period time.Duration) bool { return period == time.Minute }).
+			Return(fastTicker).
+			Build()
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
