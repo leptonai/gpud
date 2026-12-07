@@ -711,14 +711,20 @@ sudo rm /etc/systemd/system/gpud.service
 			},
 		},
 		{
-			Name:    "scan",
-			Aliases: []string{"check", "s"},
-			Usage:   "quick scans the host for any major issues",
-			Action:  cmdscan.CreateCommand(),
+			Name:         "scan",
+			Aliases:      []string{"check", "s"},
+			Usage:        "quick scans the host for any major issues",
+			Action:       cmdscan.CreateCommand(),
+			OnUsageError: cmdscan.OnUsageError,
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:  "log-level,l",
 					Usage: "set the logging level [debug, info, warn, error, fatal, panic, dpanic]",
+				},
+				&cli.StringFlag{
+					Name:  "output-format",
+					Usage: "set the output format [plain, json]",
+					Value: gpudcommon.OutputFormatPlain,
 				},
 
 				&cli.DurationFlag{

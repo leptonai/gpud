@@ -2,24 +2,70 @@ package scan
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
+	"slices"
 	"time"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/components"
 	nvidiainfiniband "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband"
+	nvidiaprocesses "github.com/leptonai/gpud/components/accelerator/nvidia/processes"
 	"github.com/leptonai/gpud/components/all"
 	nvidiacommon "github.com/leptonai/gpud/pkg/config/common"
 	pkgfirmware "github.com/leptonai/gpud/pkg/firmware"
 	"github.com/leptonai/gpud/pkg/log"
 	pkgmachineinfo "github.com/leptonai/gpud/pkg/machine-info"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
+	"github.com/leptonai/gpud/pkg/providers"
 )
 
 var getProvider = pkgmachineinfo.GetProviderWithContext
+
+type jsonScanComponent struct {
+	Component string                `json:"component"`
+	Health    apiv1.HealthStateType `json:"health"`
+	Summary   string                `json:"summary"`
+	States    apiv1.HealthStates    `json:"states"`
+}
+
+type jsonScanReport struct {
+	MachineInfo *apiv1.MachineInfo  `json:"machine_info"`
+	Provider    *providers.Info     `json:"provider,omitempty"`
+	Components  []jsonScanComponent `json:"components"`
+}
+
+func toJSONScanComponent(result components.CheckResult) jsonScanComponent {
+	component := result.ComponentName()
+	states := result.HealthStates()
+	if component == nvidiaprocesses.Name {
+		// The process diagnostic payload includes workload arguments and
+		// environment values. Keep them out of exported health reports.
+		states = slices.Clone(states)
+		for i := range states {
+			states[i].ExtraInfo = nil
+		}
+	}
+	if states == nil {
+		states = apiv1.HealthStates{}
+	}
+	return jsonScanComponent{
+		Component: component,
+		Health:    result.HealthStateType(),
+		Summary:   result.Summary(),
+		States:    states,
+	}
+}
+
+func writeJSONScanReport(w io.Writer, report jsonScanReport) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(report)
+}
 
 func printSummary(result components.CheckResult) {
 	header := cmdcommon.CheckMark
@@ -49,7 +95,9 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 		return err
 	}
 
-	fmt.Printf("\n\n%s scanning the host (GOOS %s)\n\n", cmdcommon.InProgress, runtime.GOOS)
+	if op.jsonWriter == nil {
+		fmt.Printf("\n\n%s scanning the host (GOOS %s)\n\n", cmdcommon.InProgress, runtime.GOOS)
+	}
 
 	var nvmlInstance nvidianvml.Instance
 	var err error
@@ -81,11 +129,13 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\n%s machine info\n", cmdcommon.CheckMark)
-	mi.RenderTable(os.Stdout)
+	if op.jsonWriter == nil {
+		fmt.Printf("\n%s machine info\n", cmdcommon.CheckMark)
+		mi.RenderTable(os.Stdout)
+	}
 
 	providerInfo := getProvider(ctx, "")
-	if providerInfo != nil {
+	if providerInfo != nil && op.jsonWriter == nil {
 		fmt.Printf("\n%s provider info\n", cmdcommon.CheckMark)
 		providerInfo.RenderTable(os.Stdout)
 	}
@@ -121,6 +171,11 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 		FailureInjector: op.failureInjector,
 	}
 
+	report := jsonScanReport{
+		MachineInfo: mi,
+		Provider:    providerInfo,
+		Components:  make([]jsonScanComponent, 0),
+	}
 	for _, c := range all.All() {
 		c, err := c.InitFunc(gpudInstance)
 		if err != nil {
@@ -129,7 +184,16 @@ func Scan(ctx context.Context, opts ...OpOption) error {
 		if !c.IsSupported() {
 			continue
 		}
-		printSummary(c.Check())
+		result := c.Check()
+		if op.jsonWriter != nil {
+			report.Components = append(report.Components, toJSONScanComponent(result))
+		} else {
+			printSummary(result)
+		}
+	}
+
+	if op.jsonWriter != nil {
+		return writeJSONScanReport(op.jsonWriter, report)
 	}
 
 	fmt.Printf("\n\n%s scan complete\n\n", cmdcommon.CheckMark)

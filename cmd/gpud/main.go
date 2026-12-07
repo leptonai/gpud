@@ -23,6 +23,7 @@ import (
 	cmdcommon "github.com/leptonai/gpud/cmd/common"
 	"github.com/leptonai/gpud/cmd/gpud/command"
 	gpudcommon "github.com/leptonai/gpud/cmd/gpud/common"
+	cmdscan "github.com/leptonai/gpud/cmd/gpud/scan"
 )
 
 func main() {
@@ -31,10 +32,16 @@ func main() {
 
 func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	app := command.App()
+	app.Writer = stdout
+	app.ErrWriter = stderr
 	if err := app.Run(args); err != nil {
 		if jsonErr, ok := gpudcommon.AsJSONCommandError(err); ok {
 			if writeErr := gpudcommon.WriteJSONToWriter(stdout, jsonErr.Response()); writeErr != nil {
-				_, _ = fmt.Fprintf(stderr, "%s %s\n", cmdcommon.WarningSign, writeErr)
+				// Scan callers may combine both streams for JSON decoding.
+				if jsonErr.Code() != cmdscan.ErrorCode {
+					_, _ = fmt.Fprintf(stderr, "%s %s\n", cmdcommon.WarningSign, writeErr)
+				}
+				return 1
 			}
 			return jsonErr.ExitStatus()
 		}

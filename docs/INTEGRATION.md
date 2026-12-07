@@ -30,6 +30,29 @@ Following defines the response types for the GPUd APIs above:
 Or use the [`client/v1`](http://pkg.go.dev/github.com/leptonai/gpud/client/v1)
 library to interact with GPUd in Go.
 
+## One-shot scan JSON output
+
+Use `gpud scan --output-format json` to run health checks once and return
+machine-readable results without starting the GPUd daemon:
+
+```bash
+gpud scan --output-format json > scan.json
+jq '.components[] | select(.health != "Healthy")' scan.json
+```
+
+Bare `gpud scan` prints the human-readable report. With `--output-format json`,
+the command writes one object to stdout and keeps stderr empty, including when
+`--log-level debug` is set. The object contains `machine_info`, optional `provider`, and a `components`
+array. Each supported component includes its name, health, summary, and
+structured `states` (including errors and suggested actions when present).
+Scan JSON omits the GPU process diagnostic payload because workload command lines
+can contain credentials.
+
+The JSON result represents a one-shot check, not cached daemon state.
+A scan that successfully completes can still contain `Unhealthy` or `Degraded`
+components; process exit code 0 indicates successful collection, not overall
+host health. Failed commands emit the standard JSON error object in JSON mode.
+
 ## CPU topology
 
 `gpud machine-info` and `/machine-info` report CPU topology in `cpuInfo`.

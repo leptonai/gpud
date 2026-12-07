@@ -43,6 +43,7 @@ type hostState struct {
 }
 
 func snapshotHostState() hostState {
+	ensureHostInfo()
 	return hostState{
 		hostID:              currentHostID,
 		arch:                currentArch,

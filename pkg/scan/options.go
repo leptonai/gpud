@@ -1,6 +1,9 @@
 package scan
 
 import (
+	"io"
+	"os"
+
 	"github.com/leptonai/gpud/components"
 	infinibandclass "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/class"
 	infinibandtypes "github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
@@ -10,6 +13,7 @@ type Op struct {
 	infinibandClassRootDir       string
 	infinibandExpectedPortStates *infinibandtypes.ExpectedPortStates
 	debug                        bool
+	jsonWriter                   io.Writer
 	failureInjector              *components.FailureInjector
 }
 
@@ -45,6 +49,21 @@ func WithInfinibandClassRootDir(p string) OpOption {
 func WithFailureInjector(injector *components.FailureInjector) OpOption {
 	return func(op *Op) {
 		op.failureInjector = injector
+	}
+}
+
+// WithJSONOutput selects JSON output on standard output when enabled.
+func WithJSONOutput(enabled bool) OpOption {
+	if enabled {
+		return WithJSONWriter(os.Stdout)
+	}
+	return WithJSONWriter(nil)
+}
+
+// WithJSONWriter writes the JSON scan report to w. A nil writer selects plain output.
+func WithJSONWriter(w io.Writer) OpOption {
+	return func(op *Op) {
+		op.jsonWriter = w
 	}
 }
 

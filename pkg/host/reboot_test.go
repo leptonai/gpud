@@ -18,7 +18,7 @@ func TestRunReboot(t *testing.T) {
 }
 
 func TestBootTime(t *testing.T) {
-	original := currentBootTimeUnixSeconds
+	original := BootTimeUnixSeconds()
 	defer func() { currentBootTimeUnixSeconds = original }()
 
 	currentBootTimeUnixSeconds = 0
