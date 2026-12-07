@@ -50,6 +50,24 @@ func newCLIContext(t *testing.T, args []string) *cli.Context {
 	return cli.NewContext(app, flags, nil)
 }
 
+func TestCommand_ConsumeEnrollmentTokenError(t *testing.T) {
+	mockey.PatchConvey("consume enrollment token error", t, func() {
+		tokenErr := errors.New("failed to consume enrollment token")
+		mockey.Mock(common.ConsumeEnrollmentToken).To(func(*cli.Context) (string, error) {
+			return "", tokenErr
+		}).Build()
+		resolveCalled := false
+		mockey.Mock(common.ResolveDataDir).To(func(*cli.Context) (string, error) {
+			resolveCalled = true
+			return "", nil
+		}).Build()
+
+		err := Command(newCLIContext(t, nil))
+		require.ErrorIs(t, err, tokenErr)
+		assert.False(t, resolveCalled, "data directory must not be resolved after token consumption fails")
+	})
+}
+
 // TestCommand_ResolveDataDirError tests the command when ResolveDataDir fails.
 func TestCommand_ResolveDataDirError(t *testing.T) {
 	mockey.PatchConvey("resolve data dir error", t, func() {

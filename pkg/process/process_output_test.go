@@ -152,6 +152,8 @@ func TestOutputStartFailureClosesDescriptors(t *testing.T) {
 			_, err := f.Stat()
 			require.ErrorIs(t, err, os.ErrClosed)
 		}
+		require.EqualError(t, p.Start(context.Background()), "process already started")
+		require.False(t, p.Started())
 	})
 }
 

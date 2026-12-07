@@ -4,13 +4,106 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+
+	"github.com/leptonai/gpud/pkg/log"
 )
+
+func TestWatcher_EmptyReadThenMalformedMessage(t *testing.T) {
+	// This test replaces the global logger to inspect warnings. Isolate it from
+	// background syncer goroutines started by other tests in this package.
+	const childEnv = "GPUD_TEST_KMSG_MALFORMED_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestWatcher_EmptyReadThenMalformedMessage$")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "isolated test failed:\n%s", output)
+		return
+	}
+	mockey.PatchConvey("watcher continues after an empty read and logs a malformed message", t, func() {
+		tmp, err := os.CreateTemp(t.TempDir(), "kmsg")
+		require.NoError(t, err)
+		defer func() { require.NoError(t, tmp.Close()) }()
+
+		logPath := filepath.Join(t.TempDir(), "watcher.log")
+		config := log.DefaultLoggerConfig()
+		config.OutputPaths = []string{logPath}
+		originalLogger := log.Logger
+		log.Logger = log.CreateLoggerWithConfig(config)
+		defer func() { log.Logger = originalLogger }()
+
+		var calls int32
+		mockey.Mock((*os.File).Read).To(func(f *os.File, p []byte) (int, error) {
+			switch atomic.AddInt32(&calls, 1) {
+			case 1:
+				return 0, nil
+			case 2:
+				line := []byte("6,1,100,-;hello")
+				copy(p, line)
+				return len(line), nil
+			default:
+				line := []byte("bad line")
+				copy(p, line)
+				return len(line), nil
+			}
+		}).Build()
+
+		bootTime := time.Unix(0, 0)
+		w := &watcher{kmsgFile: tmp, bootTime: bootTime}
+		ch, err := w.Watch()
+		require.NoError(t, err)
+		require.NotNil(t, ch)
+
+		var messages []Message
+		select {
+		case msg, ok := <-ch:
+			require.True(t, ok)
+			messages = append(messages, msg)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for watcher message")
+		}
+		select {
+		case msg, ok := <-ch:
+			if ok {
+				messages = append(messages, msg)
+			}
+			require.False(t, ok, "watcher channel should close after malformed input")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for watcher channel to close")
+		}
+		require.Len(t, messages, 1)
+		require.Equal(t, 6, messages[0].Priority)
+		require.Equal(t, 1, messages[0].SequenceNumber)
+		require.True(t, messages[0].Timestamp.Time.Equal(bootTime.Add(100*time.Microsecond)))
+		require.Equal(t, "hello", messages[0].Message)
+		require.Equal(t, int32(3), atomic.LoadInt32(&calls))
+
+		// Read via syscall because the test patches (*os.File).Read globally.
+		require.Eventually(t, func() bool {
+			f, err := os.Open(logPath)
+			if err != nil {
+				return false
+			}
+			buf := make([]byte, 8192)
+			n, err := syscall.Read(int(f.Fd()), buf)
+			if closeErr := f.Close(); err != nil || closeErr != nil {
+				return false
+			}
+			entry := string(buf[:n])
+			return strings.Contains(entry, "kmsg watcher error") && strings.Contains(entry, "malformed kmsg message")
+		}, 5*time.Second, 10*time.Millisecond)
+		require.NoError(t, log.Logger.Desugar().Sync())
+	})
+}
 
 func TestReadFollow_FileClosed_WithMockey(t *testing.T) {
 	mockey.PatchConvey("readFollow returns nil on closed file", t, func() {

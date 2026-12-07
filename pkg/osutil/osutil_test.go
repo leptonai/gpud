@@ -3,6 +3,8 @@ package osutil
 import (
 	"os"
 	"testing"
+
+	"github.com/bytedance/mockey"
 )
 
 func TestRequireRoot(t *testing.T) {
@@ -19,4 +21,14 @@ func TestRequireRoot(t *testing.T) {
 	if err.Error() != "this command needs to be run as root" {
 		t.Errorf("Unexpected error message: %v", err)
 	}
+}
+
+func TestRequireRootEffectiveUIDZero(t *testing.T) {
+	mockey.PatchConvey("effective UID zero", t, func() {
+		mockey.Mock(os.Geteuid).To(func() int { return 0 }).Build()
+
+		if err := RequireRoot(); err != nil {
+			t.Errorf("RequireRoot() = %v, want nil", err)
+		}
+	})
 }

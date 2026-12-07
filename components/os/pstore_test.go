@@ -3,19 +3,173 @@ package os
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/kmsg"
+	"github.com/leptonai/gpud/pkg/pstore"
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
+
+type pstoreImportFake struct {
+	failAt string
+	err    error
+	ctx    context.Context
+	calls  []string
+}
+
+func (f *pstoreImportFake) Scan(ctx context.Context, _ func(string) (string, string)) error {
+	f.ctx = ctx
+	f.calls = append(f.calls, "scan")
+	if f.failAt == "scan" {
+		return f.err
+	}
+	return nil
+}
+
+func (f *pstoreImportFake) Get(_ context.Context, _ time.Time) ([]pstore.History, error) {
+	f.calls = append(f.calls, "get")
+	if f.failAt == "get" {
+		return nil, f.err
+	}
+	return []pstore.History{{Timestamp: 1700000000, EventName: "kernel_panic", Message: "panic"}}, nil
+}
+
+type pstoreImportBucket struct {
+	mockBucket
+	store  *pstoreImportFake
+	events []eventstore.Event
+}
+
+func (b *pstoreImportBucket) Find(_ context.Context, ev eventstore.Event) (*eventstore.Event, error) {
+	b.store.calls = append(b.store.calls, "find")
+	b.events = append(b.events, ev)
+	if b.store.failAt == "find" {
+		return nil, b.store.err
+	}
+	return nil, nil
+}
+
+func (b *pstoreImportBucket) Insert(_ context.Context, ev eventstore.Event) error {
+	b.store.calls = append(b.store.calls, "insert")
+	b.events = append(b.events, ev)
+	if b.store.failAt == "insert" {
+		return b.store.err
+	}
+	return nil
+}
+
+func TestNewComponent_PstoreImportErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		wantCalls []string
+	}{
+		{name: "scan", wantCalls: []string{"scan"}},
+		{name: "get", wantCalls: []string{"scan", "get"}},
+		{name: "find", wantCalls: []string{"scan", "get", "find"}},
+		{name: "insert", wantCalls: []string{"scan", "get", "find", "insert"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchConvey("propagate pstore import failure", t, func() {
+				wantErr := errors.New("pstore import failed")
+				store := &pstoreImportFake{failAt: tt.name, err: wantErr}
+				bucket := &pstoreImportBucket{store: store}
+				mockey.Mock(kmsg.NewSyncer).To(func(context.Context, kmsg.MatchFunc, eventstore.Bucket, ...kmsg.OpOption) (*kmsg.Syncer, error) {
+					return nil, nil
+				}).Build()
+				mockey.Mock(pstore.New).To(func(string, *sql.DB, *sql.DB, string, time.Duration) (pstore.Store, error) {
+					return store, nil
+				}).Build()
+
+				comp, err := newComponent(&components.GPUdInstance{
+					RootCtx:    context.Background(),
+					EventStore: &mockEventStore{bucket: bucket},
+				}, t.TempDir())
+
+				assert.Nil(t, comp)
+				assert.ErrorIs(t, err, wantErr)
+				require.NotNil(t, store.ctx)
+				assert.ErrorIs(t, store.ctx.Err(), context.Canceled)
+				assert.Equal(t, tt.wantCalls, store.calls)
+				wantEvent := eventstore.Event{
+					Component: Name,
+					Time:      time.Unix(1700000000, 0),
+					Name:      "kernel_panic",
+					Type:      string(apiv1.EventTypeWarning),
+					Message:   "panic",
+				}
+				switch tt.name {
+				case "find":
+					assert.Equal(t, []eventstore.Event{wantEvent}, bucket.events)
+				case "insert":
+					assert.Equal(t, []eventstore.Event{wantEvent, wantEvent}, bucket.events)
+				default:
+					assert.Empty(t, bucket.events)
+				}
+			})
+		})
+	}
+}
+
+func TestNewComponent_KmsgSyncerInitializationError(t *testing.T) {
+	mockey.PatchConvey("kmsg initialization error cancels the component context", t, func() {
+		wantErr := errors.New("kmsg initialization failed")
+		bucket := &mockBucket{}
+		var capturedCtx context.Context
+		var capturedBucket eventstore.Bucket
+		mockey.Mock(os.Geteuid).Return(0).Build()
+		mockey.Mock(kmsg.NewSyncer).To(func(ctx context.Context, _ kmsg.MatchFunc, gotBucket eventstore.Bucket, _ ...kmsg.OpOption) (*kmsg.Syncer, error) {
+			capturedCtx = ctx
+			capturedBucket = gotBucket
+			return nil, wantErr
+		}).Build()
+
+		comp, err := newComponent(&components.GPUdInstance{
+			RootCtx:    context.Background(),
+			EventStore: &mockEventStore{bucket: bucket},
+		}, t.TempDir())
+
+		assert.Nil(t, comp)
+		assert.ErrorIs(t, err, wantErr)
+		require.NotNil(t, capturedCtx, "kmsg.NewSyncer must be called")
+		assert.Same(t, bucket, capturedBucket)
+		assert.ErrorIs(t, capturedCtx.Err(), context.Canceled)
+	})
+}
+
+func TestNewComponent_PstoreInitializationClosedDB(t *testing.T) {
+	mockey.PatchConvey("pstore initialization propagates a closed database error", t, func() {
+		mockey.Mock(kmsg.NewSyncer).To(func(context.Context, kmsg.MatchFunc, eventstore.Bucket, ...kmsg.OpOption) (*kmsg.Syncer, error) {
+			return nil, nil
+		}).Build()
+
+		dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+		require.NoError(t, dbRW.Close())
+
+		comp, err := newComponent(&components.GPUdInstance{
+			RootCtx:    context.Background(),
+			DBRW:       dbRW,
+			DBRO:       dbRO,
+			EventStore: &mockEventStore{bucket: &mockBucket{}},
+		}, t.TempDir())
+		assert.Nil(t, comp)
+		require.Error(t, err)
+		assert.ErrorContains(t, err, "sql: database is closed")
+	})
+}
 
 func TestNewComponent_PstoreInitialization(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

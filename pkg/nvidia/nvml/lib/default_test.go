@@ -5,9 +5,44 @@ import (
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNewInitErrors(t *testing.T) {
+	t.Setenv(EnvMockAllSuccess, "")
+	t.Setenv(EnvInjectRemapedRowsPending, "")
+	t.Setenv(EnvInjectClockEventsHwSlowdown, "")
+
+	tests := []struct {
+		name        string
+		initReturn  nvml.Return
+		errorString string
+		wantMissing bool
+		wantError   string
+	}{
+		{name: "library not found", initReturn: nvml.ERROR_LIBRARY_NOT_FOUND, wantMissing: true},
+		{name: "driver not loaded", initReturn: nvml.ERROR_DRIVER_NOT_LOADED, errorString: "Driver Not Loaded", wantMissing: true},
+		{name: "other error", initReturn: nvml.ERROR_NO_PERMISSION, errorString: "permission denied", wantError: "failed to initialize NVML: permission denied"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			originalErrorString := nvml.ErrorString
+			t.Cleanup(func() { nvml.ErrorString = originalErrorString })
+			nvml.ErrorString = func(nvml.Return) string { return tt.errorString }
+
+			lib, err := New(WithNVML(&mock.Interface{}), WithInitReturn(tt.initReturn))
+			assert.Nil(t, lib)
+			if tt.wantMissing {
+				assert.Equal(t, ErrNVMLNotFound, err)
+			} else {
+				assert.EqualError(t, err, tt.wantError)
+			}
+		})
+	}
+}
 
 // TestNewDefaultNoEnvVars tests the NewDefault function when no environment variables are set
 func TestNewDefaultNoEnvVars(t *testing.T) {

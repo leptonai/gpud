@@ -23,18 +23,49 @@ type stubProcess struct {
 	stdout   io.Reader
 	stderr   io.Reader
 	startErr error
+	closeErr error
 }
 
 func (s *stubProcess) Start(context.Context) error                                   { s.started = true; return s.startErr }
 func (s *stubProcess) Started() bool                                                 { return s.started }
 func (s *stubProcess) StartAndWaitForCombinedOutput(context.Context) ([]byte, error) { return nil, nil }
-func (s *stubProcess) Close(context.Context) error                                   { s.closed = true; return nil }
+func (s *stubProcess) Close(context.Context) error                                   { s.closed = true; return s.closeErr }
 func (s *stubProcess) Closed() bool                                                  { return s.closed }
 func (s *stubProcess) Wait() <-chan error                                            { ch := make(chan error); close(ch); return ch }
 func (s *stubProcess) PID() int32                                                    { return 0 }
 func (s *stubProcess) ExitCode() int32                                               { return 0 }
 func (s *stubProcess) StdoutReader() io.Reader                                       { return s.stdout }
 func (s *stubProcess) StderrReader() io.Reader                                       { return s.stderr }
+
+func TestCheckLsmodPeermemModule_ProcessLifecycleAndFiltering(t *testing.T) {
+	t.Run("start failure", func(t *testing.T) {
+		startErr := errors.New("start failed")
+		proc := &stubProcess{startErr: startErr}
+		out, err := checkLsmodPeermemModule(context.Background(), func() int { return 0 },
+			func(...process.OpOption) (process.Process, error) { return proc, nil })
+
+		assert.Same(t, startErr, err)
+		assert.Nil(t, out)
+		assert.True(t, proc.started)
+		assert.False(t, proc.closed)
+	})
+
+	t.Run("filtered output and close failure", func(t *testing.T) {
+		proc := &stubProcess{
+			stdout:   bytes.NewBufferString("  \t\nother_module 123 0\n  ib_core 434176 9 rdma_cm,nvidia_peermem  \n"),
+			stderr:   bytes.NewBufferString(""),
+			closeErr: errors.New("close failed"),
+		}
+		out, err := checkLsmodPeermemModule(context.Background(), func() int { return 0 },
+			func(...process.OpOption) (process.Process, error) { return proc, nil })
+
+		require.NoError(t, err)
+		require.NotNil(t, out)
+		assert.Equal(t, "ib_core 434176 9 rdma_cm,nvidia_peermem", out.Raw)
+		assert.True(t, out.IbcoreUsingPeermemModule)
+		assert.True(t, proc.closed)
+	})
+}
 
 func TestCheckLsmodPeermemModule_ReadErrorWithMockey(t *testing.T) {
 	mockey.PatchConvey("CheckLsmodPeermemModule read error", t, func() {

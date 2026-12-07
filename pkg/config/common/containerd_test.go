@@ -20,6 +20,15 @@ func TestContainerdConfig(t *testing.T) {
 	for _, endpoint := range []string{"tcp://localhost:1234", "unix://host/socket", "unix:relative", "unix:///", "unix:///socket?query", "unix:///socket#fragment", "unix:///foo%2fbar", "unix:/socket"} {
 		t.Run(endpoint, func(t *testing.T) { require.Error(t, (ContainerdConfig{Endpoint: endpoint}).Validate()) })
 	}
+	t.Run("malformed endpoint escape", func(t *testing.T) {
+		cfg := ContainerdConfig{Endpoint: "unix:///run/containerd/%zz.sock"}
+		path, err := cfg.SocketPath()
+		require.Empty(t, path)
+		require.ErrorContains(t, err, "invalid containerd endpoint")
+		require.ErrorContains(t, err, "invalid URL escape")
+		err = cfg.Validate()
+		require.ErrorContains(t, err, "invalid containerd endpoint")
+	})
 	require.Error(t, (ContainerdConfig{ConfigPath: "relative.toml"}).Validate())
 	require.Error(t, (ContainerdConfig{ServiceName: "--help"}).Validate())
 	require.Error(t, (ContainerdConfig{ServiceName: "rke2-agent; exit 0"}).Validate())

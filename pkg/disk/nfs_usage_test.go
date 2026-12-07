@@ -133,6 +133,47 @@ func TestNFSUsageDefaultProbe(t *testing.T) {
 	require.True(t, parts[0].StatTimedOut)
 }
 
+func TestNFSUsageCollectorCommandResults(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        string
+		wantMounted bool
+		wantUsage   *Usage
+		wantError   string
+	}{
+		{
+			name: "success",
+			body: `
+[ "$#" -eq 5 ] && [ "$1 $2 $3 $4 $5" = '-T -B1 -P -- /nfs' ] || exit 9
+printf '%s\n' 'server:/export nfs4 100 40 60 40% /nfs'
+`,
+			wantMounted: true,
+			wantUsage:   &Usage{TotalBytes: 100, UsedBytes: 40, FreeBytes: 60},
+		},
+		{
+			name:      "command failure",
+			body:      "exit 7",
+			wantError: "failed to read df output",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			command := diskCommandFixture(t, tt.body)
+			c := &NFSUsageCollector{}
+			parts := c.Collect(t.Context(), Partitions{{MountPoint: "/nfs", Device: "server:/export", Fstype: "nfs4"}}, command)
+			require.Len(t, parts, 1)
+			require.Equal(t, tt.wantMounted, parts[0].Mounted)
+			require.Equal(t, tt.wantUsage, parts[0].Usage)
+			require.False(t, parts[0].StatTimedOut)
+			if tt.wantError == "" {
+				require.Empty(t, parts[0].StatError)
+			} else {
+				require.Contains(t, parts[0].StatError, tt.wantError)
+			}
+		})
+	}
+}
+
 func TestNFSUsageCommandRejectsReplacementFilesystem(t *testing.T) {
 	part := Partition{MountPoint: "/nfs", Device: "server:/export", Fstype: "nfs4"}
 	for _, row := range []string{

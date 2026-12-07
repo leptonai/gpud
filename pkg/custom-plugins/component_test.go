@@ -11,12 +11,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
+	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 )
 
 func TestNewInitFunc(t *testing.T) {
@@ -50,6 +52,28 @@ func TestNewInitFunc(t *testing.T) {
 
 	// Verify the component has the correct name
 	assert.Equal(t, ConvertToComponentName(spec.PluginName), comp.Name())
+}
+
+func TestNewInitFunc_MetricsRegistrationError(t *testing.T) {
+	spec := &Spec{PluginName: "init-metrics-registration-conflict"}
+	componentName := spec.ComponentName()
+	collector := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Subsystem: pkgmetrics.NormalizeComponentNameToMetricSubsystem(componentName),
+		Name:      "health_state_healthy",
+		Help:      "last known healthy state of the component (set to 1 if healthy)",
+	}, []string{pkgmetrics.MetricComponentLabelKey}).MustCurryWith(prometheus.Labels{
+		pkgmetrics.MetricComponentLabelKey: componentName,
+	})
+	registerer := pkgmetrics.DefaultRegisterer()
+	require.NoError(t, registerer.Register(collector))
+	t.Cleanup(func() { registerer.Unregister(collector) })
+
+	initFunc := spec.NewInitFunc()
+	require.NotNil(t, initFunc)
+	comp, err := initFunc(&components.GPUdInstance{RootCtx: context.Background()})
+	assert.Nil(t, comp)
+	var alreadyRegistered prometheus.AlreadyRegisteredError
+	assert.True(t, errors.As(err, &alreadyRegistered), "expected AlreadyRegisteredError, got %v", err)
 }
 
 func TestComponent_Name(t *testing.T) {
@@ -604,6 +628,48 @@ func TestComponent_Start_NormalInterval(t *testing.T) {
 
 	// Cancel to stop the ticker goroutine
 	cancel()
+}
+
+func TestComponent_Start_PeriodicInterval(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	c := &component{
+		ctx: ctx,
+		spec: &Spec{
+			PluginName: "test-plugin-periodic-interval",
+			Interval:   metav1.Duration{Duration: time.Second},
+		},
+	}
+
+	require.NoError(t, c.Start())
+
+	deadline := time.Now().Add(3 * time.Second)
+	var firstCheck time.Time
+	for time.Now().Before(deadline) {
+		c.lastMu.RLock()
+		if c.lastCheckResult != nil {
+			firstCheck = c.lastCheckResult.ts
+		}
+		c.lastMu.RUnlock()
+		if !firstCheck.IsZero() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.False(t, firstCheck.IsZero(), "initial check did not complete before the deadline")
+
+	var subsequentCheck bool
+	for time.Now().Before(deadline) {
+		c.lastMu.RLock()
+		subsequentCheck = c.lastCheckResult != nil && c.lastCheckResult.ts.After(firstCheck)
+		c.lastMu.RUnlock()
+		if subsequentCheck {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	assert.True(t, subsequentCheck, "periodic ticker did not trigger a subsequent check before the deadline")
 }
 
 // TestComponent_DryRun tests the behavior with DryRun enabled

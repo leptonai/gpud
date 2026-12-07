@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -12,6 +14,79 @@ import (
 
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
+
+type snapshotErrorConnector struct {
+	queryErr error
+	rowsErr  error
+}
+
+func (c *snapshotErrorConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c *snapshotErrorConnector) Driver() driver.Driver                        { return snapshotErrorDriver{} }
+func (c *snapshotErrorConnector) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare not supported")
+}
+func (c *snapshotErrorConnector) Close() error { return nil }
+func (c *snapshotErrorConnector) Begin() (driver.Tx, error) {
+	return nil, errors.New("begin not supported")
+}
+func (c *snapshotErrorConnector) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	if c.queryErr != nil {
+		return nil, c.queryErr
+	}
+	return &snapshotErrorRows{err: c.rowsErr}, nil
+}
+
+type snapshotErrorDriver struct{}
+
+func (snapshotErrorDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("use connector")
+}
+
+type snapshotErrorRows struct {
+	err     error
+	readRow bool
+}
+
+func (*snapshotErrorRows) Columns() []string {
+	return []string{"timestamp", "state", "total_link_downed"}
+}
+func (*snapshotErrorRows) Close() error { return nil }
+func (r *snapshotErrorRows) Next(dest []driver.Value) error {
+	if r.readRow {
+		return r.err
+	}
+	r.readRow = true
+	dest[0], dest[1], dest[2] = int64(1700000000), "active", int64(5)
+	return nil
+}
+
+func TestReadDevPortSnapshotsDriverErrors(t *testing.T) {
+	iterationErr := errors.New("snapshot iteration failed")
+	tests := []struct {
+		name     string
+		queryErr error
+		rowsErr  error
+		wantErr  error
+	}{
+		{name: "query returns no rows", queryErr: sql.ErrNoRows},
+		{name: "iteration fails after a row", rowsErr: iterationErr, wantErr: iterationErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := sql.OpenDB(&snapshotErrorConnector{queryErr: tt.queryErr, rowsErr: tt.rowsErr})
+			defer func() { assert.NoError(t, db.Close()) }()
+			store := &ibPortsStore{rootCtx: context.Background(), historyTable: "test_snapshots", dbRO: db}
+
+			snapshots, err := store.readDevPortSnapshots("mlx5_0", 1, time.Time{})
+			assert.Nil(t, snapshots)
+			if tt.wantErr == nil {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, tt.wantErr)
+			}
+		})
+	}
+}
 
 func TestReadDevPortSnapshots(t *testing.T) {
 	ctx := context.Background()

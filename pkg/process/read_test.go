@@ -1,6 +1,7 @@
 package process
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -459,4 +460,40 @@ func TestReadWithInitialBufferSize(t *testing.T) {
 
 	// Check if the line was captured correctly
 	require.Len(t, capturedLine, 8192)
+}
+
+func TestReadLargeBufferAndProcessAbort(t *testing.T) {
+	t.Run("initial buffer above scanner maximum reads long line", func(t *testing.T) {
+		line := strings.Repeat("a", bufio.MaxScanTokenSize+1)
+		p := &mockProcess{
+			stdoutReader: strings.NewReader(line),
+			waitCh:       make(chan error),
+			started:      true,
+		}
+
+		var capturedLine string
+		err := Read(context.Background(), p,
+			WithReadStdout(),
+			WithInitialBufferSize(bufio.MaxScanTokenSize+2),
+			WithProcessLine(func(got string) { capturedLine = got }),
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, line, capturedLine)
+	})
+
+	t.Run("process closes after scanned line", func(t *testing.T) {
+		p := &mockProcess{
+			stdoutReader: strings.NewReader("line\n"),
+			waitCh:       make(chan error),
+			started:      true,
+		}
+
+		err := Read(context.Background(), p,
+			WithReadStdout(),
+			WithProcessLine(func(string) { p.closed = true }),
+		)
+
+		require.EqualError(t, err, "process aborted")
+	})
 }

@@ -24,7 +24,15 @@ func TestSessionGossipIncludesRefreshedInstanceType(t *testing.T) {
 	mockey.PatchConvey("session gossip carries cached metadata and preserves collection errors", t, func() {
 		failure := errors.New("machine info unavailable")
 		fail := false
-		mockey.Mock(pkgmachineinfo.CreateGossipRequestWithContainerd).To(func(id string, _ nvidianvml.Instance, _ configcommon.ContainerdConfig) (*apiv1.GossipRequest, error) {
+		containerd := configcommon.ContainerdConfig{
+			Endpoint:          "unix:///run/k3s/containerd/containerd.sock",
+			ConfigPath:        "/etc/k3s/containerd.toml",
+			ServiceName:       "k3s-agent",
+			SystemctlCommands: "nsenter --target 1 --mount -- systemctl",
+		}
+		var capturedContainerd configcommon.ContainerdConfig
+		mockey.Mock(pkgmachineinfo.CreateGossipRequestWithContainerd).To(func(id string, _ nvidianvml.Instance, cfg configcommon.ContainerdConfig) (*apiv1.GossipRequest, error) {
+			capturedContainerd = cfg
 			if fail {
 				return nil, failure
 			}
@@ -36,12 +44,13 @@ func TestSessionGossipIncludesRefreshedInstanceType(t *testing.T) {
 			providersall.All = []providers.Detector{providers.NewIMDSWithRegion("aws",
 				func(context.Context) (string, error) { return "aws", nil }, nil, nil, nil, nil, nil,
 				providers.WithInstanceType(func(context.Context) (string, error) { return "p5.48xlarge", nil }))}
-			s, err := NewSession(t.Context(), "", "", "", WithDataDir(t.TempDir()), WithPipeInterval(time.Second), WithComponentsRegistry(components.NewRegistry(nil)))
+			s, err := NewSession(t.Context(), "", "", "", WithDataDir(t.TempDir()), WithPipeInterval(time.Second), WithComponentsRegistry(components.NewRegistry(nil)), WithContainerd(containerd))
 			require.NoError(t, err)
 			defer func() { s.Stop(); synctest.Wait() }()
 			synctest.Wait()
 			req, err := s.createGossipRequestFunc("machine", nil)
 			require.NoError(t, err)
+			assert.Equal(t, containerd, capturedContainerd)
 			assert.Equal(t, "machine", req.MachineID)
 			assert.Equal(t, "p5.48xlarge", req.ProviderInstanceType)
 			fail = true

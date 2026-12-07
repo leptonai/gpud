@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -25,6 +27,7 @@ import (
 	componentstemperature "github.com/leptonai/gpud/components/accelerator/nvidia/temperature"
 	componentsxid "github.com/leptonai/gpud/components/accelerator/nvidia/xid"
 	pkgcustomplugins "github.com/leptonai/gpud/pkg/custom-plugins"
+	pkdsystemd "github.com/leptonai/gpud/pkg/gpud-manager/systemd"
 	"github.com/leptonai/gpud/pkg/log"
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
@@ -33,6 +36,7 @@ import (
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	nvidiaproduct "github.com/leptonai/gpud/pkg/nvidia/product"
+	pkgsqlite "github.com/leptonai/gpud/pkg/sqlite"
 	"github.com/leptonai/gpud/pkg/systemd"
 	"github.com/leptonai/gpud/pkg/update"
 )
@@ -618,6 +622,55 @@ func TestMockeyProcessUpdate_NotSystemdManaged(t *testing.T) {
 	})
 }
 
+func TestMockeyProcessUpdate_SystemdEnvFileError(t *testing.T) {
+	mockey.PatchConvey("processUpdate stops when systemd environment file creation fails", t, func() {
+		var service string
+		mockey.Mock(systemd.IsActive).To(func(name string) (bool, error) {
+			service = name
+			return true, nil
+		}).Build()
+
+		envErr := errors.New("environment file creation failed")
+		var endpoint, dataDir string
+		var dbInMemory bool
+		var protocols []string
+		var envCalled bool
+		mockey.Mock(pkdsystemd.CreateDefaultEnvFile).To(func(ep, dir string, inMemory bool, protocol ...string) error {
+			envCalled = true
+			endpoint, dataDir, dbInMemory, protocols = ep, dir, inMemory, protocol
+			return envErr
+		}).Build()
+
+		var updateCalled bool
+		mockey.Mock(update.UpdateExecutable).To(func(string, string, bool) error {
+			updateCalled = true
+			return nil
+		}).Build()
+
+		s := &Session{
+			enableAutoUpdate:   true,
+			autoUpdateExitCode: -1,
+			epControlPlane:     "https://control.example",
+			dataDir:            "/tmp/gpud-test-data",
+			dbInMemory:         true,
+			protocol:           ProtocolV2,
+		}
+		resp := &Response{}
+		restartExitCode := 123
+		s.processUpdate(context.Background(), Request{UpdateVersion: "v2.0.0"}, resp, &restartExitCode)
+
+		assert.Equal(t, "gpud.service", service)
+		assert.True(t, envCalled)
+		assert.Equal(t, "https://control.example", endpoint)
+		assert.Equal(t, "/tmp/gpud-test-data", dataDir)
+		assert.True(t, dbInMemory)
+		assert.Equal(t, []string{"v2"}, protocols)
+		assert.Equal(t, envErr.Error(), resp.Error)
+		assert.False(t, updateCalled)
+		assert.Equal(t, 123, restartExitCode)
+	})
+}
+
 func TestMockeyProcessUpdate_UpdateExecutableError(t *testing.T) {
 	mockey.PatchConvey("processUpdate sets error when UpdateExecutable fails", t, func() {
 		mockey.Mock(systemd.IsActive).To(func(service string) (bool, error) {
@@ -667,6 +720,67 @@ func TestMockeyProcessUpdate_UpdateExecutableSuccess(t *testing.T) {
 
 		assert.Empty(t, resp.Error)
 		assert.Equal(t, 42, restartExitCode)
+	})
+}
+
+func TestMockeyServeCancelledUpdateRestart(t *testing.T) {
+	mockey.PatchConvey("successful update schedules restart after response", t, func() {
+		mockey.Mock(systemd.IsActive).To(func(string) (bool, error) {
+			return false, nil
+		}).Build()
+		var updatedVersion string
+		mockey.Mock(update.UpdateExecutable).To(func(version, _ string, _ bool) error {
+			updatedVersion = version
+			return nil
+		}).Build()
+		exits := make(chan int, 1)
+		mockey.Mock(os.Exit).To(func(code int) {
+			exits <- code
+		}).Build()
+
+		s, _, _, _, _, reader, writer := setupTestSession()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		s.ctx = ctx
+		s.enableAutoUpdate = true
+		s.autoUpdateExitCode = 42
+		s.machineID = "machine-a"
+		audit := &bootstrapAuditRecorder{}
+		s.auditLogger = audit
+
+		data, err := json.Marshal(Request{Method: "update", UpdateVersion: "v3.0.0"})
+		require.NoError(t, err)
+		reader <- Body{ReqID: "update-request", Data: data}
+		close(reader)
+		s.serve()
+
+		select {
+		case body := <-writer:
+			assert.Equal(t, "update-request", body.ReqID)
+			var response Response
+			assert.NoError(t, json.Unmarshal(body.Data, &response))
+			assert.Empty(t, response.Error)
+		default:
+			assert.Fail(t, "expected update response before restart")
+		}
+		assert.Equal(t, "v3.0.0", updatedVersion)
+		cancel()
+		select {
+		case code := <-exits:
+			assert.Equal(t, 42, code)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for scheduled exit")
+		}
+
+		var restartEntries []log.AuditLog
+		for _, entry := range audit.entries {
+			if entry.Kind == "AutoUpdateRestart" {
+				restartEntries = append(restartEntries, entry)
+			}
+		}
+		require.Len(t, restartEntries, 1)
+		assert.Equal(t, "update-request", restartEntries[0].AuditID)
+		assert.Equal(t, "machine-a", restartEntries[0].MachineID)
 	})
 }
 
@@ -1153,6 +1267,95 @@ func TestMockeyProcessUpdateToken_Success(t *testing.T) {
 
 		assert.Empty(t, resp.Error)
 		assert.Equal(t, "new-token", s.getToken())
+	})
+}
+
+func TestProcessUpdateTokenValidationAndCanceledReconnect(t *testing.T) {
+	setupDB := func(t *testing.T) (*sql.DB, *sql.DB) {
+		t.Helper()
+		dbRW, dbRO, cleanup := pkgsqlite.OpenTestDB(t)
+		t.Cleanup(cleanup)
+		require.NoError(t, pkgmetadata.CreateTableMetadata(context.Background(), dbRW))
+		require.NoError(t, pkgmetadata.SetMetadata(context.Background(), dbRW, pkgmetadata.MetadataKeyToken, "old-token"))
+		return dbRW, dbRO
+	}
+
+	t.Run("cookie jar error preserves token", func(t *testing.T) {
+		dbRW, dbRO := setupDB(t)
+		mockey.PatchConvey("cookie jar creation fails", t, func() {
+			jarErr := errors.New("jar creation failed")
+			mockey.Mock(cookiejar.New).To(func(*cookiejar.Options) (*cookiejar.Jar, error) {
+				return nil, jarErr
+			}).Build()
+			healthCalled := false
+			s := &Session{
+				token: "old-token",
+				dbRW:  dbRW,
+				checkServerHealthFunc: func(context.Context, *cookiejar.Jar, string) error {
+					healthCalled = true
+					return nil
+				},
+			}
+			response := &Response{}
+			s.processUpdateToken(Request{Token: "new-token"}, response)
+
+			assert.Equal(t, "token validation failed: failed to create cookie jar: jar creation failed", response.Error)
+			assert.False(t, healthCalled)
+			assert.Equal(t, "old-token", s.getToken())
+			stored, err := pkgmetadata.ReadToken(context.Background(), dbRO)
+			require.NoError(t, err)
+			assert.Equal(t, "old-token", stored)
+		})
+	})
+
+	t.Run("canceled context suppresses reconnect", func(t *testing.T) {
+		dbRW, dbRO := setupDB(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		delayRequested := make(chan time.Duration, 1)
+		never := make(chan time.Time)
+		s := &Session{
+			ctx:    ctx,
+			token:  "old-token",
+			dbRW:   dbRW,
+			closer: &closeOnce{closer: make(chan any)},
+			checkServerHealthFunc: func(_ context.Context, jar *cookiejar.Jar, token string) error {
+				assert.NotNil(t, jar)
+				assert.Equal(t, "new-token", token)
+				return nil
+			},
+			jitterFunc: func(time.Duration) time.Duration { return 0 },
+			timeAfterFunc: func(delay time.Duration) <-chan time.Time {
+				delayRequested <- delay
+				return never
+			},
+		}
+		connectionCtx, cancelConnection := context.WithCancel(context.Background())
+		defer cancelConnection()
+		release := s.registerConnectionCancel(cancelConnection)
+		defer release()
+
+		response := &Response{}
+		s.processUpdateToken(Request{Token: "new-token"}, response)
+		require.Empty(t, response.Error)
+		assert.Equal(t, "new-token", s.getToken())
+		stored, err := pkgmetadata.ReadToken(context.Background(), dbRO)
+		require.NoError(t, err)
+		assert.Equal(t, "new-token", stored)
+
+		select {
+		case delay := <-delayRequested:
+			assert.Equal(t, tokenReconnectJitterMin, delay)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for reconnect delay")
+		}
+		select {
+		case <-s.closer.Done():
+			t.Fatal("session closed after canceled reconnect delay")
+		case <-connectionCtx.Done():
+			t.Fatal("connection canceled after canceled reconnect delay")
+		case <-time.After(100 * time.Millisecond):
+		}
 	})
 }
 

@@ -22,6 +22,43 @@ func TestGetPrivateIPs_InterfacesErrorWithMockey(t *testing.T) {
 	})
 }
 
+func TestGetPrivateIPs_OptionErrorWithMockey(t *testing.T) {
+	mockey.PatchConvey("GetPrivateIPs returns option error", t, func() {
+		optionErr := errors.New("option error")
+		mockey.Mock((*Op).applyOpts).To(func(_ *Op, _ []OpOption) error {
+			return optionErr
+		}).Build()
+
+		ips, err := GetPrivateIPs()
+		assert.ErrorIs(t, err, optionErr)
+		assert.Nil(t, ips)
+	})
+}
+
+func TestGetPrivateIPs_AddressErrorWithMockey(t *testing.T) {
+	mockey.PatchConvey("GetPrivateIPs skips an interface with an address error", t, func() {
+		mockey.Mock(net.Interfaces).To(func() ([]net.Interface, error) {
+			return []net.Interface{
+				{Name: "eth0", Flags: net.FlagUp},
+				{Name: "eth1", Flags: net.FlagUp},
+			}, nil
+		}).Build()
+
+		mockey.Mock((*net.Interface).Addrs).To(func(ifi *net.Interface) ([]net.Addr, error) {
+			if ifi.Name == "eth0" {
+				return nil, errors.New("address lookup failed")
+			}
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)}}, nil
+		}).Build()
+
+		ips, err := GetPrivateIPs()
+		require.NoError(t, err)
+		require.Len(t, ips, 1)
+		assert.Equal(t, "eth1", ips[0].Iface.Name)
+		assert.Equal(t, "10.0.0.1", ips[0].Addr.String())
+	})
+}
+
 func TestGetPrivateIPs_MockedInterfacesWithMockey(t *testing.T) {
 	mockey.PatchConvey("GetPrivateIPs filters interfaces and selects IPv6 when needed", t, func() {
 		mockey.Mock(net.Interfaces).To(func() ([]net.Interface, error) {

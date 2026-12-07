@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -266,5 +267,63 @@ func TestUnpackLinuxTarball(t *testing.T) {
 	err = unpackLinuxTarball(filepath.Join(tempDir, "nonexistent.tgz"), gpudPath)
 	if err == nil {
 		t.Error("unpackLinuxTarball should have failed for non-existent tarball")
+	}
+}
+
+func TestUnpackLinuxTarballInvalidContents(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries []string
+	}{
+		{name: "missing gpud", entries: []string{"other"}},
+		{name: "duplicate gpud", entries: []string{"gpud", "nested/gpud"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tarballPath := filepath.Join(dir, "test.tgz")
+			f, err := os.Create(tarballPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gw := gzip.NewWriter(f)
+			tw := tar.NewWriter(gw)
+			for _, name := range tt.entries {
+				content := []byte("new binary")
+				if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0755, Size: int64(len(content))}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tw.Write(content); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := gw.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			gpudPath := filepath.Join(dir, "gpud")
+			original := []byte("original binary")
+			if err := os.WriteFile(gpudPath, original, 0755); err != nil {
+				t.Fatal(err)
+			}
+			err = unpackLinuxTarball(tarballPath, gpudPath)
+			if err == nil || !strings.Contains(err.Error(), "missing or duplicate files") {
+				t.Fatalf("unpackLinuxTarball error = %v, want missing or duplicate files", err)
+			}
+			got, err := os.ReadFile(gpudPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("destination contents = %q, want %q", got, original)
+			}
+		})
 	}
 }

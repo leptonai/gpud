@@ -290,6 +290,30 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, c.cancel)
 }
 
+func TestComponent_ConstructorClockCheck(t *testing.T) {
+	comp, err := New(&components.GPUdInstance{RootCtx: context.Background()})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, comp.Close()) }()
+
+	before := time.Now()
+	result := comp.Check()
+	after := time.Now()
+
+	cr, ok := result.(*checkResult)
+	require.True(t, ok)
+	assert.Equal(t, time.UTC, cr.ts.Location())
+	assert.False(t, cr.ts.Before(before))
+	assert.False(t, cr.ts.After(after))
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.health)
+	assert.Equal(t, "NVIDIA NVML instance is nil", cr.reason)
+
+	states := comp.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, cr.ts, states[0].Time.Time)
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, states[0].Health)
+	assert.Equal(t, cr.reason, states[0].Reason)
+}
+
 // TestComponent_Start tests the Start method
 func TestComponent_Start(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

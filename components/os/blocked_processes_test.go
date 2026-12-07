@@ -95,6 +95,17 @@ func (m *recordingBucket) Latest(_ context.Context) (*eventstore.Event, error) {
 func (m *recordingBucket) Purge(_ context.Context, _ int64) (int, error)       { return 0, nil }
 func (m *recordingBucket) Close()                                              {}
 
+type failingInsertBucket struct {
+	recordingBucket
+}
+
+var errTestEventInsert = errors.New("event insert failed")
+
+func (m *failingInsertBucket) Insert(ctx context.Context, event eventstore.Event) error {
+	_ = m.recordingBucket.Insert(ctx, event)
+	return errTestEventInsert
+}
+
 func (m *recordingBucket) insertedNames() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -181,6 +192,22 @@ func TestBlockedProcessTracker_ThresholdOneFlagsImmediately(t *testing.T) {
 	require.Len(t, persistent, 1)
 	assert.Equal(t, 1, persistent[0].ConsecutiveChecks)
 	assert.Equal(t, int64(0), persistent[0].BlockedSeconds)
+}
+
+func TestBlockedProcessTracker_FirstSeenOrder(t *testing.T) {
+	tr := newBlockedProcessTracker()
+	now := time.Unix(1000, 0)
+	earlier := &mockProcessStatus{pid: 200, name: "earlier"}
+	later := &mockProcessStatus{pid: 100, name: "later"}
+
+	runUpdate(tr, now, blockedList(earlier), 1)
+	count, persistent := runUpdate(tr, now.Add(time.Minute), blockedList(earlier, later), 1)
+	require.Equal(t, 2, count)
+	require.Len(t, persistent, 2)
+	assert.Equal(t, int32(200), persistent[0].PID)
+	assert.Equal(t, int64(1000), persistent[0].FirstSeenUnixSeconds)
+	assert.Equal(t, int32(100), persistent[1].PID)
+	assert.Equal(t, int64(1060), persistent[1].FirstSeenUnixSeconds)
 }
 
 func TestBlockedProcessTracker_NonPositiveThresholdFallsBackToDefault(t *testing.T) {
@@ -509,6 +536,32 @@ func TestCheck_BlockedProcesses_TransientStaysHealthy(t *testing.T) {
 	assert.Equal(t, 1, comp.lastCheckResult.BlockedProcesses.CurrentCount)
 }
 
+func TestEvaluateBlockedProcesses_BoundedSummaryWithoutRebootStore(t *testing.T) {
+	comp := &component{}
+	cr := &checkResult{
+		BlockedProcesses: BlockedProcesses{
+			PersistentCount: 4,
+			Persistent: []BlockedProcess{
+				{PID: 11, Name: "nvidia-smi", FirstSeenUnixSeconds: 100, LastSeenUnixSeconds: 160, BlockedSeconds: 60, ConsecutiveChecks: 5},
+				{PID: 22, Name: "dd", FirstSeenUnixSeconds: 90, LastSeenUnixSeconds: 160, BlockedSeconds: 70, ConsecutiveChecks: 6},
+				{PID: 33, Name: "worker", FirstSeenUnixSeconds: 80, LastSeenUnixSeconds: 160, BlockedSeconds: 80, ConsecutiveChecks: 7},
+				{PID: 44, Name: "backup", FirstSeenUnixSeconds: 70, LastSeenUnixSeconds: 160, BlockedSeconds: 90, ConsecutiveChecks: 8},
+			},
+		},
+	}
+	thresholds := mustBlockedProcessThresholds(t, 5, "^nvidia")
+
+	assert.True(t, comp.evaluateBlockedProcesses(cr, thresholds))
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+	require.NotNil(t, cr.suggestedActions)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, cr.suggestedActions.RepairActions)
+	assert.Contains(t, cr.reason, "pid=11 name=nvidia-smi blocked=1m0s consecutive_checks=5")
+	assert.Contains(t, cr.reason, "pid=22 name=dd blocked=1m10s consecutive_checks=6")
+	assert.Contains(t, cr.reason, "pid=33 name=worker blocked=1m20s consecutive_checks=7")
+	assert.Contains(t, cr.reason, "+1 more")
+	assert.NotContains(t, cr.reason, "pid=44 name=backup blocked=1m30s consecutive_checks=8")
+}
+
 func TestCheck_BlockedProcesses_PersistentUnmatchedDegraded(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -660,6 +713,37 @@ func TestCheck_BlockedProcesses_RecoveryClears(t *testing.T) {
 	assert.Equal(t, []string{EventNameBlockedProcessesPersistent, EventNameBlockedProcessesRecovered}, bucket.insertedNames())
 
 	// and it can fire again later (no sticky state)
+	cr = runChecks(comp, now, 5, blockedList(&mockProcessStatus{pid: 43, name: "nvidia-smi"}))
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.HealthStateType())
+	assert.Equal(t, []string{EventNameBlockedProcessesPersistent, EventNameBlockedProcessesRecovered, EventNameBlockedProcessesPersistent}, bucket.insertedNames())
+}
+
+func TestCheck_BlockedProcesses_InsertFailures(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	bucket := &failingInsertBucket{}
+	comp, now := newTestComponent(t, ctx, &mockRebootEventStore{}, bucket)
+	defer func() { _ = comp.Close() }()
+	withBlockedProcessThresholds(comp, mustBlockedProcessThresholds(t, 5, "^nvidia"))
+
+	blocked := blockedList(&mockProcessStatus{pid: 42, name: "nvidia-smi"})
+	cr := runChecks(comp, now, 5, blocked)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.HealthStateType())
+	cr = runChecks(comp, now, 1, blocked)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.HealthStateType())
+	assert.Equal(t, []string{EventNameBlockedProcessesPersistent}, bucket.insertedNames())
+
+	cr = runChecks(comp, now, 1, nil)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.HealthStateType())
+	cr = runChecks(comp, now, 1, nil)
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.HealthStateType())
+	assert.Equal(t, []string{EventNameBlockedProcessesPersistent, EventNameBlockedProcessesRecovered}, bucket.insertedNames())
+	events := bucket.insertedEvents()
+	require.Len(t, events, 2)
+	assert.NotEmpty(t, events[0].Message)
+	assert.NotEmpty(t, events[1].Message)
+
 	cr = runChecks(comp, now, 5, blockedList(&mockProcessStatus{pid: 43, name: "nvidia-smi"}))
 	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.HealthStateType())
 	assert.Equal(t, []string{EventNameBlockedProcessesPersistent, EventNameBlockedProcessesRecovered, EventNameBlockedProcessesPersistent}, bucket.insertedNames())

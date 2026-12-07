@@ -8,6 +8,7 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
+	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 )
 
@@ -32,5 +33,28 @@ func TestLegacyNVLinkRangeAndErrorTolerance(t *testing.T) {
 		require.Equal(t, 18, called)
 		require.Len(t, result.States, 16)
 		require.Equal(t, 17, result.States[len(result.States)-1].Link)
+	})
+}
+
+func TestLegacyNVLinkStateResetRequired(t *testing.T) {
+	mockey.PatchConvey("reset-required state retains earlier link telemetry", t, func() {
+		var queried []int
+		mockey.Mock(nvml.DeviceGetNvLinkState).To(func(_ nvml.Device, link int) (nvml.EnableState, nvml.Return) {
+			queried = append(queried, link)
+			if link == 0 {
+				return nvml.FEATURE_ENABLED, nvml.SUCCESS
+			}
+			return nvml.FEATURE_DISABLED, nvml.ERROR_RESET_REQUIRED
+		}).Build()
+		mockey.Mock(nvml.DeviceGetNvLinkErrorCounter).Return(uint64(7), nvml.SUCCESS).Build()
+		dev := testutil.NewMockDevice(&mock.Device{}, "hopper", "NVIDIA", "9.0", "0000:01:00.0")
+
+		result, err := GetNVLink("GPU-h100", dev)
+		require.ErrorIs(t, err, nvmlerrors.ErrGPURequiresReset)
+		require.Equal(t, "GPU-h100", result.UUID)
+		require.Equal(t, "0000:01:00.0", result.BusID)
+		require.True(t, result.Supported)
+		require.Equal(t, NVLinkStates{{Link: 0, FeatureEnabled: true, ReplayErrors: 7, RecoveryErrors: 7, CRCErrors: 7}}, result.States)
+		require.Equal(t, []int{0, 1}, queried)
 	})
 }

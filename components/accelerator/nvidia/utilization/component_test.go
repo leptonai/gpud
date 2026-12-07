@@ -153,6 +153,10 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, tc.cancel, "Cancel function should be set")
 	assert.NotNil(t, tc.nvmlInstance, "nvmlInstance should be set")
 	assert.NotNil(t, tc.getUtilizationFunc, "getUtilizationFunc should be set")
+
+	now := tc.getTimeNowFunc()
+	assert.False(t, now.IsZero(), "clock should return a non-zero time")
+	assert.Equal(t, time.UTC, now.Location(), "clock should return a UTC time")
 }
 
 func TestName(t *testing.T) {

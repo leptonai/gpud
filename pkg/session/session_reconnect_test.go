@@ -3,14 +3,96 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
+
+type reconnectTestReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (r *reconnectTestReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestReconnectHelperBoundaryConditions(t *testing.T) {
+	t.Run("full exit channel", func(t *testing.T) {
+		ch := make(chan reconnectSignal, 1)
+		original := reconnectSignal{side: reconnectSideReader, reason: "original"}
+		ch <- original
+
+		sendReconnectSignal(ch, reconnectSignal{side: reconnectSideWriter, reason: "dropped"})
+
+		if got, ok := <-ch; !ok || got != original {
+			t.Fatalf("first receive = %+v, open = %t, want %+v, open = true", got, ok, original)
+		}
+		if got, ok := <-ch; ok {
+			t.Fatalf("second receive = %+v, want closed channel", got)
+		}
+	})
+
+	for _, tt := range []struct {
+		name string
+		max  time.Duration
+	}{
+		{name: "zero jitter limit", max: 0},
+		{name: "negative jitter limit", max: -time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var s *Session
+			if got := s.jitter(tt.max); got != 0 {
+				t.Fatalf("jitter(%s) = %s, want 0", tt.max, got)
+			}
+		})
+	}
+}
+
+func TestReadLimitedResponseBody(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		resp *http.Response
+	}{
+		{name: "nil response"},
+		{name: "nil body", resp: &http.Response{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := readLimitedResponseBody(tt.resp, 1); got != "" {
+				t.Fatalf("body = %q, want empty", got)
+			}
+		})
+	}
+
+	t.Run("default limit truncates and closes", func(t *testing.T) {
+		body := strings.Repeat("a", sessionErrorBodyReadLimit) + "extra"
+		reader := &reconnectTestReadCloser{Reader: strings.NewReader(body)}
+		got := readLimitedResponseBody(&http.Response{Body: reader}, 0)
+		if want := body[:sessionErrorBodyReadLimit]; got != want {
+			t.Fatalf("body length = %d, want exact prefix of length %d", len(got), len(want))
+		}
+		if !reader.closed {
+			t.Fatal("body was not closed")
+		}
+	})
+
+	t.Run("read error closes body", func(t *testing.T) {
+		reader := &reconnectTestReadCloser{Reader: iotest.ErrReader(errors.New("read failed"))}
+		if got := readLimitedResponseBody(&http.Response{Body: reader}, 1); got != "" {
+			t.Fatalf("body = %q, want empty", got)
+		}
+		if !reader.closed {
+			t.Fatal("body was not closed")
+		}
+	})
+}
 
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 6, 29, 10, 0, 0, 0, time.UTC)
@@ -42,6 +124,14 @@ func TestParseRetryAfter(t *testing.T) {
 
 func TestClassifySessionHTTPResponse(t *testing.T) {
 	now := time.Date(2026, 6, 29, 10, 0, 0, 0, time.UTC)
+
+	t.Run("nil response", func(t *testing.T) {
+		got := classifySessionHTTPResponse(reconnectSideReader, nil, now)
+		want := reconnectSignal{side: reconnectSideReader}
+		if got != want {
+			t.Fatalf("signal = %+v, want %+v", got, want)
+		}
+	})
 
 	t.Run("overload retry after", func(t *testing.T) {
 		resp := &http.Response{
@@ -106,6 +196,118 @@ func TestClassifySessionHTTPResponse(t *testing.T) {
 			t.Fatalf("reason = %q, want response status", sig.reason)
 		}
 	})
+}
+
+func TestClassifyHealthCheckError(t *testing.T) {
+	tests := []struct {
+		name        string
+		err         error
+		statusCode  int
+		retryAfter  time.Duration
+		reason      string
+		authFailure bool
+	}{
+		{name: "nil error"},
+		{
+			name: "empty overload response",
+			err: fmt.Errorf("health check: %w", &healthCheckHTTPError{
+				statusCode: http.StatusServiceUnavailable,
+				retryAfter: 9 * time.Second,
+			}),
+			statusCode: http.StatusServiceUnavailable,
+			retryAfter: 9 * time.Second,
+			reason:     "Service Unavailable",
+		},
+		{
+			name: "unauthorized response",
+			err: fmt.Errorf("health check: %w", &healthCheckHTTPError{
+				statusCode: http.StatusUnauthorized,
+				body:       "bad token",
+			}),
+			statusCode:  http.StatusUnauthorized,
+			reason:      "HTTP 401: bad token",
+			authFailure: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := classifyHealthCheckError(tt.err)
+			if got.side != reconnectSideHealthCheck {
+				t.Errorf("side = %q, want %q", got.side, reconnectSideHealthCheck)
+			}
+			if !errors.Is(got.err, tt.err) {
+				t.Errorf("err = %v, want retained error %v", got.err, tt.err)
+			}
+			if got.statusCode != tt.statusCode {
+				t.Errorf("statusCode = %d, want %d", got.statusCode, tt.statusCode)
+			}
+			if got.retryAfter != tt.retryAfter {
+				t.Errorf("retryAfter = %s, want %s", got.retryAfter, tt.retryAfter)
+			}
+			if got.reason != tt.reason {
+				t.Errorf("reason = %q, want %q", got.reason, tt.reason)
+			}
+			if got.authFailure != tt.authFailure {
+				t.Errorf("authFailure = %t, want %t", got.authFailure, tt.authFailure)
+			}
+		})
+	}
+}
+
+func TestSessionConnectionFailureSignals(t *testing.T) {
+	endpoints := []struct {
+		name     string
+		endpoint string
+	}{
+		{name: "malformed endpoint", endpoint: "://invalid"},
+		{name: "unsupported protocol", endpoint: "unsupported://example.com"},
+	}
+	sides := []struct {
+		name  string
+		side  string
+		start func(*Session, context.Context, chan reconnectSignal, *cookiejar.Jar)
+	}{
+		{name: "reader", side: reconnectSideReader, start: (*Session).startReader},
+		{name: "writer", side: reconnectSideWriter, start: (*Session).startWriter},
+	}
+
+	for _, endpoint := range endpoints {
+		for _, side := range sides {
+			t.Run(endpoint.name+"/"+side.name, func(t *testing.T) {
+				jar, err := cookiejar.New(nil)
+				if err != nil {
+					t.Fatalf("failed to create cookie jar: %v", err)
+				}
+				s := &Session{
+					epControlPlane: endpoint.endpoint,
+					closer:         &closeOnce{closer: make(chan any)},
+					writer:         make(chan Body, 1),
+				}
+				exit := make(chan reconnectSignal, 1)
+				side.start(s, context.Background(), exit, jar)
+
+				sig, ok := <-exit
+				if !ok {
+					t.Fatal("exit channel closed without a signal")
+				}
+				if sig.side != side.side {
+					t.Errorf("side = %q, want %q", sig.side, side.side)
+				}
+				if sig.err == nil {
+					t.Error("signal error = nil, want an error")
+				}
+				if _, ok := <-exit; ok {
+					t.Error("exit channel contained more than one signal")
+				}
+				select {
+				case <-s.closer.Done():
+				default:
+					t.Error("session closer is not closed")
+				}
+			})
+		}
+	}
 }
 
 func TestStartReaderRetryAfterSignal(t *testing.T) {
@@ -236,6 +438,39 @@ func TestReconnectBackoffNextDelay(t *testing.T) {
 }
 
 func TestChooseReconnectSignal(t *testing.T) {
+	readerGeneric := reconnectSignal{side: reconnectSideReader, reason: "reader failed"}
+	writerGeneric := reconnectSignal{side: reconnectSideWriter, reason: "writer failed"}
+	readerAuth := reconnectSignal{side: reconnectSideReader, statusCode: http.StatusUnauthorized, authFailure: true, reason: "reader token rejected"}
+	writerAuth := reconnectSignal{side: reconnectSideWriter, statusCode: http.StatusUnauthorized, authFailure: true, reason: "writer token rejected"}
+	readerRetry := reconnectSignal{side: reconnectSideReader, statusCode: http.StatusTooManyRequests, retryAfter: 11 * time.Second, reason: "reader throttled"}
+	writerRetry := reconnectSignal{side: reconnectSideWriter, statusCode: http.StatusServiceUnavailable, retryAfter: 5 * time.Second, reason: "writer overloaded"}
+	writerEqualRetry := reconnectSignal{side: reconnectSideWriter, statusCode: http.StatusServiceUnavailable, retryAfter: 11 * time.Second, reason: "writer overloaded"}
+	readerOverload := reconnectSignal{side: reconnectSideReader, statusCode: http.StatusTooManyRequests, reason: "reader throttled"}
+	writerOverload := reconnectSignal{side: reconnectSideWriter, statusCode: http.StatusServiceUnavailable, reason: "writer overloaded"}
+	readerCanceled := reconnectSignal{side: reconnectSideReader, reason: "reader canceled", err: context.Canceled}
+
+	tests := []struct {
+		name          string
+		first, second reconnectSignal
+		want          reconnectSignal
+	}{
+		{name: "first canceled yields to failure", first: readerCanceled, second: writerGeneric, want: writerGeneric},
+		{name: "first overload has longer retry", first: readerRetry, second: writerRetry, want: readerRetry},
+		{name: "equal overload retry retains first", first: readerRetry, second: writerEqualRetry, want: readerRetry},
+		{name: "first retry overload outranks auth", first: readerRetry, second: writerAuth, want: readerRetry},
+		{name: "second retry overload outranks auth", first: readerAuth, second: writerRetry, want: writerRetry},
+		{name: "first auth outranks generic", first: readerAuth, second: writerGeneric, want: readerAuth},
+		{name: "first overload outranks generic", first: readerOverload, second: writerGeneric, want: readerOverload},
+		{name: "second overload outranks generic", first: readerGeneric, second: writerOverload, want: writerOverload},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := chooseReconnectSignal(tt.first, tt.second); got != tt.want {
+				t.Fatalf("chooseReconnectSignal() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+
 	t.Run("uses longest overload retry after", func(t *testing.T) {
 		first := reconnectSignal{side: reconnectSideReader, statusCode: http.StatusTooManyRequests, retryAfter: 5 * time.Second}
 		second := reconnectSignal{side: reconnectSideWriter, statusCode: http.StatusServiceUnavailable, retryAfter: 11 * time.Second}

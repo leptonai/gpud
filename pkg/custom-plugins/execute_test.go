@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
@@ -87,6 +88,54 @@ func TestComponentSpecsExecuteInOrder(t *testing.T) {
 
 	for _, rs := range results {
 		t.Logf("%q: %q", rs.ComponentName(), rs.Summary())
+	}
+}
+
+func TestSpecsExecuteInOrderRealPlugins(t *testing.T) {
+	tests := []struct {
+		name     string
+		failFast bool
+	}{
+		{name: "collect unhealthy result", failFast: false},
+		{name: "stop on unhealthy result", failFast: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture, err := LoadSpecs(filepath.Join("testdata", "plugins.plaintext.2.regex.yaml"))
+			require.NoError(t, err)
+			require.GreaterOrEqual(t, len(fixture), 2)
+			require.Equal(t, "test-healthy", fixture[0].PluginName)
+			require.Equal(t, "test-unhealthy", fixture[1].PluginName)
+
+			unhealthy := fixture[1]
+			unhealthy.PluginName = "execute-order-unhealthy"
+			firstInit := fixture[0]
+			firstInit.PluginName = "execute-order-init-first"
+			firstInit.PluginType = SpecTypeInit
+			secondInit := fixture[0]
+			secondInit.PluginName = "execute-order-init-second"
+			secondInit.PluginType = SpecTypeInit
+			specs := Specs{unhealthy, firstInit, secondInit}
+
+			results, err := specs.ExecuteInOrder(&components.GPUdInstance{RootCtx: context.Background()}, tt.failFast)
+			if tt.failFast {
+				assert.Nil(t, results)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "plugin execute-order-unhealthy returned unhealthy state")
+				assert.Contains(t, err.Error(), "unexpected plugin output")
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, results, 3)
+			assert.Equal(t, "execute-order-init-first", results[0].ComponentName())
+			assert.Equal(t, apiv1.HealthStateTypeHealthy, results[0].HealthStateType())
+			assert.Equal(t, "execute-order-init-second", results[1].ComponentName())
+			assert.Equal(t, apiv1.HealthStateTypeHealthy, results[1].HealthStateType())
+			assert.Equal(t, "execute-order-unhealthy", results[2].ComponentName())
+			assert.Equal(t, apiv1.HealthStateTypeUnhealthy, results[2].HealthStateType())
+		})
 	}
 }
 

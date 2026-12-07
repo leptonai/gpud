@@ -1035,6 +1035,79 @@ func TestPstoreFindHistoryByRawMessageEmpty(t *testing.T) {
 	assert.Zero(t, count, "Expected 0 count for non-existent message")
 }
 
+func TestPstoreScanPropagatesDatabaseErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		queryErr   error
+		execErrAt  map[int]error
+		wantErrMsg string
+	}{
+		{
+			name:       "duplicate check query error",
+			queryErr:   errors.New("duplicate check failed"),
+			wantErrMsg: "duplicate check failed",
+		},
+		{
+			name:       "insert error",
+			execErrAt:  map[int]error{1: errors.New("insert failed")},
+			wantErrMsg: "insert failed",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			err := os.WriteFile(filepath.Join(dir, "pstore.log"), []byte("matched line"), 0644)
+			require.NoError(t, err)
+
+			dbRO := setupStubDB(t, &stubDBConfig{
+				queryErr: tt.queryErr,
+				columns:  []string{"count"},
+				rows:     [][]driver.Value{{int64(0)}},
+			})
+			dbRW := setupStubDB(t, &stubDBConfig{execErrAt: tt.execErrAt})
+			pr := &pstoreReader{
+				dir:            dir,
+				dbRW:           dbRW,
+				dbRO:           dbRO,
+				historyTable:   "test_pstore_v0_7_0",
+				lookBackPeriod: time.Hour,
+				getTimeNow:     time.Now,
+			}
+
+			err = pr.Scan(context.Background(), func(line string) (string, string) {
+				return "test_event", "matched message"
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantErrMsg)
+		})
+	}
+}
+
+func TestPstoreScanPropagatesNestedDatabaseError(t *testing.T) {
+	dir := t.TempDir()
+	child := filepath.Join(dir, "child")
+	require.NoError(t, os.Mkdir(child, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(child, "pstore.log"), []byte("matched line"), 0644))
+
+	dbRO := setupStubDB(t, &stubDBConfig{queryErr: errors.New("nested duplicate check failed")})
+	dbRW := setupStubDB(t, &stubDBConfig{})
+	pr := &pstoreReader{
+		dir:            dir,
+		dbRW:           dbRW,
+		dbRO:           dbRO,
+		historyTable:   "test_pstore_v0_7_0",
+		lookBackPeriod: time.Hour,
+		getTimeNow:     time.Now,
+	}
+
+	err := pr.Scan(context.Background(), func(line string) (string, string) {
+		return "test_event", "matched message"
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nested duplicate check failed")
+}
+
 func TestPstoreWithCorruptedFile(t *testing.T) {
 	dbRW, dbRO := setupTestDB(t)
 	defer func() {
@@ -1282,6 +1355,16 @@ func TestFindHistoryByRawMessage_StubbedRowsBranches(t *testing.T) {
 
 func TestGet_StubbedRowsScanAndErrBranches(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("query returns sql.ErrNoRows", func(t *testing.T) {
+		db := setupStubDB(t, &stubDBConfig{
+			queryErr: sql.ErrNoRows,
+		})
+		pr := &pstoreReader{dbRO: db, historyTable: "test_table"}
+		histories, err := pr.Get(ctx, time.Now().Add(-time.Hour))
+		require.NoError(t, err)
+		assert.Nil(t, histories)
+	})
 
 	t.Run("scan error", func(t *testing.T) {
 		db := setupStubDB(t, &stubDBConfig{

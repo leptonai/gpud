@@ -2,10 +2,39 @@ package host
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestGetDmidecodeUUID_Fixture(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\n" +
+		"if [ \"$#\" -eq 2 ] && [ \"$1\" = -t ] && [ \"$2\" = system ]; then\n" +
+		"  cat \"$GPUD_TEST_DMIDECODE_FIXTURE\"\n" +
+		"fi\n"
+	if err := os.WriteFile(filepath.Join(dir, "dmidecode"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := filepath.Abs("testdata/dmidecode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GPUD_TEST_DMIDECODE_FIXTURE", fixture)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	uuid, err := GetDmidecodeUUID(ctx)
+	if err != nil {
+		t.Fatalf("GetDmidecodeUUID() error = %v", err)
+	}
+	if uuid != "4c4c4544-0053-5210-8038-c8c04f583034" {
+		t.Errorf("GetDmidecodeUUID() = %q, want %q", uuid, "4c4c4544-0053-5210-8038-c8c04f583034")
+	}
+}
 
 func TestScanUUIDFromDmidecode(t *testing.T) {
 	f, err := os.Open("testdata/dmidecode")

@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"sync"
@@ -64,6 +65,143 @@ func wrapBootTimeProvider(provider func() time.Time) func() time.Time {
 		}
 		return provider()
 	}
+}
+
+type failingRebootStore struct {
+	eventstore.Store
+	bucket      *failingRebootBucket
+	err         error
+	bucketCalls int
+	bucketName  string
+}
+
+func (s *failingRebootStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.bucketCalls++
+	s.bucketName = name
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.bucket, nil
+}
+
+type failingRebootBucket struct {
+	eventstore.Bucket
+	latestErr   error
+	getErr      error
+	findCalls   int
+	latestCalls int
+	getCalls    int
+	insertCalls int
+}
+
+func (b *failingRebootBucket) Find(context.Context, eventstore.Event) (*eventstore.Event, error) {
+	b.findCalls++
+	return nil, nil
+}
+
+func (b *failingRebootBucket) Latest(context.Context) (*eventstore.Event, error) {
+	b.latestCalls++
+	return nil, b.latestErr
+}
+
+func (b *failingRebootBucket) Get(context.Context, time.Time) (eventstore.Events, error) {
+	b.getCalls++
+	return nil, b.getErr
+}
+
+func (b *failingRebootBucket) Insert(context.Context, eventstore.Event) error {
+	b.insertCalls++
+	return nil
+}
+
+func TestRebootEventStoreErrors(t *testing.T) {
+	sentinel := errors.New("event store failure")
+	tests := []struct {
+		name        string
+		read        bool
+		failure     string
+		findCalls   int
+		latestCalls int
+		getCalls    int
+	}{
+		{name: "record bucket failure", failure: "bucket"},
+		{name: "read bucket failure", read: true, failure: "bucket"},
+		{name: "record latest failure", failure: "latest", findCalls: 1, latestCalls: 1},
+		{name: "read get failure", read: true, failure: "get", getCalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bucket := &failingRebootBucket{}
+			store := &failingRebootStore{bucket: bucket}
+			switch tt.failure {
+			case "bucket":
+				store.err = sentinel
+			case "latest":
+				bucket.latestErr = sentinel
+			case "get":
+				bucket.getErr = sentinel
+			}
+			rebootStore := newTestRebootStore(store)
+			ctx := context.Background()
+			now := time.Now().UTC()
+			if tt.read {
+				events, err := getEvents(ctx, rebootStore, time.Time{})
+				require.ErrorIs(t, err, sentinel)
+				assert.Nil(t, events)
+			} else {
+				err := recordEvent(ctx, rebootStore, now, func() time.Time { return now })
+				require.ErrorIs(t, err, sentinel)
+			}
+			assert.Equal(t, 1, store.bucketCalls)
+			assert.Equal(t, EventBucketName, store.bucketName)
+			assert.Equal(t, tt.findCalls, bucket.findCalls)
+			assert.Equal(t, tt.latestCalls, bucket.latestCalls)
+			assert.Equal(t, tt.getCalls, bucket.getCalls)
+			assert.Zero(t, bucket.insertCalls)
+		})
+	}
+}
+
+func TestRecordEventOlderThanLatest(t *testing.T) {
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+
+	store, err := eventstore.New(dbRW, dbRO, eventstore.DefaultRetention)
+	require.NoError(t, err)
+	rebootStore := newTestRebootStore(store)
+	defer func() { assert.NoError(t, rebootStore.Close()) }()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	olderBootTime := now.Add(-5 * time.Minute)
+	laterBootTime := now.Add(-2 * time.Minute)
+	laterEvent := eventstore.Event{
+		Time:    laterBootTime,
+		Name:    EventNameReboot,
+		Type:    string(apiv1.EventTypeWarning),
+		Message: fmt.Sprintf("system reboot detected %v", laterBootTime),
+	}
+
+	bucket, err := store.Bucket(EventBucketName)
+	require.NoError(t, err)
+	err = bucket.Insert(ctx, laterEvent)
+	bucket.Close()
+	require.NoError(t, err)
+
+	err = recordEvent(ctx, rebootStore, now, func() time.Time { return olderBootTime })
+	require.NoError(t, err)
+
+	bucket, err = store.Bucket(EventBucketName)
+	require.NoError(t, err)
+	defer bucket.Close()
+	events, err := bucket.Get(ctx, time.Time{})
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.True(t, laterEvent.Time.Equal(events[0].Time))
+	assert.Equal(t, laterEvent.Name, events[0].Name)
+	assert.Equal(t, laterEvent.Type, events[0].Type)
+	assert.Equal(t, laterEvent.Message, events[0].Message)
 }
 
 func TestRebootEventStoreBucketCaching(t *testing.T) {

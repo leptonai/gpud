@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/iotest"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
@@ -91,4 +92,41 @@ func TestList_SuccessWithMockey(t *testing.T) {
 		assert.Equal(t, "pcieport", devs[0].KernelDriverInUse)
 		assert.Equal(t, []string{"pcieport"}, devs[0].KernelModules)
 	})
+}
+
+func TestList_StdoutReadErrorsWithMockey(t *testing.T) {
+	tests := []struct {
+		name    string
+		readErr error
+		wantErr bool
+	}{
+		{name: "read failure", readErr: errors.New("read failed"), wantErr: true},
+		{name: "closed file", readErr: errors.New("read |0: file already closed")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchConvey(tt.name, t, func() {
+				stub := newStubProcess("")
+				stub.stdout = iotest.ErrReader(tt.readErr)
+				mockey.Mock(file.LocateExecutable).To(func(string) (string, error) {
+					return "/usr/bin/lspci", nil
+				}).Build()
+				mockey.Mock(process.New).To(func(...process.OpOption) (process.Process, error) {
+					return stub, nil
+				}).Build()
+
+				devs, err := List(context.Background())
+				if tt.wantErr {
+					assert.ErrorIs(t, err, tt.readErr)
+					assert.Nil(t, devs)
+				} else {
+					assert.NoError(t, err)
+					assert.Empty(t, devs)
+				}
+				assert.True(t, stub.started)
+				assert.True(t, stub.closed)
+			})
+		})
+	}
 }

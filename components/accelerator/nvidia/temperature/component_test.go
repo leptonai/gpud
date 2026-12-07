@@ -10,6 +10,7 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -160,6 +161,8 @@ func TestNew(t *testing.T) {
 	assert.NotNil(t, tc.cancel, "Cancel function should be set")
 	assert.NotNil(t, tc.nvmlInstance, "nvmlInstance should be set")
 	assert.NotNil(t, tc.getTemperatureFunc, "getTemperatureFunc should be set")
+
+	assert.Equal(t, time.UTC, tc.getTimeNowFunc().Location(), "getTimeNowFunc should return a UTC timestamp")
 }
 
 func TestNew_NilGPUdInstance(t *testing.T) {
@@ -625,6 +628,55 @@ func TestStart(t *testing.T) {
 	// It's difficult to verify Check was called since we're using a mock function
 	// But the Start method should have completed without error
 	assert.NoError(t, err)
+}
+
+func TestStart_TickerRechecks(t *testing.T) {
+	ticker := time.NewTicker(time.Hour)
+	ticks := make(chan time.Time, 1)
+	ticker.C = ticks
+	periods := make(chan time.Duration, 1)
+	patch := mockey.Mock(time.NewTicker).To(func(period time.Duration) *time.Ticker {
+		select {
+		case periods <- period:
+		default:
+		}
+		return ticker
+	}).Build()
+	defer patch.UnPatch()
+	defer ticker.Stop()
+
+	const uuid = "gpu-uuid-periodic"
+	dev := testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "test-cuda", "test-pci")
+	instance := NewMockNVMLInstance(map[string]device.Device{uuid: dev})
+	calls := make(chan string, 2)
+	comp := MockTemperatureComponent(context.Background(), instance, func(gotUUID string, _ device.Device) (Temperature, error) {
+		select {
+		case calls <- gotUUID:
+		default:
+		}
+		return Temperature{UUID: gotUUID}, nil
+	})
+	defer func() { assert.NoError(t, comp.Close()) }()
+
+	require.NoError(t, comp.Start())
+	select {
+	case period := <-periods:
+		require.Equal(t, time.Minute, period)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ticker creation")
+	}
+	waitForCheck := func() {
+		t.Helper()
+		select {
+		case gotUUID := <-calls:
+			require.Equal(t, uuid, gotUUID)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for temperature check")
+		}
+	}
+	waitForCheck()
+	ticks <- time.Now()
+	waitForCheck()
 }
 
 func TestClose(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
+	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
@@ -534,6 +535,31 @@ func TestCheck_NVMLNotExists(t *testing.T) {
 	assert.Equal(t, "NVIDIA NVML library is not loaded", data.reason)
 }
 
+func TestCheck_NVMLInitializationError(t *testing.T) {
+	c, err := New(&components.GPUdInstance{
+		RootCtx:      context.Background(),
+		NVMLInstance: nvidianvml.NewErrored(errors.New("device handle unavailable")),
+	})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, c.Close()) }()
+
+	result, ok := c.Check().(*checkResult)
+	require.True(t, ok)
+	wantReason := "NVML initialization error: device handle unavailable"
+	wantActions := []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.health)
+	assert.Equal(t, wantReason, result.reason)
+	require.NotNil(t, result.suggestedActions)
+	assert.Equal(t, wantActions, result.suggestedActions.RepairActions)
+
+	states := c.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
+	assert.Equal(t, wantReason, states[0].Reason)
+	require.NotNil(t, states[0].SuggestedActions)
+	assert.Equal(t, wantActions, states[0].SuggestedActions.RepairActions)
+}
+
 func TestLastHealthStates_WithData(t *testing.T) {
 	ctx := context.Background()
 	component := mustComponent(t, mockComponent(ctx, nil, nil))
@@ -702,6 +728,135 @@ func TestCheck_EventRecordedOnPersistenceModeDisabled(t *testing.T) {
 	assert.Equal(t, busID, events[0].ExtraInfo[EventKeyDeviceBusID])
 	assert.Contains(t, events[0].Message, uuid)
 	assert.Contains(t, events[0].Message, busID)
+}
+
+type failingEventBucket struct {
+	findErr      error
+	insertErr    error
+	foundEvents  []eventstore.Event
+	insertEvents []eventstore.Event
+}
+
+func (b *failingEventBucket) Name() string { return Name }
+func (b *failingEventBucket) Find(_ context.Context, ev eventstore.Event) (*eventstore.Event, error) {
+	b.foundEvents = append(b.foundEvents, ev)
+	return nil, b.findErr
+}
+func (b *failingEventBucket) Insert(_ context.Context, ev eventstore.Event) error {
+	b.insertEvents = append(b.insertEvents, ev)
+	return b.insertErr
+}
+func (b *failingEventBucket) Get(context.Context, time.Time) (eventstore.Events, error) {
+	return nil, nil
+}
+func (b *failingEventBucket) Latest(context.Context) (*eventstore.Event, error) {
+	return nil, nil
+}
+func (b *failingEventBucket) Purge(context.Context, int64) (int, error) { return 0, nil }
+func (b *failingEventBucket) Close()                                    {}
+
+type bucketErrorStore struct {
+	name string
+	err  error
+}
+
+func (s *bucketErrorStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.name = name
+	return nil, s.err
+}
+
+type getErrorBucket struct {
+	failingEventBucket
+	ctx   context.Context
+	since time.Time
+	err   error
+}
+
+func (b *getErrorBucket) Get(ctx context.Context, since time.Time) (eventstore.Events, error) {
+	b.ctx = ctx
+	b.since = since
+	return nil, b.err
+}
+
+func TestNew_EventStoreBucketError(t *testing.T) {
+	storeErr := errors.New("bucket creation failed")
+	store := &bucketErrorStore{err: storeErr}
+
+	c, err := New(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store})
+
+	assert.Equal(t, Name, store.name)
+	assert.Nil(t, c)
+	assert.Equal(t, storeErr, err)
+}
+
+func TestEvents_BucketGetError(t *testing.T) {
+	storeErr := errors.New("event retrieval failed")
+	bucket := &getErrorBucket{err: storeErr}
+	comp := mockComponentWithBucket(context.Background(), nil, nil, bucket)
+	defer func() { assert.NoError(t, comp.Close()) }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	since := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	events, err := comp.Events(ctx, since)
+
+	assert.Same(t, ctx, bucket.ctx)
+	assert.Equal(t, since, bucket.since)
+	assert.Nil(t, events)
+	assert.Equal(t, storeErr, err)
+}
+
+func TestCheck_EventStoreErrors(t *testing.T) {
+	storeErr := errors.New("event store failure")
+	for _, tt := range []struct {
+		name       string
+		findErr    error
+		insertErr  error
+		wantInsert bool
+	}{
+		{name: "find error", findErr: storeErr},
+		{name: "insert error", insertErr: storeErr, wantInsert: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const uuid = "gpu-uuid-abc"
+			const busID = "0000:3b:00.0"
+			now := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+			bucket := &failingEventBucket{findErr: tt.findErr, insertErr: tt.insertErr}
+			dev := testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "test-cuda", busID)
+			mode := PersistenceMode{UUID: uuid, BusID: busID, Supported: true, Enabled: false}
+			comp := mustComponent(t, mockComponentWithBucket(
+				context.Background(),
+				func() map[string]device.Device { return map[string]device.Device{uuid: dev} },
+				func(string, device.Device) (PersistenceMode, error) { return mode, nil },
+				bucket,
+			))
+			comp.getTimeNowFunc = func() time.Time { return now }
+			defer func() { assert.NoError(t, comp.Close()) }()
+
+			result := comp.Check()
+			cr, ok := result.(*checkResult)
+			require.True(t, ok)
+			assert.Equal(t, apiv1.HealthStateTypeUnhealthy, cr.health)
+			assert.Equal(t, "all 1 GPU(s) disabled persistence mode", cr.reason)
+			assert.Equal(t, []PersistenceMode{mode}, cr.PersistenceModes)
+			assert.NoError(t, cr.err)
+
+			wantEvent := eventstore.Event{
+				Component: Name,
+				Time:      now,
+				Name:      EventNamePersistenceModeDisabled,
+				Type:      string(apiv1.EventTypeWarning),
+				Message:   "GPU gpu-uuid-abc (0000:3b:00.0) persistence mode is supported but not enabled",
+				ExtraInfo: map[string]string{EventKeyDeviceUUID: uuid, EventKeyDeviceBusID: busID},
+			}
+			assert.Equal(t, []eventstore.Event{wantEvent}, bucket.foundEvents)
+			if tt.wantInsert {
+				assert.Equal(t, []eventstore.Event{wantEvent}, bucket.insertEvents)
+			} else {
+				assert.Empty(t, bucket.insertEvents)
+			}
+		})
+	}
 }
 
 func TestCheck_EventDeduplication(t *testing.T) {
@@ -935,6 +1090,31 @@ func TestStart(t *testing.T) {
 
 	// Verify Check was called
 	assert.GreaterOrEqual(t, callCount.Load(), int32(1), "Check should have been called at least once")
+}
+
+func TestStart_PeriodicCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	checks := make(chan struct{}, 2)
+	component := mockComponent(ctx, func() map[string]device.Device {
+		select {
+		case checks <- struct{}{}:
+		default:
+		}
+		return map[string]device.Device{}
+	}, nil)
+
+	require.NoError(t, component.Start())
+	timer := time.NewTimer(40 * time.Second)
+	defer timer.Stop()
+	for i := 1; i <= 2; i++ {
+		select {
+		case <-checks:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for check %d", i)
+		}
+	}
 }
 
 func TestClose(t *testing.T) {

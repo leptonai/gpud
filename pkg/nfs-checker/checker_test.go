@@ -117,6 +117,34 @@ func TestChecker_Write(t *testing.T) {
 		assert.Equal(t, "test-content", string(content))
 	})
 
+	t.Run("destination is a directory", func(t *testing.T) {
+		volumePath := t.TempDir()
+		cfg := &MemberConfig{
+			Config: Config{
+				VolumePath:   volumePath,
+				DirName:      "test-dir",
+				FileContents: "test-content",
+			},
+			ID: "test-id",
+		}
+		checker, err := NewChecker(context.Background(), cfg)
+		require.NoError(t, err)
+
+		destination := filepath.Join(volumePath, cfg.DirName, cfg.ID)
+		require.NoError(t, os.Mkdir(destination, 0755))
+
+		err = checker.Write(context.Background())
+		require.Error(t, err)
+		var pathErr *os.PathError
+		require.True(t, errors.As(err, &pathErr))
+		assert.Equal(t, "open", pathErr.Op)
+		assert.Equal(t, destination, pathErr.Path)
+
+		info, err := os.Stat(destination)
+		require.NoError(t, err)
+		assert.True(t, info.IsDir())
+	})
+
 	t.Run("timeout during mkdir operation", func(t *testing.T) {
 		// Use os.MkdirTemp directly instead of t.TempDir() to have full control over cleanup
 		timeoutTempDir, err := os.MkdirTemp("", "test-timeout-mkdir-*")

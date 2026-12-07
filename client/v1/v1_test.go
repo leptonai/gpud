@@ -196,6 +196,15 @@ func TestGetInfo(t *testing.T) {
 			expectedResult: testInfo,
 		},
 		{
+			name:           "successful gzipped JSON response",
+			serverResponse: mustMarshalJSON(t, testInfo),
+			contentType:    httputil.RequestHeaderJSON,
+			acceptEncoding: httputil.RequestHeaderEncodingGzip,
+			statusCode:     http.StatusOK,
+			expectedResult: testInfo,
+			useGzip:        true,
+		},
+		{
 			name:           "with components filter",
 			components:     []string{"comp1", "comp2"},
 			serverResponse: mustMarshalJSON(t, testInfo),

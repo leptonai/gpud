@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -139,6 +140,21 @@ func TestCheckHealthz(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckHealthzTruncatedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, err := w.Write([]byte(`{"status":"ok"}`))
+		assert.NoError(t, err)
+	}))
+	defer srv.Close()
+
+	err := CheckHealthz(context.Background(), srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to read healthz response")
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
 func TestCheckHealthzInvalidURL(t *testing.T) {

@@ -102,6 +102,16 @@ func newTestCLIContext(t *testing.T, values cliFlagValues) *cli.Context {
 	return cli.NewContext(app, set, nil)
 }
 
+func TestCommand_RejectsInvalidLogLevel(t *testing.T) {
+	t.Setenv("GPUD_TOKEN", "")
+	ctx := newTestCLIContext(t, cliFlagValues{
+		stringFlags: map[string]string{"log-level": "invalid-level"},
+	})
+
+	err := Command(ctx)
+	require.ErrorContains(t, err, "invalid-level")
+}
+
 func TestCommand_SuccessPath(t *testing.T) {
 	tmpDir := t.TempDir()
 
@@ -476,4 +486,79 @@ func TestCommand_InvalidInfinibandJSON(t *testing.T) {
 
 	err := Command(ctx)
 	require.Error(t, err)
+}
+
+func TestCommand_InvalidConfigurationJSON(t *testing.T) {
+	tests := []struct {
+		name string
+		flag string
+	}{
+		{name: "nvlink expected link states", flag: "nvlink-expected-link-states"},
+		{name: "nfs checker configs", flag: "nfs-checker-configs"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestCLIContext(t, cliFlagValues{
+				stringFlags: map[string]string{
+					"data-dir": t.TempDir(),
+					tt.flag:    "{",
+				},
+			})
+
+			err := Command(ctx)
+			require.ErrorContains(t, err, "unexpected end of JSON input")
+		})
+	}
+}
+
+func TestCommand_InvalidEventThresholds(t *testing.T) {
+	t.Setenv("GPUD_TOKEN", "")
+
+	tests := []struct {
+		name    string
+		flag    string
+		value   string
+		wantErr string
+	}{
+		{
+			name:    "null xid thresholds",
+			flag:    "xid-thresholds",
+			value:   `null`,
+			wantErr: "invalid xid thresholds: expected JSON object",
+		},
+		{
+			name:    "nonnumeric xid reboot threshold",
+			flag:    "xid-thresholds",
+			value:   `{"overrides":{"94":{"rebootThreshold":"bad"}}}`,
+			wantErr: "invalid xid thresholds",
+		},
+		{
+			name:    "negative xid",
+			flag:    "xid-thresholds",
+			value:   `{"overrides":{"-1":{"rebootThreshold":1}}}`,
+			wantErr: "invalid xid thresholds for -1: event ID must be non-negative",
+		},
+		{
+			name:    "negative sxid",
+			flag:    "sxid-thresholds",
+			value:   `{"overrides":{"-1":{"rebootThreshold":1}}}`,
+			wantErr: "invalid sxid thresholds for -1: event ID must be non-negative",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := newTestCLIContext(t, cliFlagValues{
+				stringFlags: map[string]string{
+					"data-dir":  t.TempDir(),
+					"log-level": "info",
+					tt.flag:     tt.value,
+				},
+			})
+
+			err := Command(ctx)
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
 }

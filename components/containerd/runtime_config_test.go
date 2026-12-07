@@ -125,10 +125,12 @@ func TestConfiguredRuntimeServiceNames(t *testing.T) {
 	require.NoError(t, os.WriteFile(script, []byte(`#!/bin/sh
 case "$1" in
 is-active)
+  if [ "$FAIL_UNITS" = "all" ] || { [ "$FAIL_UNITS" = "agent" ] && [ "$2" = "rke2-agent" ]; }; then exit 7; fi
   if [ "$2" = "$ACTIVE_UNIT" ]; then printf 'active\n'; exit 0; fi
   printf 'inactive\n'; exit 3
   ;;
 show)
+  if [ "$FAIL_UNITS" = "all" ] || { [ "$FAIL_UNITS" = "agent" ] && [ "$3" = "rke2-agent" ]; }; then exit 7; fi
   if [ "$3" = "$STARTED_UNIT" ]; then
     printf 'InactiveExitTimestamp=%s\n' "$(date -u '+%a %Y-%m-%d %H:%M:%S UTC')"
   else
@@ -139,13 +141,17 @@ show)
 esac
 `), 0o700))
 
-	newComponent := func(t *testing.T, activeUnit, startedUnit string) *component {
+	newComponent := func(t *testing.T, activeUnit, startedUnit string, failUnits ...string) *component {
 		t.Helper()
+		failureMode := ""
+		if len(failUnits) > 0 {
+			failureMode = failUnits[0]
+		}
 		comp, err := New(&components.GPUdInstance{
 			RootCtx: context.Background(),
 			Containerd: configcommon.ContainerdConfig{
 				ServiceName:       "rke2-agent, rke2-server",
-				SystemctlCommands: "ACTIVE_UNIT=" + activeUnit + " STARTED_UNIT=" + startedUnit + " sh '" + script + "'",
+				SystemctlCommands: "ACTIVE_UNIT=" + activeUnit + " STARTED_UNIT=" + startedUnit + " FAIL_UNITS=" + failureMode + " sh '" + script + "'",
 			},
 		})
 		require.NoError(t, err)
@@ -176,5 +182,26 @@ esac
 		require.NoError(t, err)
 		require.NotNil(t, uptime)
 		require.Less(t, *uptime, defaultActivenssCheckUptimeThreshold)
+	})
+
+	t.Run("failed agent query falls back to server", func(t *testing.T) {
+		c := newComponent(t, "rke2-server", "rke2-server", "agent")
+		active, err := c.checkServiceActiveFunc(context.Background())
+		require.NoError(t, err)
+		require.True(t, active)
+		uptime, err := c.getContainerdUptimeFunc()
+		require.NoError(t, err)
+		require.NotNil(t, uptime)
+		require.Less(t, *uptime, defaultActivenssCheckUptimeThreshold)
+	})
+
+	t.Run("all unit queries fail", func(t *testing.T) {
+		c := newComponent(t, "", "", "all")
+		active, err := c.checkServiceActiveFunc(context.Background())
+		require.Error(t, err)
+		require.False(t, active)
+		uptime, err := c.getContainerdUptimeFunc()
+		require.Error(t, err)
+		require.Nil(t, uptime)
 	})
 }

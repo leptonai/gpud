@@ -240,6 +240,61 @@ func TestNormalizeComponentNameToMetricSubsystem(t *testing.T) {
 	}
 }
 
+func TestRegisterHealthStateMetrics_CacheAndRetry(t *testing.T) {
+	oldRegisterer := defaultRegisterer
+	oldMetrics := registeredHealthStateMetrics
+	t.Cleanup(func() {
+		defaultRegisterer = oldRegisterer
+		registeredHealthStateMetrics = oldMetrics
+	})
+
+	defaultRegisterer = &limitedRegisterer{
+		Registry:                prometheus.NewRegistry(),
+		maxRegistrationsAllowed: 0,
+	}
+	registeredHealthStateMetrics = make(map[string]HealthStateSetter)
+	const componentName = "test-cache-retry"
+
+	setter, err := RegisterHealthStateMetrics(componentName)
+	require.Error(t, err)
+	require.Nil(t, setter)
+	_, cached := registeredHealthStateMetrics[componentName]
+	require.False(t, cached)
+
+	registry := prometheus.NewRegistry()
+	defaultRegisterer = registry
+	setter, err = RegisterHealthStateMetrics(componentName)
+	require.NoError(t, err)
+	require.NotNil(t, setter)
+
+	cachedSetter, err := RegisterHealthStateMetrics(componentName)
+	require.NoError(t, err)
+	require.Same(t, setter, cachedSetter)
+
+	cachedSetter.Set(v1.HealthStateTypeDegraded)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 3)
+	want := map[string]float64{
+		"test_cache_retry_health_state_healthy":   0,
+		"test_cache_retry_health_state_unhealthy": 0,
+		"test_cache_retry_health_state_degraded":  1,
+	}
+	for _, family := range families {
+		value, ok := want[family.GetName()]
+		require.True(t, ok, "unexpected metric %s", family.GetName())
+		require.Len(t, family.GetMetric(), 1)
+		metric := family.GetMetric()[0]
+		require.Len(t, metric.GetLabel(), 1)
+		assert.Equal(t, MetricComponentLabelKey, metric.GetLabel()[0].GetName())
+		assert.Equal(t, componentName, metric.GetLabel()[0].GetValue())
+		require.NotNil(t, metric.GetGauge())
+		assert.Equal(t, value, metric.GetGauge().GetValue(), family.GetName())
+		delete(want, family.GetName())
+	}
+	assert.Empty(t, want)
+}
+
 func Test_registerHealthStateMetrics(t *testing.T) {
 	// Create a mock registry using testutil helper
 	registry := prometheus.NewRegistry()

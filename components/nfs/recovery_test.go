@@ -52,6 +52,49 @@ func TestRecoveryWithoutKernelOK(t *testing.T) {
 	require.Equal(t, apiv1.HealthStateTypeDegraded, c.Check().HealthStateType())
 }
 
+func TestRecoveryDispatchAndLateCancellation(t *testing.T) {
+	t.Run("default runner", func(t *testing.T) {
+		c, _ := recoveryComponent(t)
+		var runner *pkgnfschecker.RecoveryRunner
+		var request pkgnfschecker.RecoveryRequest
+		calls := 0
+		patch := mockey.Mock((*pkgnfschecker.RecoveryRunner).Run).To(func(r *pkgnfschecker.RecoveryRunner, _ context.Context, req pkgnfschecker.RecoveryRequest) error {
+			calls++
+			runner = r
+			request = req
+			return nil
+		}).Build()
+		defer patch.UnPatch()
+
+		result := c.Check()
+		require.Equal(t, 1, calls)
+		require.Same(t, &c.recoveryRunner, runner)
+		require.Equal(t, []string{"192.0.2.1"}, request.Servers)
+		require.Equal(t, c.getGroupConfigsFunc(), request.Configs)
+		require.Equal(t, c.nfsHostRoot, request.HostRoot)
+		require.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
+	})
+
+	t.Run("canceled during recheck", func(t *testing.T) {
+		c, _ := recoveryComponent(t)
+		c.recoverNFS = func(context.Context, pkgnfschecker.RecoveryRequest) error { return nil }
+		getConfigs := c.getGroupConfigsFunc
+		calls := 0
+		c.getGroupConfigsFunc = func() pkgnfschecker.Configs {
+			calls++
+			if calls == 2 {
+				c.cancel()
+			}
+			return getConfigs()
+		}
+
+		result := c.Check()
+		require.Equal(t, 2, calls)
+		require.Equal(t, apiv1.HealthStateTypeDegraded, result.HealthStateType())
+		require.Contains(t, result.Summary(), "recovery verification canceled")
+	})
+}
+
 func TestRecoveryRetainsOtherFailures(t *testing.T) {
 	for _, name := range []string{eventNFSLockReclaimFailed, eventNFSWritebackHang} {
 		t.Run(name, func(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -1257,4 +1258,66 @@ func TestComponentStartExitsOnCanceledContext(t *testing.T) {
 		defer c.lastMu.RUnlock()
 		return c.lastCheckResult != nil
 	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestComponentStartTickerRechecks(t *testing.T) {
+	mockey.PatchConvey("ticker triggers a Docker health recheck", t, func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		ticks := make(chan time.Time, 1)
+		ticker.C = ticks
+		mockey.Mock(time.NewTicker).To(func(_ time.Duration) *time.Ticker {
+			return ticker
+		}).Build()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := make(chan int, 2)
+		callCount := 0 // Only the background check calls this function.
+		c := &component{
+			ctx:    ctx,
+			cancel: cancel,
+			checkDependencyInstalledFunc: func() bool {
+				callCount++
+				calls <- callCount
+				return callCount > 1
+			},
+			checkDockerRunningFunc: func(context.Context) bool { return false },
+		}
+
+		waitCall := func(want int) {
+			t.Helper()
+			select {
+			case got := <-calls:
+				require.Equal(t, want, got)
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for Docker check")
+			}
+		}
+		waitResult := func(want apiv1.HealthStateType) *checkResult {
+			t.Helper()
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				c.lastMu.RLock()
+				result := c.lastCheckResult
+				c.lastMu.RUnlock()
+				if result != nil && result.HealthStateType() == want {
+					return result
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("timed out waiting for Docker health result")
+			return nil
+		}
+
+		require.NoError(t, c.Start())
+		waitCall(1)
+		first := waitResult(apiv1.HealthStateTypeHealthy)
+		assert.Equal(t, "docker not installed", first.Summary())
+
+		ticks <- time.Now()
+		waitCall(2)
+		second := waitResult(apiv1.HealthStateTypeUnhealthy)
+		assert.Equal(t, "docker installed but docker is not running", second.Summary())
+	})
 }

@@ -11,11 +11,22 @@ import (
 	"github.com/stretchr/testify/require"
 
 	nvmlerrors "github.com/leptonai/gpud/pkg/nvidia/errors"
+	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/testutil"
 )
 
+type minorNumberErrorDevice struct {
+	device.Device
+}
+
+func (d minorNumberErrorDevice) GetMinorNumber() (int, nvml.Return) {
+	return 0, nvml.ERROR_UNKNOWN
+}
+
 func TestDaemonPersistenceModes(t *testing.T) {
 	procRoot := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "stat"), nil, 0o644))
+	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "not-a-pid"), 0o755))
 	firstPIDRoot := filepath.Join(procRoot, "122")
 	require.NoError(t, os.MkdirAll(filepath.Join(firstPIDRoot, "fd"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(firstPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
@@ -52,6 +63,29 @@ func TestDaemonPersistenceModesErrors(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(partialPIDRoot, "fd")))
 	_, err = daemonPersistenceModes(partialRoot)
 	require.Error(t, err)
+
+	badFDRoot := t.TempDir()
+	badPIDRoot := filepath.Join(badFDRoot, "321")
+	require.NoError(t, os.MkdirAll(filepath.Join(badPIDRoot, "fd"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(badPIDRoot, "cmdline"), []byte("nvidia-persistenced\x00"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(badPIDRoot, "fd", "7"), nil, 0o644))
+	modes, err := daemonPersistenceModes(badFDRoot)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "file descriptor 7 for pid 321")
+	assert.Nil(t, modes)
+}
+
+func TestGetPersistenceModeMinorNumberError(t *testing.T) {
+	dev := minorNumberErrorDevice{Device: testutil.CreatePersistenceModeDevice("test-uuid", nvml.FEATURE_ENABLED, nvml.SUCCESS)}
+	mode, err := GetPersistenceMode("test-uuid", dev)
+	require.NoError(t, err)
+	assert.Equal(t, PersistenceMode{
+		UUID:        "test-uuid",
+		BusID:       "test-pci",
+		Enabled:     true,
+		Supported:   true,
+		minorNumber: -1,
+	}, mode)
 }
 
 func TestGetPersistenceMode(t *testing.T) {
@@ -113,6 +147,13 @@ func TestGetPersistenceMode(t *testing.T) {
 			expectError:           true,
 			expectedErrorContains: "GPU lost",
 		},
+		{
+			name:                  "GPU requires reset",
+			persistenceMode:       nvml.FEATURE_DISABLED,
+			persistenceModeRet:    nvml.ERROR_RESET_REQUIRED,
+			expectError:           true,
+			expectedErrorContains: "GPU requires reset",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -132,6 +173,9 @@ func TestGetPersistenceMode(t *testing.T) {
 				}
 				if tc.persistenceModeRet == nvml.ERROR_GPU_IS_LOST {
 					assert.True(t, errors.Is(err, nvmlerrors.ErrGPULost), "Expected GPU lost error")
+				}
+				if tc.persistenceModeRet == nvml.ERROR_RESET_REQUIRED {
+					assert.True(t, errors.Is(err, nvmlerrors.ErrGPURequiresReset), "Expected GPU requires reset error")
 				}
 			} else {
 				assert.NoError(t, err)

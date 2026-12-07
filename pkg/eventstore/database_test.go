@@ -1058,6 +1058,22 @@ func TestInvalidJSONHandling(t *testing.T) {
 	_, err = bucket.Get(ctx, baseTime.Add(-time.Hour))
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to unmarshal")
+
+	latest, err := bucket.Latest(ctx)
+	assert.Nil(t, latest)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "failed to unmarshal extra info")
+	}
+
+	found, err := bucket.Find(ctx, Event{
+		Time: baseTime.Add(time.Second),
+		Name: "test",
+		Type: string(apiv1.EventTypeWarning),
+	})
+	assert.Nil(t, found)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "failed to unmarshal extra info")
+	}
 }
 
 func TestLongEventFields(t *testing.T) {

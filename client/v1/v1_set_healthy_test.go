@@ -267,6 +267,13 @@ func TestSetHealthyComponents_InvalidURL(t *testing.T) {
 	assert.Contains(t, err.Error(), "parse")
 }
 
+func TestSetHealthyComponents_NilContext(t *testing.T) {
+	result, err := SetHealthyComponents(nil, "http://localhost:8080", []string{"disk"}) //nolint:staticcheck // Intentionally exercise the nil context error path.
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to create request")
+	assert.Nil(t, result)
+}
+
 func TestSetHealthyComponents_ContextCancellation(t *testing.T) {
 	// Create a server that delays response
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

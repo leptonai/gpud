@@ -22,6 +22,55 @@ import (
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
+func TestNew_NVSwitchDetection(t *testing.T) {
+	lockMockeyPatch(t)
+
+	tests := []struct {
+		name         string
+		deviceCount  int
+		pciLines     []string
+		pciErr       error
+		smiLines     []string
+		smiErr       error
+		want         bool
+		wantPCICalls int
+		wantSMICalls int
+	}{
+		{name: "single device", deviceCount: 1},
+		{name: "PCI detects switch", deviceCount: 2, pciLines: []string{"switch"}, want: true, wantPCICalls: 1},
+		{name: "PCI error falls back to SMI", deviceCount: 2, pciErr: errors.New("PCI failed"), smiLines: []string{"switch"}, want: true, wantPCICalls: 1, wantSMICalls: 1},
+		{name: "both discovery methods fail", deviceCount: 2, pciErr: errors.New("PCI failed"), smiErr: errors.New("SMI failed"), wantPCICalls: 1, wantSMICalls: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchRun(func() {
+				pciCalls, smiCalls := 0, 0
+				mockey.Mock(ListPCINVSwitches).To(func(context.Context) ([]string, error) {
+					pciCalls++
+					return tt.pciLines, tt.pciErr
+				}).Build()
+				mockey.Mock(CountSMINVSwitches).To(func(context.Context) ([]string, error) {
+					smiCalls++
+					return tt.smiLines, tt.smiErr
+				}).Build()
+
+				comp, err := New(&components.GPUdInstance{
+					RootCtx:      context.Background(),
+					NVMLInstance: &mockNVMLInstance{deviceCount: tt.deviceCount},
+				})
+				require.NoError(t, err)
+				defer func() { assert.NoError(t, comp.Close()) }()
+				c, ok := comp.(*component)
+				require.True(t, ok)
+				assert.Equal(t, tt.want, c.checkNVSwitchExistsFunc())
+				assert.Equal(t, tt.wantPCICalls, pciCalls)
+				assert.Equal(t, tt.wantSMICalls, smiCalls)
+			})
+		})
+	}
+}
+
 func TestCheckFMExists_Mockey(t *testing.T) {
 	lockMockeyPatch(t)
 

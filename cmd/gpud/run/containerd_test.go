@@ -42,3 +42,14 @@ func TestCommandRejectsNegativeDanglingPodGrace(t *testing.T) {
 	err := Command(cli.NewContext(nil, set, nil))
 	require.ErrorContains(t, err, "containerd-dangling-pod-grace-period must not be negative")
 }
+
+func TestCommandRejectsInvalidContainerdEndpoint(t *testing.T) {
+	t.Setenv("GPUD_TOKEN", "")
+	set := flag.NewFlagSet("run", flag.ContinueOnError)
+	set.String("log-level", "info", "")
+	set.String("containerd-endpoint", "tcp://localhost:1234", "")
+
+	err := Command(cli.NewContext(nil, set, nil))
+	require.ErrorContains(t, err, "containerd endpoint must be unix:///absolute/socket/path")
+	require.ErrorContains(t, err, "tcp://localhost:1234")
+}

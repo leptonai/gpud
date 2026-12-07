@@ -2,32 +2,82 @@ package session
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
+	gpudmanager "github.com/leptonai/gpud/pkg/gpud-manager"
+	"github.com/leptonai/gpud/pkg/gpud-manager/controllers"
+	"github.com/leptonai/gpud/pkg/gpud-manager/packages"
 )
 
+func TestSession_processPackageStatus_ControllerResults(t *testing.T) {
+	previousController := gpudmanager.GlobalController
+	t.Cleanup(func() { gpudmanager.GlobalController = previousController })
+	gpudmanager.GlobalController = controllers.NewPackageController(make(chan packages.PackageInfo))
+
+	t.Run("maps package statuses", func(t *testing.T) {
+		mockey.PatchConvey("maps controller results", t, func() {
+			mockey.Mock((*controllers.PackageController).Status).To(func(_ *controllers.PackageController, _ context.Context) ([]packages.PackageStatus, error) {
+				return []packages.PackageStatus{
+					{Name: "skipped", Skipped: true, IsInstalled: true, Installing: true, Status: true, CurrentVersion: "1"},
+					{Name: "installed", IsInstalled: true, Installing: true, CurrentVersion: "2"},
+					{Name: "installing", Installing: true, Status: true, CurrentVersion: "3"},
+					{Name: "unknown", CurrentVersion: "4"},
+				}, nil
+			}).Build()
+
+			response := &Response{}
+			restartExitCode := -1
+			handledAsync := (&Session{}).processRequest(context.Background(), "package-status-success", Request{Method: "packageStatus"}, response, &restartExitCode)
+			assert.False(t, handledAsync)
+			assert.Equal(t, -1, restartExitCode)
+			assert.Empty(t, response.Error)
+			assert.Equal(t, []apiv1.PackageStatus{
+				{Name: "skipped", Phase: apiv1.SkippedPhase, Status: "Healthy", CurrentVersion: "1"},
+				{Name: "installed", Phase: apiv1.InstalledPhase, Status: "Unhealthy", CurrentVersion: "2"},
+				{Name: "installing", Phase: apiv1.InstallingPhase, Status: "Healthy", CurrentVersion: "3"},
+				{Name: "unknown", Phase: apiv1.UnknownPhase, Status: "Unhealthy", CurrentVersion: "4"},
+			}, response.PackageStatus)
+		})
+	})
+
+	t.Run("propagates controller error", func(t *testing.T) {
+		mockey.PatchConvey("reports controller error", t, func() {
+			statusErr := errors.New("status unavailable")
+			mockey.Mock((*controllers.PackageController).Status).To(func(_ *controllers.PackageController, _ context.Context) ([]packages.PackageStatus, error) {
+				return nil, statusErr
+			}).Build()
+
+			response := &Response{}
+			restartExitCode := -1
+			handledAsync := (&Session{}).processRequest(context.Background(), "package-status-error", Request{Method: "packageStatus"}, response, &restartExitCode)
+			assert.False(t, handledAsync)
+			assert.Equal(t, -1, restartExitCode)
+			assert.Equal(t, statusErr.Error(), response.Error)
+			assert.Empty(t, response.PackageStatus)
+		})
+	})
+}
+
 func TestSession_processPackageStatus(t *testing.T) {
-	t.Run("handles package status with mock dependencies", func(t *testing.T) {
-		// Note: This test demonstrates the structure, but processPackageStatus
-		// uses a global controller (gpudmanager.GlobalController) which makes
-		// it difficult to test without refactoring to accept an interface.
-		// In production code, the controller should be injected as a dependency.
+	t.Run("handles empty package status", func(t *testing.T) {
+		previousController := gpudmanager.GlobalController
+		t.Cleanup(func() {
+			gpudmanager.GlobalController = previousController
+		})
+		gpudmanager.GlobalController = controllers.NewPackageController(make(chan packages.PackageInfo))
 
-		session := &Session{
-			ctx: context.Background(),
-		}
-
+		session := &Session{ctx: context.Background()}
 		response := &Response{}
 
-		// We can't easily test the actual package status without mocking the global controller
-		// This would require refactoring processPackageStatus to accept a controller interface
-		// For now, we document this as a limitation
+		session.processPackageStatus(context.Background(), response)
 
-		assert.NotNil(t, session)
-		assert.NotNil(t, response)
+		assert.Empty(t, response.Error)
+		assert.Len(t, response.PackageStatus, 0)
 	})
 
 	t.Run("package status phase mapping", func(t *testing.T) {

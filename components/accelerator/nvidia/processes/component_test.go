@@ -9,6 +9,7 @@ import (
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/NVIDIA/go-nvml/pkg/nvml/mock"
+	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -175,6 +176,51 @@ func TestStartAndClose(t *testing.T) {
 	// Test Close method
 	err = comp.Close()
 	assert.NoError(t, err)
+}
+
+func TestStart_TickerRechecks(t *testing.T) {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	ticks := make(chan time.Time, 1)
+	ticker.C = ticks
+	durations := make(chan time.Duration, 1)
+	patch := mockey.Mock(time.NewTicker).To(func(d time.Duration) *time.Ticker {
+		durations <- d
+		return ticker
+	}).Build()
+	defer patch.UnPatch()
+
+	checks := make(chan struct{}, 2)
+	instance := &mockNVMLInstance{
+		nvmlExists: true,
+		devicesFunc: func() map[string]device.Device {
+			checks <- struct{}{}
+			return map[string]device.Device{}
+		},
+	}
+	comp, err := New(&components.GPUdInstance{RootCtx: context.Background(), NVMLInstance: instance})
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, comp.Close()) }()
+	require.NoError(t, comp.Start())
+
+	select {
+	case duration := <-durations:
+		assert.Equal(t, time.Minute, duration)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ticker creation")
+	}
+	waitCheck := func() {
+		t.Helper()
+		select {
+		case <-checks:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for process check")
+		}
+	}
+	waitCheck()
+	ticks <- time.Now()
+	waitCheck()
+	assert.NoError(t, comp.Close())
 }
 
 func TestEvents(t *testing.T) {

@@ -259,6 +259,36 @@ Following text`), "test_plugin", "auto")
 		require.Contains(t, logContent, "trigger=auto")
 		require.Equal(t, 2, strings.Count(logContent, `{"status": "healthy"}`))
 	})
+
+	t.Run("log path parent does not exist", func(t *testing.T) {
+		po := &PluginOutputParseConfig{
+			LogPath: filepath.Join(t.TempDir(), "missing", "plugin.log"),
+			JSONPaths: []JSONPath{
+				{Field: "health", Query: "$.status"},
+			},
+		}
+
+		result, err := po.extractExtraInfo([]byte(`{"status": "healthy"}`), "health_check", "manual")
+		require.Nil(t, result)
+		require.ErrorContains(t, err, "failed to open log file:")
+	})
+
+	t.Run("log path write fails", func(t *testing.T) {
+		if _, err := os.Stat("/dev/full"); err != nil {
+			t.Skip("/dev/full is unavailable")
+		}
+
+		po := &PluginOutputParseConfig{
+			LogPath: "/dev/full",
+			JSONPaths: []JSONPath{
+				{Field: "health", Query: "$.status"},
+			},
+		}
+
+		result, err := po.extractExtraInfo([]byte(`{"status": "healthy"}`), "health_check", "manual")
+		require.Nil(t, result)
+		require.ErrorContains(t, err, "failed to write to log file:")
+	})
 }
 
 func TestParseFirstJSON(t *testing.T) {

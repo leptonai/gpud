@@ -234,6 +234,15 @@ func TestDeduper(t *testing.T) {
 	})
 }
 
+func TestWatchCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ch, err := watch(ctx, [][]string{{"echo", "test"}}, defaultCacheExpiration, defaultCachePurgeInterval)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Nil(t, ch)
+}
+
 func TestWatcher(t *testing.T) {
 	t.Run("new watcher with empty commands", func(t *testing.T) {
 		w, err := newWatcher([][]string{})
@@ -360,6 +369,69 @@ func TestWatchFabricManagerLogs(t *testing.T) {
 		assert.True(t, messages["[INFO] [tid 1803] Different second"], "should have the different second line")
 		assert.True(t, messages["[INFO] [tid 1803] Different message"], "should have the different message line")
 	})
+}
+
+type trackingCloseProcess struct {
+	*mockProcess
+	closeCalls int
+	closeCtx   context.Context
+}
+
+func (p *trackingCloseProcess) Close(ctx context.Context) error {
+	p.closeCalls++
+	p.closeCtx = ctx
+	return p.closeErr
+}
+
+func TestReadCanceledAndWaitCloseError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	input := strings.NewReader("[Feb 25 2025 13:59:45] [INFO] pending message\n")
+	p := &trackingCloseProcess{mockProcess: &mockProcess{
+		stdoutReader: input,
+		closeErr:     errors.New("close failed"),
+	}}
+	ch := make(chan logLine)
+
+	read(ctx, p, defaultCacheExpiration, defaultCachePurgeInterval, ch)
+	assert.Equal(t, 0, input.Len(), "the pending line should be read")
+	_, open := <-ch
+	assert.False(t, open, "read should close the channel without delivering the canceled line")
+
+	wait(ctx, p)
+	assert.Equal(t, 1, p.closeCalls, "wait should close the process once even on error")
+	assert.Same(t, ctx, p.closeCtx)
+}
+
+func TestReadDropsLineWhenChannelFull(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p, err := process.New(
+		process.WithCommand("echo", "[Feb 25 2025 13:59:45] [INFO] new message"),
+		process.WithRunAsBashScript(),
+		process.WithRunBashInline(),
+	)
+	require.NoError(t, err)
+	require.NoError(t, p.Start(ctx))
+	defer func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Logf("Failed to close process: %v", err)
+		}
+	}()
+
+	sentinel := logLine{ts: time.Date(2025, time.February, 24, 12, 0, 0, 0, time.UTC), content: "already queued"}
+	ch := make(chan logLine, 1)
+	ch <- sentinel
+
+	read(ctx, p, defaultCacheExpiration, defaultCachePurgeInterval, ch)
+	require.NoError(t, ctx.Err(), "read should finish without waiting for channel space")
+	got, open := <-ch
+	require.True(t, open, "the queued line should remain available")
+	assert.Equal(t, sentinel, got)
+	_, open = <-ch
+	assert.False(t, open, "read should close the channel after dropping the new line")
 }
 
 func TestErrorHandling(t *testing.T) {

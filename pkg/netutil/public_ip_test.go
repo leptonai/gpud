@@ -271,6 +271,13 @@ func TestDiscoverPublicIPInvalidURL(t *testing.T) {
 	}
 }
 
+func TestDiscoverPublicIPMalformedURL(t *testing.T) {
+	ip, err := discoverPublicIP("http://example.com/%zz")
+
+	assert.Empty(t, ip)
+	assert.ErrorContains(t, err, "invalid URL escape")
+}
+
 // TestDiscoverPublicIPContextCancellation tests proper handling of context cancellation
 func TestDiscoverPublicIPContextCancellation(t *testing.T) {
 	// Create a server with a long delay

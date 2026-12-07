@@ -48,6 +48,18 @@ func TestNFSUsageSnapshot(t *testing.T) {
 	assert.Nil(t, CachedNFSUsage("host-df", part), "successful scans remove disappeared mounts")
 }
 
+func TestNFSUsageSnapshotFiltersLocalFilesystems(t *testing.T) {
+	previous := latestNFSUsage.Swap(nil)
+	t.Cleanup(func() { latestNFSUsage.Store(previous) })
+
+	local := Partition{Device: "/dev/sda1", MountPoint: "/local", Fstype: "ext4", Mounted: true, Usage: &Usage{TotalBytes: 2000, UsedBytes: 800}}
+	remote := Partition{Device: "server:/export", MountPoint: "/remote", Fstype: "nfs4", Mounted: true, Usage: &Usage{TotalBytes: 1000, UsedBytes: 400}}
+	PublishNFSUsage("host-df", Partitions{local, remote})
+
+	assert.Nil(t, CachedNFSUsage("host-df", local))
+	assert.Equal(t, remote.Usage, CachedNFSUsage("host-df", remote))
+}
+
 func TestNFSUsageSnapshotConcurrentReaders(t *testing.T) {
 	previous := latestNFSUsage.Swap(nil)
 	t.Cleanup(func() { latestNFSUsage.Store(previous) })

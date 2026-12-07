@@ -4245,6 +4245,21 @@ func TestDanglingPodCount(t *testing.T) {
 		assert.Equal(t, 1, c.danglingPodCount(pods, absent, goneAgain.Add(danglingPodAbsentGrace+time.Minute)))
 	})
 
+	t.Run("sandbox without ID resets absence on pod reappearance", func(t *testing.T) {
+		c := &component{danglingPodAbsentGrace: danglingPodAbsentGrace}
+		pods := []PodSandbox{readySandbox("", "flap")}
+		absent := []kubeletPodStatus{}
+		present := []kubeletPodStatus{{Name: "flap", Namespace: "default"}}
+
+		assert.Equal(t, 0, c.danglingPodCount(pods, absent, now))
+		assert.Equal(t, 1, c.danglingPodCount(pods, absent, now.Add(danglingPodAbsentGrace)))
+		assert.Equal(t, 0, c.danglingPodCount(pods, present, now.Add(danglingPodAbsentGrace+time.Minute)))
+		goneAgain := now.Add(danglingPodAbsentGrace + 2*time.Minute)
+		assert.Equal(t, 0, c.danglingPodCount(pods, absent, goneAgain))
+		assert.Equal(t, 0, c.danglingPodCount(pods, absent, goneAgain.Add(danglingPodAbsentGrace-time.Second)))
+		assert.Equal(t, 1, c.danglingPodCount(pods, absent, goneAgain.Add(danglingPodAbsentGrace)))
+	})
+
 	t.Run("non-ready sandboxes are not counted and are forgotten", func(t *testing.T) {
 		c := &component{danglingPodAbsentGrace: danglingPodAbsentGrace}
 		pods := []PodSandbox{readySandbox("id-flip", "flip")}

@@ -77,4 +77,23 @@ func TestReadInstanceIDFallback(t *testing.T) {
 				"a cloud-init placeholder must not hide a later valid instance ID")
 		})
 	}
+
+	for _, tt := range []struct {
+		name string
+		id   string
+	}{
+		{name: "invalid firebird prefix", id: "xx.00000000000000000000000000"},
+		{name: "firebird ulid overflow", id: "bm.80000000000000000000000000"},
+		{name: "invalid crockford character", id: "bm.0!000000000000000000000000"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			idPath := filepath.Join(dir, "instance-id")
+			laterPath := filepath.Join(dir, "later-instance-id")
+			require.NoError(t, os.WriteFile(idPath, []byte(tt.id), 0o600))
+			require.NoError(t, os.WriteFile(laterPath, []byte("later-instance-id"), 0o600))
+
+			assert.Equal(t, tt.id, readInstanceIDFallback([]string{dir, idPath, laterPath}))
+		})
+	}
 }

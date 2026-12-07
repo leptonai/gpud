@@ -8,6 +8,37 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFlattenParentDeviceName(t *testing.T) {
+	tests := []struct {
+		name string
+		blks BlockDevices
+		want FlattenedBlockDevices
+	}{
+		{
+			name: "top-level device retains explicit parent",
+			blks: BlockDevices{{Name: "/dev/sda1", ParentDeviceName: "/dev/sda"}},
+			want: FlattenedBlockDevices{{Name: "/dev/sda1", Parents: []string{"/dev/sda"}}},
+		},
+		{
+			name: "nested device uses enclosing parent",
+			blks: BlockDevices{{
+				Name:     "/dev/sda",
+				Children: []BlockDevice{{Name: "/dev/sda1", ParentDeviceName: "/dev/other"}},
+			}},
+			want: FlattenedBlockDevices{
+				{Name: "/dev/sda", Children: []string{"/dev/sda1"}},
+				{Name: "/dev/sda1", Parents: []string{"/dev/sda"}},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.blks.Flatten())
+		})
+	}
+}
+
 func TestParseFlatten(t *testing.T) {
 	t.Parallel()
 
