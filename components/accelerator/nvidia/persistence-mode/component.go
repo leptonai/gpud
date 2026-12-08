@@ -61,6 +61,7 @@ type component struct {
 	eventBucket eventstore.Bucket
 
 	checkMu    sync.Mutex
+	closed     bool
 	inspection inspectionWindow
 
 	lastMu          sync.RWMutex
@@ -81,7 +82,7 @@ func New(gpudInstance *components.GPUdInstance) (components.Component, error) {
 		procRoot:                   "/proc",
 	}
 	if gpudInstance.DBRW != nil {
-		c.inspection.restore(cctx, gpudInstance.DBRW, host.BootID())
+		c.inspection = newInspectionWindow(gpudInstance.DBRW, host.BootID())
 	}
 
 	if gpudInstance.EventStore != nil {
@@ -157,17 +158,31 @@ func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 
 	c.cancel()
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
 
 	if c.eventBucket != nil {
 		c.eventBucket.Close()
 	}
 
-	return nil
+	return c.inspection.close(context.WithoutCancel(c.ctx))
 }
 
 func (c *component) Check() components.CheckResult {
 	c.checkMu.Lock()
 	defer c.checkMu.Unlock()
+	if c.closed {
+		c.lastMu.RLock()
+		defer c.lastMu.RUnlock()
+		if c.lastCheckResult == nil {
+			return &checkResult{ts: c.getTimeNowFunc().UTC(), Evaluation: apiv1.NotEvaluated(apiv1.NotEvaluatedNoData), health: apiv1.HealthStateTypeHealthy, reason: "no data yet"}
+		}
+		return c.lastCheckResult
+	}
 	log.Logger.Infow("checking nvidia gpu persistence mode")
 
 	now := c.getTimeNowFunc()
@@ -181,17 +196,31 @@ func (c *component) Check() components.CheckResult {
 		if cr.err != nil && cr.Evaluated != nil && *cr.Evaluated {
 			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedCollection)
 		}
-		inspect := c.inspection.observe(c.ctx, uptime, disabled)
-		if len(inspect) > 0 && cr.suggestedActions == nil {
+		inspect := c.inspection.observe(uptime, disabled)
+		if len(inspect) > 0 {
+			previous := cr.suggestedActions
 			cr.suggestedActions = &apiv1.SuggestedActions{
-				Description:   fmt.Sprintf("Persistence mode has been disabled for at least one hour on %s. Check the driver and nvidia-persistenced. If the host requires persistence, run nvidia-smi -i <GPU UUID> -pm 1 as root for each listed GPU and verify recovery.", strings.Join(inspect, ", ")),
+				Description:   fmt.Sprintf("Persistence mode has been disabled for at least one hour on %s. Check the host driver or driver container and nvidia-persistenced. If the host requires persistence, run nvidia-smi -i <GPU UUID> -pm 1 as root for each listed GPU and verify recovery.", strings.Join(inspect, ", ")),
 				RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection},
+			}
+			if previous != nil {
+				cr.suggestedActions.RepairActions = append(cr.suggestedActions.RepairActions, previous.RepairActions...)
+				cr.suggestedActions.Description += " " + previous.Description
 			}
 		}
 		c.lastMu.Lock()
 		c.lastCheckResult = cr
 		c.lastMu.Unlock()
 	}()
+
+	// Consume the checkpoint before observing devices. A transient storage error
+	// leaves this check retryable without stopping other GPUd components.
+	if err := c.inspection.restore(c.ctx, now); err != nil {
+		cr.err = fmt.Errorf("consume persistence mode checkpoint: %w", err)
+		cr.reason = "persistence mode check unavailable"
+		cr.health = apiv1.HealthStateTypeDegraded
+		return cr
+	}
 
 	inst, release := nvidianvml.Acquire(c.nvmlInstance)
 	defer release()
@@ -280,6 +309,7 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	if len(disabled) > 0 {
+		cr.disabledMessage = "Persistence mode disabled on " + strings.Join(disabled, ", ")
 		var err error
 		uptime, err = c.getBootElapsedFunc()
 		if err != nil {
@@ -383,7 +413,8 @@ type checkResult struct {
 	// tracks the suggested actions for the last check
 	suggestedActions *apiv1.SuggestedActions
 	// tracks the reason of the last check
-	reason string
+	reason          string
+	disabledMessage string
 }
 
 func (cr *checkResult) ComponentName() string {
@@ -453,6 +484,14 @@ func (cr *checkResult) HealthStates() apiv1.HealthStates {
 		Reason:     cr.reason,
 		Error:      cr.getError(),
 		Health:     cr.health,
+	}
+
+	if cr.disabledMessage != "" {
+		if state.Error == "" {
+			state.Error = cr.disabledMessage
+		} else {
+			state.Error = cr.disabledMessage + "; " + state.Error
+		}
 	}
 
 	// propagate suggested actions to health state if present

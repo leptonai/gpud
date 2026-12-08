@@ -1128,12 +1128,26 @@ func TestStart_PeriodicCheck(t *testing.T) {
 	}
 }
 
+func TestCloseBeforeFirstCheck(t *testing.T) {
+	c := mustComponent(t, mockComponent(t.Context(), nil, nil))
+	require.NoError(t, c.Close())
+	result := c.Check()
+	require.Equal(t, Name, result.ComponentName())
+	require.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
+	state := result.HealthStates()[0]
+	require.Equal(t, result.HealthStateType(), state.Health)
+	require.Equal(t, apiv1.NotEvaluated(apiv1.NotEvaluatedNoData), state.Evaluation)
+	require.Equal(t, "no data yet", state.Reason)
+}
+
 func TestClose(t *testing.T) {
 	ctx := context.Background()
 	component := mustComponent(t, mockComponent(ctx, nil, nil))
+	last := component.Check()
 
-	err := component.Close()
-	assert.NoError(t, err)
+	require.NoError(t, component.Close())
+	require.Same(t, last, component.Check())
+	require.NoError(t, component.Close())
 
 	// Check that context is canceled
 	select {

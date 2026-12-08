@@ -117,7 +117,7 @@ func checkHostProcView(procRoot string) error {
 		}
 		found = true
 		for opt := range strings.SplitSeq(f[3], ",") {
-			if v, ok := strings.CutPrefix(opt, "hidepid="); ok && v != "0" && v != "off" {
+			if v, ok := strings.CutPrefix(opt, "hidepid="); ok && v != "0" && v != "off" && v != "1" && v != "noaccess" {
 				return fmt.Errorf("procfs restricts process visibility: %s", opt)
 			}
 		}
