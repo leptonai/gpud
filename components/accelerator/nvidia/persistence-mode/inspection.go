@@ -15,7 +15,7 @@ const (
 	// Allow a missed poll or a short daemon restart. Longer gaps cannot
 	// establish that persistence remained disabled throughout.
 	maxObservationGap = 4 * checkInterval
-	inspectionKey     = Name + "/inspection"
+	inspectionKey     = Name + "/inspection-clean-shutdown"
 )
 
 type inspectionCheckpoint struct {
@@ -26,42 +26,53 @@ type inspectionCheckpoint struct {
 
 type inspectionWindow struct {
 	inspectionCheckpoint
-	db    *sql.DB
-	dirty bool
+	db              *sql.DB
+	restoreComplete bool
+	retryUntil      time.Time
 }
 
-func (w *inspectionWindow) restore(ctx context.Context, db *sql.DB, bootID string) {
-	w.BootID = bootID
-	if db == nil || bootID == "" {
-		return
+func newInspectionWindow(db *sql.DB, bootID string) inspectionWindow {
+	return inspectionWindow{inspectionCheckpoint: inspectionCheckpoint{BootID: bootID}, db: db}
+}
+
+func (w *inspectionWindow) restore(ctx context.Context, now time.Time) error {
+	if w.restoreComplete || w.db == nil || w.BootID == "" {
+		return nil
 	}
-	w.db = db
+	// After this gap even a valid checkpoint is too old to resume. Start
+	// observing devices again if storage stays unavailable.
+	if !w.retryUntil.IsZero() && now.After(w.retryUntil) {
+		w.restoreComplete = true
+		log.Logger.Warnw("persistence mode checkpoint expired during retry")
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	raw, err := metadata.ReadMetadata(ctx, db, inspectionKey)
+	// Consume the previous clean shutdown's snapshot before observing new
+	// samples. A crash or failed shutdown write then leaves no stale window.
+	raw, err := metadata.TakeMetadata(ctx, w.db, inspectionKey)
 	if err != nil {
-		// A previous checkpoint may exist. Overwrite it on the next
-		// observation, even if every GPU has already recovered.
-		w.dirty = true
-		log.Logger.Warnw("failed to read persistence mode observation window", "error", err)
-		return
+		if w.retryUntil.IsZero() {
+			w.retryUntil = now.Add(maxObservationGap)
+		}
+		return err
 	}
-	if raw == "" {
-		return
+	w.restoreComplete = true
+	if raw != "" {
+		var saved inspectionCheckpoint
+		if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+			log.Logger.Warnw("invalid persistence mode observation window", "error", err)
+		} else if saved.BootID == w.BootID && saved.LastBootElapsed > 0 {
+			w.inspectionCheckpoint = saved
+		}
 	}
-	var saved inspectionCheckpoint
-	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
-		log.Logger.Warnw("invalid persistence mode observation window", "error", err)
-	} else if saved.BootID == bootID && saved.LastBootElapsed > 0 {
-		w.inspectionCheckpoint = saved
-	}
-	w.dirty = true
+	return nil
 }
 
 // observe advances only UUIDs present in consecutive samples. A fresh map
 // drops GPUs that recovered, disappeared, or could not be checked.
-func (w *inspectionWindow) observe(ctx context.Context, bootElapsed time.Duration, disabled []string) []string {
-	if len(disabled) == 0 && len(w.DisabledFor) == 0 && !w.dirty {
+func (w *inspectionWindow) observe(bootElapsed time.Duration, disabled []string) []string {
+	if len(disabled) == 0 && len(w.DisabledFor) == 0 {
 		return nil
 	}
 	gap := bootElapsed - w.LastBootElapsed
@@ -78,26 +89,18 @@ func (w *inspectionWindow) observe(ctx context.Context, bootElapsed time.Duratio
 		}
 	}
 	w.LastBootElapsed, w.DisabledFor = bootElapsed, next
-	if w.db != nil {
-		err := w.save(ctx)
-		w.dirty = err != nil
-		if err != nil {
-			log.Logger.Warnw("failed to save persistence mode observation window", "error", err)
-		}
-	}
 	return inspect
 }
 
-func (w *inspectionWindow) save(ctx context.Context) error {
-	value := ""
-	if len(w.DisabledFor) > 0 {
-		b, err := json.Marshal(w.inspectionCheckpoint)
-		if err != nil {
-			return err
-		}
-		value = string(b)
+func (w *inspectionWindow) close(ctx context.Context) error {
+	if !w.restoreComplete || len(w.DisabledFor) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(w.inspectionCheckpoint)
+	if err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return metadata.SetMetadata(ctx, w.db, inspectionKey, value)
+	return metadata.SetMetadata(ctx, w.db, inspectionKey, string(b))
 }

@@ -63,6 +63,18 @@ func SetMetadata(ctx context.Context, dbRW *sql.DB, key string, value string) er
 	return setMetadata(ctx, dbRW, key, value)
 }
 
+// TakeMetadata atomically returns and removes a single-use metadata entry.
+func TakeMetadata(ctx context.Context, db *sql.DB, key string) (string, error) {
+	start := time.Now()
+	var value string
+	err := db.QueryRowContext(ctx, "DELETE FROM "+tableNameGPUdMetadata+" WHERE key = ? RETURNING COALESCE(value, '')", key).Scan(&value)
+	pkgmetricsrecorder.RecordSQLiteDelete(time.Since(start).Seconds())
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return value, err
+}
+
 // SetMetadataBatch makes the supplied fields visible together to readers.
 func SetMetadataBatch(ctx context.Context, dbRW *sql.DB, values map[string]string) error {
 	return writeMetadataBatch(ctx, dbRW, nil, values)

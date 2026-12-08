@@ -126,6 +126,60 @@ func TestSetAndReadMetadata(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestTakeMetadataConsumesValueOnce(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "metadata.db")
+	db, err := sqlite.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	peer, err := sqlite.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
+	ctx := t.Context()
+	require.NoError(t, CreateTableMetadata(ctx, db))
+	require.NoError(t, SetMetadata(ctx, db, "checkpoint", "saved"))
+	require.NoError(t, SetMetadata(ctx, db, "other", "keep"))
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = TakeMetadata(canceled, db, "checkpoint")
+	require.ErrorIs(t, err, context.Canceled)
+
+	type result struct {
+		value string
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for _, writer := range []*sql.DB{db, peer} {
+		go func() {
+			<-start
+			value, err := TakeMetadata(ctx, writer, "checkpoint")
+			results <- result{value, err}
+		}()
+	}
+	close(start)
+	var values []string
+	for range 2 {
+		r := <-results
+		require.NoError(t, r.err)
+		values = append(values, r.value)
+	}
+	require.ElementsMatch(t, []string{"saved", ""}, values)
+	remaining, err := ReadMetadata(ctx, db, "other")
+	require.NoError(t, err)
+	require.Equal(t, "keep", remaining)
+
+	_, err = db.ExecContext(ctx, "INSERT INTO gpud_metadata (key, value) VALUES (?, NULL)", "empty")
+	require.NoError(t, err)
+	value, err := TakeMetadata(ctx, db, "empty")
+	require.NoError(t, err)
+	require.Empty(t, value)
+	var count int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM gpud_metadata WHERE key = ?", "empty").Scan(&count))
+	require.Zero(t, count)
+}
+
 func TestSetAndReadMetadata_LastSentNodeLabels(t *testing.T) {
 	t.Parallel()
 	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)

@@ -20,7 +20,7 @@ func testProcView(t *testing.T, ns, options string) string {
 }
 
 func TestDaemonPersistenceModes(t *testing.T) {
-	procRoot := testProcView(t, "pid:[4026531836]", "rw,hidepid=off")
+	procRoot := testProcView(t, "pid:[4026531836]", "rw,hidepid=1")
 	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "stat"), nil, 0o644))
 	require.NoError(t, os.Mkdir(filepath.Join(procRoot, "not-a-pid"), 0o755))
 	firstPIDRoot := filepath.Join(procRoot, "122")
@@ -60,16 +60,22 @@ func TestDaemonPersistenceModes(t *testing.T) {
 	require.Equal(t, map[int]bool{3: true, 5: true}, modes)
 }
 
-func TestRestrictedProcViewCannotConfirmDaemonAbsence(t *testing.T) {
-	for _, tc := range []struct{ name, ns, options string }{
-		{"nested namespace", "pid:[4026533000]", "rw"},
-		{"invisible PIDs", "pid:[4026531836]", "rw,hidepid=2"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := daemonPersistenceModes(testProcView(t, tc.ns, tc.options))
+func TestProcViewVisibility(t *testing.T) {
+	const host = "pid:[4026531836]"
+	for _, option := range []string{"0", "off", "1", "noaccess"} {
+		t.Run(option, func(t *testing.T) {
+			_, err := daemonPersistenceModes(testProcView(t, host, "rw,hidepid="+option))
+			require.NoError(t, err)
+		})
+	}
+	for _, option := range []string{"2", "invisible", "4", "ptraceable"} {
+		t.Run(option, func(t *testing.T) {
+			_, err := daemonPersistenceModes(testProcView(t, host, "rw,hidepid="+option))
 			require.Error(t, err)
 		})
 	}
+	_, err := daemonPersistenceModes(testProcView(t, "pid:[4026533000]", "rw"))
+	require.Error(t, err)
 }
 
 func TestDaemonPersistenceModesErrors(t *testing.T) {
