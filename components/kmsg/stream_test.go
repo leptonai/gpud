@@ -3,374 +3,451 @@ package kmsg
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"sync"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
+	"github.com/leptonai/gpud/pkg/log"
 )
 
-type kernelFixture struct {
-	mu      sync.Mutex
-	records []kmsgsource.Message
-	err     error
-	reads   atomic.Int32
-	closes  atomic.Int32
+func captureStreamLog(t *testing.T) (string, func()) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stream.log")
+	cfg := log.DefaultLoggerConfig()
+	cfg.OutputPaths = []string{path}
+	old := log.Logger
+	log.Logger = log.CreateLoggerWithConfig(cfg)
+	return path, func() { log.Logger = old }
 }
 
-func (s *kernelFixture) read(context.Context) ([]kmsgsource.Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.reads.Add(1)
-	return append([]kmsgsource.Message(nil), s.records...), s.err
-}
-func (s *kernelFixture) instance(t *testing.T) *Stream {
-	t.Helper()
-	sensor, err := newStreamSensor(s.read)
-	require.NoError(t, err)
-	return &Stream{ctx: t.Context(), cycle: &sensorCycle{sensor: sensor, close: func() error { s.closes.Add(1); return nil }}}
-}
-func receiveKernel(t *testing.T, ch <-chan rawkmsg.Message) rawkmsg.Message {
-	t.Helper()
-	select {
-	case record := <-ch:
-		return record
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for component observation")
-		return rawkmsg.Message{}
-	}
-}
-func kernelConsumer(t *testing.T, ch chan<- rawkmsg.Message) func(context.Context, *observation.ObservationBatch) {
-	return func(ctx context.Context, batch *observation.ObservationBatch) {
-		records, err := Messages(batch)
-		assert.NoError(t, err)
-		for _, r := range records {
+func TestIncrementalBurstSlowConsumerAndLateJoin(t *testing.T) {
+	t.Setenv("KMSG_FILE_PATH", "")
+	mockey.PatchConvey("live delivery and snapshot catch-up", t, func() {
+		logFile, restoreLogger := captureStreamLog(t)
+		defer restoreLogger()
+		const count = kmsgsource.DefaultStreamCapacity + 100
+		caughtUp := make(chan struct{})
+		finished := make(chan struct{})
+		next := make(chan struct{})
+		closed := make(chan struct{})
+		row := func(i int) kmsgsource.Message { return kernelTestRecord(int64(i), fmt.Sprint(i)) }
+		mockey.Mock(kmsgsource.OpenFollower).Return(&kmsgsource.Follower{}, nil).Build()
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), report func(error)) error {
+			for i := range count {
+				if i == kmsgsource.DefaultStreamCapacity {
+					<-caughtUp
+				}
+				emit(row(i))
+			}
+			report(syscall.EPIPE)
+			close(finished)
 			select {
-			case ch <- r:
-			case <-ctx.Done():
-				return
+			case <-next:
+				emit(row(count))
+				emit(row(count + 2))
+			case <-closed:
+				return nil
+			}
+			<-closed
+			return nil
+		}).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { close(closed); return nil }).Build()
+		mockey.Mock(kmsgsource.ReadAll).Return([]kmsgsource.Message{row(count - 1), row(count)}, nil).Build()
+		s := New(t.Context())
+		got := make(chan int, count+2)
+		consume := func(out chan<- int) func(context.Context, rawkmsg.Message) {
+			return func(ctx context.Context, batch rawkmsg.Message) {
+				select {
+				case out <- batch.SequenceNumber:
+				case <-ctx.Done():
+				}
 			}
 		}
-	}
-}
-
-func TestSubscribeIndependentComponents(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(0, "same"), kernelTestRecord(1, "same")}}
-	g := source.instance(t)
-	slow, fast := make(chan rawkmsg.Message, 1), make(chan rawkmsg.Message, 8)
-	stopSlow, err := g.Subscribe(t.Context(), kernelConsumer(t, slow), nil)
-	require.NoError(t, err)
-	t.Cleanup(stopSlow)
-	stopFast, err := g.Subscribe(t.Context(), kernelConsumer(t, fast), nil)
-	require.NoError(t, err)
-	t.Cleanup(stopFast)
-	// Content dedup belongs to component policy: collection preserves both bodies.
-	assert.Equal(t, 0, receiveKernel(t, fast).SequenceNumber)
-	assert.Equal(t, 1, receiveKernel(t, fast).SequenceNumber)
-	require.Eventually(t, func() bool { return len(slow) == 1 }, 5*time.Second, time.Millisecond)
-	source.mu.Lock()
-	source.records = append(source.records, kernelTestRecord(2, "new"))
-	source.mu.Unlock()
-	assert.Equal(t, 2, receiveKernel(t, fast).SequenceNumber)
-	// The slow callback is blocked on delivery; cancellation must release it.
-	done := make(chan struct{})
-	go func() { stopSlow(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stop blocked on component delivery")
-	}
-	assert.Zero(t, source.closes.Load())
-	late := make(chan rawkmsg.Message, 8)
-	stopLate, err := g.Subscribe(t.Context(), kernelConsumer(t, late), nil)
-	require.NoError(t, err)
-	t.Cleanup(stopLate)
-	for i := range 3 {
-		assert.Equal(t, i, receiveKernel(t, late).SequenceNumber)
-	}
-	stopFast()
-	assert.Zero(t, source.closes.Load())
-	stopLate()
-	assert.EqualValues(t, 1, source.closes.Load())
-	stopLate()
-	assert.EqualValues(t, 1, source.closes.Load())
-	require.Nil(t, g.cycle)
-}
-
-func TestSubscribeSharesPartialFailures(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(9, "retained")}, err: errors.New("read failed")}
-	g := source.instance(t)
-	// Block the first callback until both subscriptions have acquired the source.
-	release := make(chan struct{})
-	received := make(chan rawkmsg.Message, 2)
-	consume := func(ctx context.Context, batch *observation.ObservationBatch) {
+		stop, err := s.Subscribe(t.Context(), consume(got), nil)
+		require.NoError(t, err)
+		t.Cleanup(stop)
+		read := func(in <-chan int, want int) {
+			t.Helper()
+			select {
+			case n := <-in:
+				require.Equal(t, want, n)
+			case <-time.After(3 * time.Second):
+				t.Fatalf("missing %d", want)
+			}
+		}
+		for i := range count {
+			read(got, i)
+			if i == kmsgsource.DefaultStreamCapacity-1 {
+				close(caughtUp)
+			}
+		}
+		<-finished
+		// Cancel from the first replay callback while another retained row is waiting.
+		replayCtx, cancelReplay := context.WithCancel(t.Context())
+		defer cancelReplay()
+		replayDone := make(chan struct{})
+		var replayed []int64
+		stopReplay, err := s.Subscribe(replayCtx, func(_ context.Context, batch rawkmsg.Message) {
+			replayed = append(replayed, int64(batch.SequenceNumber))
+			cancelReplay()
+		}, func() { close(replayDone) })
+		require.NoError(t, err)
 		select {
-		case <-release:
-		case <-ctx.Done():
-			return
+		case <-replayDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceled replay did not stop")
 		}
-		records, err := Messages(batch)
-		assert.ErrorContains(t, err, "read failed")
-		if assert.Len(t, records, 1) {
-			received <- records[0]
-		}
-	}
-	stop1, err := g.Subscribe(t.Context(), consume, nil)
-	require.NoError(t, err)
-	t.Cleanup(stop1)
-	stop2, err := g.Subscribe(t.Context(), consume, nil)
-	require.NoError(t, err)
-	t.Cleanup(stop2)
-	close(release)
-	for range 2 {
-		assert.Equal(t, "retained", receiveKernel(t, received).Message)
-	}
-	stop1()
-	stop2()
-	assert.EqualValues(t, 1, source.reads.Load())
-	assert.EqualValues(t, 1, source.closes.Load())
-	require.Nil(t, g.cycle)
+		stopReplay()
+		require.Equal(t, []int64{count - 1}, replayed)
+
+		late := make(chan int, 4)
+		stopLate, err := s.Subscribe(t.Context(), consume(late), nil)
+		require.NoError(t, err)
+		t.Cleanup(stopLate)
+		read(late, count-1)
+		read(late, count)
+		close(next)
+		read(got, count)
+		read(got, count+2)
+		read(late, count+2)
+		stopLate()
+		stop()
+		data, err := os.ReadFile(logFile)
+		require.NoError(t, err)
+		require.Contains(t, string(data), "kernel records lost to a kernel ring overrun")
+		require.Contains(t, string(data), "kernel sequence gap for subscriber")
+	})
 }
 
-func TestKernelSensorSerializesMeasurement(t *testing.T) {
+func TestFollowerCancellationAndCompletion(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "shared")}}
-	g := source.instance(t)
-	_, err := g.cycle.measure(t.Context())
-	require.NoError(t, err)
-	g.cycle.next = time.Now().Add(time.Hour)
-	var wg sync.WaitGroup
-	for range 32 {
-		wg.Go(func() {
-			batch, err := g.cycle.measure(t.Context())
-			assert.NoError(t, err)
-			assert.Len(t, batch.Observations, 2)
-		})
-	}
-	wg.Wait()
-	assert.EqualValues(t, 1, source.reads.Load())
-}
-
-func TestSubscribeOpenFailureAndCancellation(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	mockey.PatchConvey("source errors leave no active subscription", t, func() {
-		failure := errors.New("cannot open kernel stream")
-		mockey.Mock(kmsgsource.NewStream).To(func(int) (*kmsgsource.Stream, error) { return nil, failure }).Build()
-		g := New(t.Context())
-		stop, err := g.Subscribe(t.Context(), nil, nil)
-		require.ErrorIs(t, err, failure)
-		assert.Nil(t, stop)
-		assert.Zero(t, g.users)
-		assert.Nil(t, g.cycle)
+	mockey.PatchConvey("cancel interrupts delivery and waits for completion", t, func() {
 		ctx, cancel := context.WithCancel(t.Context())
+		closed := make(chan struct{})
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		var completions atomic.Int32
+		mockey.Mock(kmsgsource.OpenFollower).Return(&kmsgsource.Follower{}, nil).Build()
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), _ func(error)) error {
+			emit(kernelTestRecord(0, "event"))
+			<-closed
+			return io.EOF
+		}).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { close(closed); return io.ErrClosedPipe }).Build()
+		s := New(ctx)
+		stop, err := s.Subscribe(t.Context(), func(ctx context.Context, _ rawkmsg.Message) { close(entered); <-ctx.Done() }, func() { completions.Add(1); <-resume })
+		require.NoError(t, err)
+		<-entered
 		cancel()
-		_, err = g.Subscribe(ctx, nil, nil)
+		<-closed
+		finished := make(chan struct{})
+		go func() { stop(); close(finished) }()
+		select {
+		case <-finished:
+			t.Fatal("stop raced completion")
+		case <-time.After(10 * time.Millisecond):
+		}
+		close(resume)
+		<-finished
+		require.EqualValues(t, 1, completions.Load())
+		_, err = s.Subscribe(t.Context(), nil, nil)
 		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
-func TestFreshKernelObservationsPreservesPairsAndBootIdentity(t *testing.T) {
+func TestOpenFollowerFailure(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(0, "first"), kernelTestRecord(1, "next")}}
-	sensor, err := newSensor(source.read)
-	require.NoError(t, err)
-	batch, err := Measure(t.Context(), sensor)
-	require.NoError(t, err)
-	seen := make(map[string]int64)
-	first := freshKernelObservations(batch, seen)
-	assert.Len(t, first.Observations, len(batch.Observations))
-	assert.Empty(t, freshKernelObservations(batch, seen).Observations)
-	next := kernelTestRecord(0, "new boot")
-	next.BootID = "boot-b"
-	source.records = []kmsgsource.Message{next}
-	batch, err = Measure(t.Context(), sensor)
-	require.NoError(t, err)
-	assert.NotEmpty(t, freshKernelObservations(batch, seen).Observations)
-}
-
-func TestSubscribeContinuesAfterOverrun(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(4, "retained")}, err: syscall.EPIPE}
-	g := source.instance(t)
-	first, second := make(chan rawkmsg.Message, 8), make(chan rawkmsg.Message, 8)
-	stop1, err := g.Subscribe(t.Context(), kernelConsumer(t, first), nil)
-	require.NoError(t, err)
-	t.Cleanup(stop1)
-	stop2, err := g.Subscribe(t.Context(), kernelConsumer(t, second), nil)
-	require.NoError(t, err)
-	t.Cleanup(stop2)
-	assert.Equal(t, 4, receiveKernel(t, first).SequenceNumber)
-	assert.Equal(t, 4, receiveKernel(t, second).SequenceNumber)
-	// The library retains EPIPE for every reader, including on subsequent reads.
-	source.mu.Lock()
-	source.records = append(source.records, kernelTestRecord(5, "NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus"))
-	source.mu.Unlock()
-	assert.Equal(t, 5, receiveKernel(t, first).SequenceNumber)
-	assert.Equal(t, 5, receiveKernel(t, second).SequenceNumber)
-	assert.Zero(t, source.closes.Load())
-	// Multiple polls of the sticky error must not replay records.
-	reads := source.reads.Load()
-	require.Eventually(t, func() bool { return source.reads.Load() >= reads+2 }, 5*time.Second, time.Millisecond)
-	assert.Empty(t, first)
-	assert.Empty(t, second)
-	stop1()
-	assert.Zero(t, source.closes.Load())
-	source.mu.Lock()
-	source.records = append(source.records, kernelTestRecord(6, "after peer stopped"))
-	source.mu.Unlock()
-	assert.Equal(t, 6, receiveKernel(t, second).SequenceNumber)
-	stop2()
-	assert.EqualValues(t, 1, source.closes.Load())
-}
-
-func TestKernelOverrunDoesNotHideTerminalOrParseFailure(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	for _, failure := range []error{errors.Join(syscall.EPIPE, syscall.EIO), errors.Join(syscall.EPIPE, io.EOF), errors.Join(syscall.EPIPE, kmsgsource.ErrMalformedRecord)} {
-		source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(4, "retained")}, err: syscall.EPIPE}
-		g := source.instance(t)
-		_, err := g.cycle.measure(t.Context())
-		require.NoError(t, err)
-		source.err = failure
-		g.cycle.next = time.Time{}
-		batch, err := g.cycle.measure(t.Context())
-		require.Error(t, err)
-		records, err := Messages(batch)
-		require.Error(t, err)
-		require.Len(t, records, 1, "terminal failure must retain partial records")
-		reads := source.reads.Load()
-		g.cycle.next = time.Time{}
-		_, err = g.cycle.measure(t.Context())
-		require.Error(t, err)
-		assert.Equal(t, reads, source.reads.Load(), "terminal failure must stop collection")
-	}
-	source := &kernelFixture{records: []kmsgsource.Message{{Body: "missing kernel identity"}}, err: syscall.EPIPE}
-	_, err := source.instance(t).cycle.measure(t.Context())
-	require.Error(t, err, "invalid source records must not be hidden by EPIPE")
-}
-
-func TestMalformedXidDoesNotStopOtherKernelConsumers(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(4, "NVRM: Xid (PCI:0000:01:00): invalid")}}
-	g := source.instance(t)
-	batch, err := g.cycle.measure(t.Context())
-	require.NoError(t, err)
-	records, err := Messages(batch)
-	require.NoError(t, err)
-	require.Len(t, records, 1)
-	assert.Len(t, batch.Observations, 2, "the shared sensor emits only raw message and priority")
-	assert.Equal(t, source.records[0].Body, records[0].Message, "component parsing must not alter shared records")
-	source.records = append(source.records, kernelTestRecord(5, "other component event"))
-	g.cycle.next = time.Time{}
-	batch, err = g.cycle.measure(t.Context())
-	require.NoError(t, err)
-	records, err = Messages(batch)
-	require.NoError(t, err)
-	require.Len(t, records, 2)
-}
-
-func TestSubscribeWaitsForCompletionCallback(t *testing.T) {
-	t.Setenv("KMSG_FILE_PATH", "")
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "last record")}}
-	stream := source.instance(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	consuming := make(chan struct{})
-	completed := make(chan struct{})
-	release := make(chan struct{})
-	var completions atomic.Int32
-	stop, err := stream.Subscribe(ctx, func(ctx context.Context, _ *observation.ObservationBatch) {
-		close(consuming)
-		<-ctx.Done()
-	}, func() {
-		completions.Add(1)
-		close(completed)
-		<-release
+	mockey.PatchConvey("open failure leaves stream reusable", t, func() {
+		failure := errors.New("cannot open")
+		mockey.Mock(kmsgsource.OpenFollower).Return(nil, failure).Build()
+		s := New(t.Context())
+		stop, err := s.Subscribe(t.Context(), nil, nil)
+		require.ErrorIs(t, err, failure)
+		require.Nil(t, stop)
+		require.Nil(t, s.active)
 	})
-	require.NoError(t, err)
-	// Unblock completion before cleanup waits on the subscription.
-	t.Cleanup(stop)
-	t.Cleanup(func() { close(release) })
-	select {
-	case <-consuming:
-	case <-time.After(time.Second):
-		t.Fatal("subscription never delivered")
-	}
-	cancel()
-	select {
-	case <-completed:
-	case <-time.After(time.Second):
-		t.Fatal("cancellation did not notify the component")
-	}
-	stopped := make(chan struct{})
-	go func() { stop(); close(stopped) }()
-	select {
-	case <-stopped:
-		t.Fatal("stop returned before the completion callback")
-	case <-time.After(20 * time.Millisecond):
-	}
-	assert.EqualValues(t, 1, completions.Load())
-	assert.EqualValues(t, 1, source.closes.Load())
 }
 
-func TestStreamOwnerCancelsBlockedSubscriber(t *testing.T) {
+func TestLateJoinSnapshotErrors(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
-	root, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "record")}}
-	stream := source.instance(t)
-	stream.ctx = root
-	entered, done := make(chan struct{}), make(chan struct{})
-	stop, err := stream.Subscribe(t.Context(), func(ctx context.Context, _ *observation.ObservationBatch) {
-		close(entered)
-		<-ctx.Done()
-	}, func() { close(done) })
-	require.NoError(t, err)
-	t.Cleanup(stop)
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("subscriber never received a record")
+	row := kernelTestRecord(12, "retained")
+	for _, tc := range []struct {
+		name    string
+		rows    []kmsgsource.Message
+		err     error
+		cancel  bool
+		wantErr error
+	}{
+		{"read failure", nil, syscall.EIO, false, syscall.EIO},
+		{"empty after overrun", nil, syscall.EPIPE, false, nil},
+		{"partial snapshot", []kmsgsource.Message{row}, syscall.EIO, false, nil},
+		{"canceled partial snapshot", []kmsgsource.Message{row}, syscall.EIO, true, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mockey.PatchConvey(tc.name, t, func() {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				mockey.Mock(kmsgsource.ReadAll).To(func(context.Context) ([]kmsgsource.Message, error) {
+					if tc.cancel {
+						cancel()
+					}
+					return tc.rows, tc.err
+				}).Build()
+				s := New(t.Context())
+				peer := &subscriber{}
+				r := &liveReader{subs: []*subscriber{peer}}
+				s.active = r
+				sub := &subscriber{}
+				_, replay, tail, err := s.register(ctx, sub)
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantErr != nil {
+					require.Equal(t, []*subscriber{peer}, r.subs)
+					return
+				}
+				require.Equal(t, []*subscriber{peer, sub}, r.subs)
+				require.Len(t, replay, len(tc.rows))
+				if len(tc.rows) == 0 {
+					require.Nil(t, tail)
+				} else {
+					require.Equal(t, &recordID{bootID: row.BootID, sequence: row.Sequence}, tail)
+				}
+			})
+		})
 	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("daemon shutdown left a subscriber blocked")
-	}
-	require.EqualValues(t, 1, source.closes.Load())
-	_, err = stream.Subscribe(t.Context(), nil, nil)
-	require.ErrorIs(t, err, context.Canceled)
 }
 
-func TestUnchangedOverrunWindowIsReusable(t *testing.T) {
-	source := &kernelFixture{records: []kmsgsource.Message{kernelTestRecord(1, "retained")}}
-	cycle := source.instance(t).cycle
-	first, err := cycle.measure(t.Context())
-	require.NoError(t, err)
-	require.Len(t, first.Observations, 2)
-	source.err = syscall.EPIPE
-	cycle.next = time.Time{}
-	unchanged, err := cycle.measure(t.Context())
-	require.NoError(t, err)
-	require.True(t, cycle.overrunReported)
-	require.Same(t, first, unchanged)
-	source.err = errors.Join(syscall.EPIPE, io.EOF)
-	cycle.next = time.Time{}
-	last, err := cycle.measure(t.Context())
-	require.Error(t, err)
-	messages, err := Messages(last)
-	require.Error(t, err)
-	require.Len(t, messages, 1)
-	require.Equal(t, "retained", messages[0].Message)
+func TestSubscriberDrainsRecordsWhenFollowerEnds(t *testing.T) {
+	t.Setenv("KMSG_FILE_PATH", "")
+	mockey.PatchConvey("the final records are delivered before completion", t, func() {
+		const count = 64
+		started := make(chan struct{})
+		sourceClosed := make(chan struct{})
+		mockey.Mock(kmsgsource.OpenFollower).Return(&kmsgsource.Follower{}, nil).Build()
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), _ func(error)) error {
+			for i := range count {
+				emit(kernelTestRecord(int64(i), "event"))
+				if i == 0 {
+					<-started
+				}
+			}
+			return io.EOF
+		}).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { close(sourceClosed); return nil }).Build()
+		s := New(t.Context())
+		done := make(chan struct{})
+		var received []int64
+		stop, err := s.Subscribe(t.Context(), func(ctx context.Context, batch rawkmsg.Message) {
+			if len(received) == 0 {
+				close(started)
+				select {
+				case <-sourceClosed:
+				case <-ctx.Done():
+					return
+				}
+			}
+			received = append(received, int64(batch.SequenceNumber))
+		}, func() { close(done) })
+		require.NoError(t, err)
+		defer stop()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("follower completion timed out")
+		}
+		require.Len(t, received, count)
+		for i, seq := range received {
+			require.Equal(t, int64(i), seq)
+		}
+	})
+}
+
+func TestSubscribeRejectsCanceledContextAndUnsupportedPath(t *testing.T) {
+	s := New(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := s.Subscribe(ctx, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	_, _, _, err = s.register(ctx, &subscriber{})
+	require.ErrorIs(t, err, context.Canceled)
+	t.Setenv("KMSG_FILE_PATH", "/tmp/unsupported-kmsg")
+	_, err = s.Subscribe(t.Context(), nil, nil)
+	require.ErrorContains(t, err, "unsupported")
+	require.Nil(t, s.active)
+}
+
+// The stream converts each line once, independently of subscriber count.
+func BenchmarkIncrementalKernelRecord(b *testing.B) {
+	record := kernelTestRecord(4097, "ordinary kernel message")
+	b.ReportAllocs()
+	for b.Loop() {
+		m := rawMessage(record)
+		if m.SequenceNumber != 4097 {
+			b.Fatal(m)
+		}
+	}
+}
+
+func TestSlowSubscriberCannotStopPeersOrBlockShutdown(t *testing.T) {
+	t.Setenv("KMSG_FILE_PATH", "")
+	mockey.PatchConvey("one idle and one draining subscriber", t, func() {
+		logFile, restoreLogger := captureStreamLog(t)
+		defer restoreLogger()
+		feed := make(chan kmsgsource.Message)
+		mockey.Mock(kmsgsource.ReadAll).Return([]kmsgsource.Message(nil), nil).Build()
+		closed := make(chan struct{})
+		mockey.Mock(kmsgsource.OpenFollower).Return(&kmsgsource.Follower{}, nil).Build()
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), _ func(error)) error {
+			for {
+				select {
+				case record := <-feed:
+					emit(record)
+				case <-closed:
+					return nil
+				}
+			}
+		}).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { close(closed); return nil }).Build()
+		s := New(t.Context())
+		entered := make(chan struct{})
+		resume := make(chan struct{})
+		retained := make(chan int, kmsgsource.DefaultStreamCapacity)
+		stopSlow, err := s.Subscribe(t.Context(), func(ctx context.Context, r rawkmsg.Message) {
+			if r.SequenceNumber == 0 {
+				close(entered)
+				select {
+				case <-resume:
+				case <-ctx.Done():
+				}
+				return
+			}
+			retained <- r.SequenceNumber
+		}, nil)
+		require.NoError(t, err)
+		defer stopSlow()
+		got := make(chan int, 1)
+		stopFast, err := s.Subscribe(t.Context(), func(ctx context.Context, r rawkmsg.Message) {
+			select {
+			case got <- r.SequenceNumber:
+			case <-ctx.Done():
+			}
+		}, nil)
+		require.NoError(t, err)
+		defer stopFast()
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for i := range kmsgsource.DefaultStreamCapacity + 3 {
+			select {
+			case feed <- kernelTestRecord(int64(i), "record"):
+			case <-timer.C:
+				t.Fatal("slow subscriber stalled the follower")
+			}
+			select {
+			case seq := <-got:
+				require.Equal(t, i, seq)
+			case <-timer.C:
+				t.Fatal("slow subscriber stalled its peer")
+			}
+			if i == 0 {
+				<-entered
+			}
+		}
+		close(resume)
+		for want := 3; want < kmsgsource.DefaultStreamCapacity+3; want++ {
+			select {
+			case seq := <-retained:
+				require.Equal(t, want, seq)
+			case <-timer.C:
+				t.Fatalf("missing retained record %d", want)
+			}
+		}
+		stopSlow()
+		data, err := os.ReadFile(logFile)
+		require.NoError(t, err)
+		require.Contains(t, string(data), "kernel subscriber queue overrun")
+	})
+}
+
+func TestSnapshotCoversQueueEvictions(t *testing.T) {
+	t.Setenv("KMSG_FILE_PATH", "")
+	mockey.PatchConvey("evicted live copies do not count as lost records", t, func() {
+		path, restoreLogger := captureStreamLog(t)
+		defer restoreLogger()
+		const size = kmsgsource.DefaultStreamCapacity + 200
+		rows := make([]kmsgsource.Message, size+1)
+		for i := range rows {
+			rows[i] = kernelTestRecord(int64(i), "event")
+		}
+		snapshotStarted := make(chan struct{})
+		sent := make(chan struct{})
+		closed := make(chan struct{})
+		consumed := make(chan struct{})
+		mockey.Mock(kmsgsource.OpenFollower).Return(&kmsgsource.Follower{}, nil).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { close(closed); return nil }).Build()
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), _ func(error)) error {
+			select {
+			case <-snapshotStarted:
+			case <-closed:
+				return nil
+			}
+			for _, row := range rows {
+				emit(row)
+				select {
+				case <-consumed:
+				case <-closed:
+					return nil
+				}
+			}
+			close(sent)
+			<-closed
+			return nil
+		}).Build()
+		mockey.Mock(kmsgsource.ReadAll).To(func(ctx context.Context) ([]kmsgsource.Message, error) {
+			close(snapshotStarted)
+			select {
+			case <-sent:
+				return rows[:size], nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}).Build()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		s := New(ctx)
+		stopFast, err := s.Subscribe(ctx, func(ctx context.Context, _ rawkmsg.Message) {
+			select {
+			case consumed <- struct{}{}:
+			case <-ctx.Done():
+			}
+		}, nil)
+		require.NoError(t, err)
+		defer stopFast()
+		got := make(chan int, len(rows))
+		stopLate, err := s.Subscribe(ctx, func(_ context.Context, record rawkmsg.Message) { got <- record.SequenceNumber }, nil)
+		require.NoError(t, err)
+		defer stopLate()
+		for i := range rows {
+			select {
+			case seq := <-got:
+				require.Equal(t, i, seq)
+			case <-ctx.Done():
+				t.Fatalf("missing record %d", i)
+			}
+		}
+		stopLate()
+		stopFast()
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.NotContains(t, string(data), "kernel subscriber queue overrun")
+		require.NotContains(t, string(data), "kernel sequence gap")
+	})
 }

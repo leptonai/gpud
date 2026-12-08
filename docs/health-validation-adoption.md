@@ -17,9 +17,9 @@ the canary release. [Helm configuration and rollback](../deployments/helm/gpud/R
 
 | Collection | Default | With the flag |
 | --- | --- | --- |
-| Kernel records | GPUd kmsg watcher and reader | Shared kmsg sensor for streaming, full-ring sensor reads for snapshots |
+| Kernel records | GPUd kmsg watcher and reader | Shared incremental kernel reader for streaming, full-ring sensor reads for snapshots |
 | NVIDIA Xid parsing | GPUd parser | Upstream Xid parser, with GPUd severity and recovery policy |
-| InfiniBand sysfs | GPUd class reader, including Ethernet ports | InfiniBand sensor, including Ethernet and Unknown ports and respecting configured device exclusions |
+| InfiniBand sysfs | GPUd class reader, including Ethernet ports | InfiniBand sensor, including Ethernet, Unknown, and Unspecified ports and respecting configured device exclusions |
 | BPF JIT allocated bytes | GPUd vmalloc reader | Memory sensor restricted to the BPF JIT signal |
 
 Kernel consumers receive GPUd's existing message type. The CPU, disk, memory,
@@ -33,54 +33,54 @@ coordination, reboot boundaries, and suggested actions. The experiment leaves
 fault injection and the other component checks on their existing paths.
 
 The exact health-validation revision is recorded in [go.mod](../go.mod) and
-verified by Go against `go.sum`. The health-validation pin workflow compares
-the selected version with upstream `main` on every PR, on pushes to GPUd's
-`main`, and daily on the default branch. When the check detects drift, its
-output gives the full SHA and the `go get` command to refresh the pin.
+verified by Go against `go.sum`. On PRs and pushes that change the module files or the pin workflow,
+CI downloads the pinned module and verifies its committed checksums. Daily
+and manually dispatched runs also compare the pin with upstream `main`.
+When the check detects drift, its output gives the full SHA and the `go get` command to refresh the pin.
 GPUd imports the raw collection packages. Both collector implementations ship
 in the binary, so the Go 1.27.3 build requirement and shared module versions
 apply to both modes.
 
+## Compatibility when upgrading from before #1367
+
+Both collector modes print NVLink subcodes in hexadecimal. For example, the
+former decimal message `XID 149.37` reads `XID 149.25`. Update matchers that
+use the displayed subcode. Xid 154 descriptions distinguish GPU, bus, and
+system resets using the driver's numeric action. The InfiniBand
+`accelerator_nvidia_infiniband_link_downed` metric now labels a port such as
+`mlx5_0_1` instead of repeating the device as `mlx5_0_mlx5_0`. Dashboards
+using the former series name need the new label. Go 1.27.3 and go-nvlib
+v0.13.0 apply to builds in both modes.
+
 ## Interpreting differences during a trial
 
-- The streaming sensor retains the latest 4,096 kernel records. A burst can
-  evict records before a subscriber sees them. GPUd logs detectable sequence
-  gaps and continues after an isolated ring overrun. A terminal read error ends
-  delivery after the remaining records. On-demand checks read the kernel ring
-  independently of this window. The sensor reads the Linux host's `/dev/kmsg`.
+- One kernel reader dispatches each new record to all active subscribers. A
+  slow subscriber retains its newest 4,096 records and can fall behind independently.
+  GPUd logs sequence gaps. Subscribers joining an existing reader read the retained kernel ring once and skip overlap with live
+  delivery. GPUd reports kernel overruns and drains queued records on terminal
+  read failure. The reader requires the Linux host's `/dev/kmsg`.
+  Leave `KMSG_FILE_PATH` unset or set it to `/dev/kmsg`.
 - The upstream Xid parser recognizes NVLink unit names containing digits.
   GPUd matches PCI addresses to NVML across case and domain padding and uses
   a function-less address only when it identifies one GPU in the inventory.
   These details can change the severity or suggested action for a previously
   partially parsed event. Experimental Xid 154 recovery
-  uses the latest kernel sequence within each boot and the latest timestamp
-  among timestamp-only reports. For reports that can still be current, GPUd
+  orders records from each identified boot by kernel sequence, even if the wall
+  clock moves backwards. It compares the surviving reports across boots and
+  NVSentinel by timestamp. For reports that can still be current, GPUd
   selects the highest health and repair priority. The driver's recovery-action
   precedence breaks ties. GPUd evaluates originating faults independently. When
   restarting or switching collectors, GPUd matches replayed Xid 154 records
   from the current boot by kernel sequence and raw message, allowing two
-  seconds of timestamp variation even across a GPUd upgrade.
+  seconds of timestamp variation even across a GPUd upgrade. Other Xids
+  can be recorded twice after switching collector modes on the same boot:
+  native and sensor timestamps can fall on opposite sides of a second boundary.
   [NVIDIA driver recovery action selection](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/nvidia/src/kernel/gpu/gpu.c#L7003-L7062)
-- For NVLink Xids 144–150, the opt-in adapter matches the reported severity,
-  unit, IntrInfo, and ErrorStatus to NVIDIA's tenant decode table. It selects
-  the register layout for the installed driver (pre-R575 or R575+). When the
-  driver version is unavailable it checks both layouts. When either register
-  is missing or the report matches no row, GPUd preserves the reported severity
-  and asks operators to inspect the record and any associated Xid 154.
-  The adapter recognizes the two-word unit `MSE degraded` on Xid 150. The
-  fault subtype in GPUd messages uses NVIDIA's hexadecimal notation in both
-  modes. For example, `149.A` and `149.10` identify distinct faults.
-- For Xid 149, a `Link-Fatal` report records a link fault and directs
-  operators to any associated Xid 154. A GPU-fatal 149.28 requests a reset.
-  Nonfatal 149.4 and 149.2A direct operators to support. An `XID_154_EVAL`
-  rule directs operators to the associated recovery action, or to restart
-  the application when no such action was reported. Older drivers can print
-  `Fatal` for link-fatal conditions such as 149.A. GPUd records those as
-  warnings so a driver drain request can determine health. A tenant action of
-  `RESET_GPU` still makes the check unhealthy. The decode table is generated from the
-  **XID 144-150 Decode** worksheet with
-  `python3 scripts/xid-gen-catelog.py --sensor-nvlink Xid-Catalog.xlsx components/accelerator/nvidia/xid/kernel_nvlink_catalog_generated.go`.
-  [NVIDIA Xid catalog and workbook](https://docs.nvidia.com/deploy/xid-errors/latest/analyzing-xid-catalog.html)
+- For NVLink Xids 144–150, both parsers use GPUd's existing decode table
+  and operational overrides for complete register pairs. The experimental
+  parser also recognizes `Link-Fatal` and `MSE degraded`. A link-scoped
+  fatal report preserves the affected link and points to the associated Xid
+  154. An incomplete register pair preserves the reported severity.
 - Xid 154 records retain the driver's numeric recovery action. GPUd's existing
   `REBOOT_SYSTEM` repair category covers several actions. The description
   distinguishes a GPU reset (0x1), OS reboot (0x2), bus reset (0x6), and
@@ -90,16 +90,17 @@ apply to both modes.
   `--infiniband-exclude-devices` list to `gpud run` and `gpud scan` to skip
   restricted devices before either reader opens their counters. Drop detection
   compares the first and latest measured link-down counts in a consecutive down
-  period. A missing count breaks that period. State-based flap detection continues. Older
+  period. A change in counter visibility starts a fresh window. A continuously down port
+  with an unavailable counter still produces a drop after the full threshold,
+  with the missing counter identified in the event reason. Older
   history rows retain their recorded values. Required-field failures fail the
-  check. Counter values must fit the sensor's signed observation type after unit
+  check. Counters support the full unsigned 64-bit range after unit
   conversion. Receive and
   transmit data counters are reported in bytes after a single multiplication
   by four. A 400 Gb/s port has a nominal rate of 50,000,000,000 bytes/s.
   The Prometheus `device_port` label uses the HCA name and port number
   (for example, `mlx5_0_2`) in both modes. [NVIDIA InfiniBand counter definitions](https://docs.nvidia.com/base-command-manager/product-manuals/admin/metricshealthchecksactions)
-- The memory sensor reads the full vmalloc file for BPF accounting. Compare its
-  cost on large hosts. Permission-denied reads on unprivileged hosts keep the
+- The memory sensor streams vmalloc allocation records for BPF accounting. Permission-denied reads on unprivileged hosts keep the
   existing zero-byte result. Parse errors and canceled reads are reported.
   General host memory metrics retain their existing source.
 - A collection error follows the selected collector's error path. Switching the

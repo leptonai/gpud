@@ -49,11 +49,7 @@ func (c *component) xidFromEvent(event xidsignals.Event) *Error {
 	}
 	parsed := &Error{Xid: xid, DeviceUUID: "PCI:" + event.PCIAddress, Detail: detail}
 	if xid >= 144 && xid <= 150 {
-		driverMajor := 0
-		if c.nvmlInstance != nil {
-			driverMajor = c.nvmlInstance.DriverMajor()
-		}
-		parsed.Detail = sensorNVLinkDetail(detail, event, driverMajor)
+		parsed.Detail = sensorNVLinkDetail(detail, event)
 	}
 	if xid == 154 {
 		transition := &RecoveryActionTransition{Raw: event.Message}
@@ -71,140 +67,42 @@ func (c *component) xidFromEvent(event xidsignals.Event) *Error {
 	return parsed
 }
 
-// The pinned parser accepts single-word units and Fatal/Nonfatal. Adapt the
-// two additional NVIDIA spellings only if the normal parse missed the detail.
-// The upstream parser still validates the whole header, including attribution.
-func sensorNVLinkFields(event xidsignals.Event) (link *xidsignals.NVLink5, linkFatal bool) {
-	if event.NVLink5 != nil {
-		return event.NVLink5, false
-	}
-	var line string
-	switch event.Code {
-	case 149:
-		line = strings.ReplaceAll(event.Message, "Link-Fatal", "Nonfatal")
-		linkFatal = true
-	case 150:
-		line = strings.NewReplacer("MSE degraded", "MSE_degraded", "MSE Degraded", "MSE_degraded").Replace(event.Message)
-	default:
-		return nil, false
-	}
-	if line == event.Message {
-		return nil, false
-	}
-	parsed, err := xidsignals.Parse(line)
-	if err != nil || parsed.NVLink5 == nil {
-		return nil, false
-	}
-	if event.Code == 150 {
-		if parsed.NVLink5.SubComponent != "MSE_degraded" {
-			return nil, false
-		}
-		parsed.NVLink5.SubComponent = "MSE degraded"
-	}
-	return parsed.NVLink5, linkFatal
-}
-
-// Register words are hexadecimal, including when a source omits the prefix.
-func nvlinkRegister(word string) (uint64, error) {
-	if strings.HasPrefix(word, "0x") || strings.HasPrefix(word, "0X") {
-		word = word[2:]
-	}
-	return strconv.ParseUint(word, 16, 32)
-}
-
-func sensorNVLinkDetail(base *Detail, event xidsignals.Event, driverMajor int) *Detail {
+// Decode complete records with the same policy as the native kernel parser.
+// A link-scoped fatal report alone does not establish a GPU reset requirement.
+func sensorNVLinkDetail(base *Detail, event xidsignals.Event) *Detail {
+	link := event.NVLink5
 	detail := *base
 	detail.NVLinkRegistersUnavailable = true
-	// WORKFLOW_NVLINK5_ERR requires a matching decode before prescribing a repair.
 	detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeCheckUserAppAndGPU)
-	detail.SuggestedActionsByGPUd.Description = "Inspect the original NVLink report and any associated Xid 154. GPUd could not match this report to the NVIDIA decode table."
-	link, linkFatal := sensorNVLinkFields(event)
+	detail.SuggestedActionsByGPUd.Description = "Inspect the original NVLink report and any associated Xid 154."
 	if link == nil {
 		return &detail
 	}
+	severity := "Nonfatal"
 	detail.SubCodeDescription = link.SubComponent
-	reported := "Nonfatal"
+	detail.EventType = apiv1.EventTypeWarning
 	if link.Fatal {
-		reported = "Fatal"
+		severity = "Fatal"
 		detail.EventType = apiv1.EventTypeFatal
-	} else {
-		detail.EventType = apiv1.EventTypeWarning
 	}
-	if linkFatal {
-		reported = "Link-Fatal"
-		detail.Description = "Link-Fatal NVLink event. Follow any associated Xid 154 recovery action and investigate the affected link."
+	intr, intrErr := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(link.IntrInfo), "0x"), 16, 32)
+	status, statusErr := strconv.ParseUint(strings.TrimPrefix(strings.ToLower(link.ErrorStatus), "0x"), 16, 32)
+	if link.LinkFatal {
+		detail.Description = "Link-Fatal NVLink event. Investigate the affected link and follow any associated Xid 154."
+		if link.Link >= 0 {
+			detail.Description = fmt.Sprintf("Link-Fatal NVLink event on link %d. Follow any associated Xid 154.", link.Link)
+		}
+		if intrErr == nil && statusErr == nil {
+			detail.NVLinkRegistersUnavailable = false
+			detail.SubCode, detail.ErrorStatus = calculateSubCode(uint32(intr)), uint32(status)
+		}
+		return &detail
 	}
-	intr, intrErr := nvlinkRegister(link.IntrInfo)
-	status, statusErr := nvlinkRegister(link.ErrorStatus)
 	if intrErr != nil || statusErr != nil {
 		return &detail
 	}
-	detail.NVLinkRegistersUnavailable = false
-	detail.SubCode = calculateSubCode(uint32(intr))
-	detail.ErrorStatus = uint32(status)
-	rule := matchSensorNVLinkRule(base.Code, link.SubComponent, reported, uint32(intr), detail.ErrorStatus, driverMajor)
-	if rule == nil {
-		return &detail
-	}
-	detail.InvestigatoryHint = rule.investigation
-	// Older drivers can print Fatal for a link-fatal condition. The reported
-	// spelling selects the row. Its condition and tenant action govern health.
-	if rule.severity == "Link Fatal" {
-		detail.EventType = apiv1.EventTypeWarning
-		detail.Description = "Link-Fatal NVLink event. Investigate the affected link and follow any associated Xid 154."
-	}
-	switch rule.action {
-	case "RESET_GPU":
-		detail.EventType = apiv1.EventTypeFatal
-		detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeRebootSystem)
-		detail.SuggestedActionsByGPUd.Description = "Reset the affected GPU after stopping its clients and checking platform and NVLink peer reset requirements."
-	case "XID_154_EVAL":
-		detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeCheckUserAppAndGPU)
-		detail.SuggestedActionsByGPUd.Description = "Follow the associated Xid 154 recovery action. If none was reported, restart the affected application."
-	case "REPORT_ISSUE", "WORKFLOW_XID_149_NONFATAL":
-		detail.Description = "Contact support to investigate the affected NVLink."
-		detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeHardwareInspection)
-		detail.SuggestedActionsByGPUd.Description = detail.Description
-	case "IGNORE":
-		// Legacy NETIR reports can print Fatal for a link-only fault with
-		// no tenant repair. Keep the event without latching a node failure.
-		detail.EventType = apiv1.EventTypeWarning
-		detail.SuggestedActionsByGPUd = newSuggestedActions(apiv1.RepairActionTypeIgnoreNoActionRequired)
-	}
-	return &detail
-}
-
-// The opt-in path uses the published tenant decode table. A blank status in
-// the workbook matches any status word. A numeric zero matches only zero.
-type sensorNVLinkRule struct {
-	unit, v1, v2                              string
-	status                                    int64
-	reported, severity, action, investigation string
-}
-
-func matchSensorNVLinkRule(code int, unit, reported string, intr, status uint32, driverMajor int) *sensorNVLinkRule {
-	rules := sensorNVLinkRules[code]
-	for i := range rules {
-		rule := &rules[i]
-		if rule.reported != reported || (rule.status >= 0 && rule.status != int64(status)) {
-			continue
-		}
-		v1 := driverMajor < 575 && patternMatches(rule.v1, intr)
-		v2 := (driverMajor == 0 || driverMajor >= 575) && patternMatches(rule.v2, intr)
-		if !v1 && !v2 {
-			continue
-		}
-		// Driver generations can print either alias. Keep multiword units intact.
-		if strings.EqualFold(unit, rule.unit) {
-			return rule
-		}
-		for alias := range strings.SplitSeq(rule.unit, "/") {
-			if strings.EqualFold(strings.ReplaceAll(alias, " ", "_"), strings.ReplaceAll(unit, " ", "_")) {
-				return rule
-			}
-		}
-	}
-	return nil
+	decoded, _ := detailFromNVLinkInfo(&ExtractedInfo{Xid: base.Code, SubCodeName: link.SubComponent, Severity: severity, Intrinfo: uint32(intr), ErrorStatus: uint32(status), SubCode: calculateSubCode(uint32(intr))})
+	return decoded
 }
 
 // A fallen-off-bus line without an explicit Xid is interpreted as Xid 79 by

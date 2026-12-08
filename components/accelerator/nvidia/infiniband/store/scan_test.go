@@ -347,7 +347,7 @@ func TestScanWithContextTimeout(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestScanRequiresMeasuredLinkDownCountersForDrops(t *testing.T) {
+func TestScanSeparatesRestrictedAndMeasuredDropWindows(t *testing.T) {
 	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
 	defer cleanup()
 	st, err := New(t.Context(), dbRW, dbRO)
@@ -374,7 +374,10 @@ func TestScanRequiresMeasuredLinkDownCountersForDrops(t *testing.T) {
 
 	insert(0, "down", true, 0)
 	insert(4, "down", true, 0)
-	require.Empty(t, events())
+	restricted := events()
+	require.Len(t, restricted, 1)
+	require.Equal(t, EventTypeIbPortDrop, restricted[0].EventType)
+	require.Contains(t, restricted[0].EventReason, "counter unavailable")
 	insert(5, "active", true, 0)
 	flap := events()
 	require.Len(t, flap, 1)

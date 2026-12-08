@@ -105,20 +105,13 @@ func xidDeviceKey(id string, devices map[string]device.Device) string {
 	return strings.ToLower(normalizePCIBDF(id))
 }
 
-func (r *recoveryAccumulator) update(detail xidErrorEventDetail, eventType string, timestamp time.Time, devices map[string]device.Device) {
-	key := xidDeviceKey(detail.DeviceUUID, devices)
+func (r *recoveryAccumulator) update(key string, entry recoveryEntry) {
+	detail, health, timestamp := entry.detail, entry.health, entry.timestamp
 	current, exists := r.active[key]
 	// Unreadable or future ABI values cannot retire a known recovery request.
 	// Their raw evidence remains available through the Events API.
 	if !knownRecoveryAction(detail.RecoveryAction) && knownRecoveryAction(current.detail.RecoveryAction) {
 		return
-	}
-	health := apiv1.HealthStateTypeHealthy
-	switch eventType {
-	case string(apiv1.EventTypeFatal):
-		health = apiv1.HealthStateTypeUnhealthy
-	case string(apiv1.EventTypeCritical):
-		health = apiv1.HealthStateTypeDegraded
 	}
 	clearRequest := knownRecoveryAction(detail.RecoveryAction) && detail.RecoveryAction.To == 0
 	// A matching From -> To chain can establish recovery in a tied batch.
@@ -141,7 +134,7 @@ func (r *recoveryAccumulator) update(detail xidErrorEventDetail, eventType strin
 	}
 	// XID 154 reports an action, not a diagnosis. Repeated requests cannot
 	// establish hardware failure; originating XIDs keep their own thresholds.
-	r.active[key] = recoveryEntry{detail: detail, health: health, timestamp: timestamp}
+	r.active[key] = entry
 }
 
 func (r *recoveryAccumulator) health(devices map[string]device.Device) apiv1.HealthState {

@@ -2,17 +2,15 @@ package kmsg_test
 
 import (
 	"context"
-	"errors"
 	"os"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
-	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
@@ -27,6 +25,7 @@ import (
 	componentos "github.com/leptonai/gpud/components/os"
 	"github.com/leptonai/gpud/pkg/eventstore"
 	"github.com/leptonai/gpud/pkg/host"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/pstore"
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
@@ -68,13 +67,12 @@ func TestSensorRecordsReachExistingComponentMatchers(t *testing.T) {
 				if tc.component == componentos.Name {
 					mockey.Mock(os.Stat).When(func(path string) bool { return path == pstore.DefaultPstoreDir }).Return(nil, os.ErrNotExist).Build()
 				}
-				mockey.Mock((*componentkmsg.Stream).Subscribe).To(func(_ *componentkmsg.Stream, ctx context.Context, consume func(context.Context, *observation.ObservationBatch), done func()) (func(), error) {
-					sensor, err := kmsgsensor.New(func(context.Context) ([]kmsgsource.Message, error) { return records, errors.New("partial kernel read") }, map[string]string{"gpud.kernel_record": `(?s).*`})
-					require.NoError(t, err)
-					batch, err := componentkmsg.Measure(ctx, sensor)
-					require.NoError(t, err)
-					consume(ctx, batch)
-					consume(ctx, batch)
+				mockey.Mock((*componentkmsg.Stream).Subscribe).To(func(_ *componentkmsg.Stream, ctx context.Context, consume func(context.Context, rawkmsg.Message), done func()) (func(), error) {
+					for range 2 {
+						for _, row := range records {
+							consume(ctx, rawkmsg.Message{BootID: row.BootID, SequenceNumber: int(row.Sequence), Priority: row.Priority, Timestamp: metav1.NewTime(row.Timestamp), Message: row.Body})
+						}
+					}
 					done()
 					return func() {}, nil
 				}).Build()

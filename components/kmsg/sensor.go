@@ -26,8 +26,8 @@ func newSensor(read func(context.Context) ([]kmsgsource.Message, error)) (collec
 	return kmsgsensor.New(read, map[string]string{"gpud.kernel_record": `(?s).*`})
 }
 
-// Measure collects raw kernel message and priority observations for a GPUd cycle.
-func Measure(ctx context.Context, sensor collect.Sensor) (*observation.ObservationBatch, error) {
+// measure collects raw kernel message and priority observations for a GPUd cycle.
+func measure(ctx context.Context, sensor collect.Sensor) (*observation.ObservationBatch, error) {
 	now := time.Now()
 	cycle, err := collect.NewCycle("gpud."+sensor.ID()+"."+now.Format(time.RFC3339Nano), now)
 	if err != nil {

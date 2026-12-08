@@ -22,9 +22,9 @@ type kernelRecord struct {
 	err            error
 }
 
-// Messages preserves the order of kernel records and reports failures alongside
+// messagesFromObservations preserves the order of kernel records and reports failures alongside
 // complete records from the same collection.
-func Messages(batch *observation.ObservationBatch) ([]rawkmsg.Message, error) {
+func messagesFromObservations(batch *observation.ObservationBatch) ([]rawkmsg.Message, error) {
 	if batch == nil {
 		return nil, fmt.Errorf("kmsg sensor returned no observation batch")
 	}

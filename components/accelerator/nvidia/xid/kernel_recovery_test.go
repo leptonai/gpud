@@ -2,19 +2,16 @@ package xid
 
 import (
 	"context"
-	"errors"
 	"os"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
@@ -36,8 +33,8 @@ func recurringRecoveryRecords() []kmsgsource.Message {
 func TestKernelSensorPreservesRecurringRecoveryTransitions(t *testing.T) {
 	c, _ := newTestComponentWithNVSentinel(t, nil)
 	c.experimentalHealthValidation = true
-	var consume func(context.Context, *observation.ObservationBatch)
-	w, err := componentkmsg.NewWatcher(t.Context(), func(_ context.Context, callback func(context.Context, *observation.ObservationBatch), _ func()) (func(), error) {
+	var consume func(context.Context, kmsg.Message)
+	w, err := componentkmsg.NewWatcher(t.Context(), func(_ context.Context, callback func(context.Context, kmsg.Message), _ func()) (func(), error) {
 		consume = callback
 		return func() {}, nil
 	}, kmsg.WithExactDedupMatch(isSensorRecoveryMessage))
@@ -46,9 +43,11 @@ func TestKernelSensorPreservesRecurringRecoveryTransitions(t *testing.T) {
 	messages, err := w.Watch()
 	require.NoError(t, err)
 	records := recurringRecoveryRecords()
-	batch := kernelDeliveryBatch(t, records)
-	consume(t.Context(), batch)
-	consume(t.Context(), batch)
+	for range 2 {
+		for _, r := range records {
+			consume(t.Context(), kmsg.Message{BootID: r.BootID, SequenceNumber: int(r.Sequence), Priority: r.Priority, Timestamp: metav1.NewTime(r.Timestamp), Message: r.Body})
+		}
+	}
 	require.Len(t, messages, 3, "recurring transitions survive; replayed records do not duplicate them")
 	go c.start(messages, time.Hour)
 	waitForRecoveryBatch(t, c, records[0].Timestamp.Add(-time.Second), 3)
@@ -89,15 +88,4 @@ func TestKernelSnapshotPreservesRecurringRecoveryTransitions(t *testing.T) {
 			assert.Equal(t, Match(source[i].Body), parsed)
 		}
 	})
-}
-
-func kernelDeliveryBatch(t *testing.T, records []kmsgsource.Message) *observation.ObservationBatch {
-	t.Helper()
-	sensor, err := kmsgsensor.New(func(context.Context) ([]kmsgsource.Message, error) {
-		return records, errors.New("partial kernel read")
-	}, map[string]string{"gpud.kernel_record": `(?s).*`})
-	require.NoError(t, err)
-	batch, err := componentkmsg.Measure(t.Context(), sensor)
-	require.NoError(t, err)
-	return batch
 }

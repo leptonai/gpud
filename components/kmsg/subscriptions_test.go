@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,12 +16,14 @@ import (
 	"github.com/leptonai/gpud/components/cpu"
 	componentkmsg "github.com/leptonai/gpud/components/kmsg"
 	"github.com/leptonai/gpud/components/nfs"
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 )
 
 func TestKernelSubscriptionsShareOneSourceAndFilterInComponents(t *testing.T) {
 	t.Setenv("KMSG_FILE_PATH", "")
 	mockey.PatchConvey("one daemon stream with independent component interpretation", t, func() {
-		var mu sync.Mutex
+		feed := make(chan kmsgsource.Message)
+		closed := make(chan struct{})
 		var opens, closes atomic.Int32
 		at := time.Unix(1700000000, 0)
 		records := []kmsgsource.Message{
@@ -30,32 +31,33 @@ func TestKernelSubscriptionsShareOneSourceAndFilterInComponents(t *testing.T) {
 			{BootID: "boot", Sequence: 2, Timestamp: at, Priority: 6, Body: "nfs: server 192.0.2.1 not responding, timed out"},
 			{BootID: "boot", Sequence: 3, Timestamp: at, Priority: 6, Body: "unrelated kernel message"},
 		}
-		mockey.Mock(kmsgsource.NewStream).To(func(int) (*kmsgsource.Stream, error) {
+		mockey.Mock(kmsgsource.ReadAll).Return(records, nil).Build()
+		mockey.Mock(kmsgsource.OpenFollower).To(func() (*kmsgsource.Follower, error) {
 			opens.Add(1)
-			return &kmsgsource.Stream{}, nil
+			return &kmsgsource.Follower{}, nil
 		}).Build()
-		mockey.Mock((*kmsgsource.Stream).Read).To(func(_ *kmsgsource.Stream, _ context.Context) ([]kmsgsource.Message, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			return append([]kmsgsource.Message(nil), records...), nil
+		mockey.Mock((*kmsgsource.Follower).Follow).To(func(_ *kmsgsource.Follower, emit func(kmsgsource.Message), _ func(error)) error {
+			for _, record := range records {
+				emit(record)
+			}
+			for {
+				select {
+				case record := <-feed:
+					emit(record)
+				case <-closed:
+					return nil
+				}
+			}
 		}).Build()
-		mockey.Mock((*kmsgsource.Stream).Close).To(func(*kmsgsource.Stream) error {
-			closes.Add(1)
-			return nil
-		}).Build()
+		mockey.Mock((*kmsgsource.Follower).Close).To(func(*kmsgsource.Follower) error { closes.Add(1); close(closed); return nil }).Build()
 
 		g := &components.GPUdInstance{RootCtx: t.Context()}
-		consumer := func(match func(string) (string, string), events chan<- string) func(context.Context, *observation.ObservationBatch) {
-			return func(ctx context.Context, batch *observation.ObservationBatch) {
-				messages, err := componentkmsg.Messages(batch)
-				assert.NoError(t, err)
-				for _, message := range messages {
-					if name, _ := match(message.Message); name != "" {
-						select {
-						case events <- name:
-						case <-ctx.Done():
-							return
-						}
+		consumer := func(match func(string) (string, string), events chan<- string) func(context.Context, rawkmsg.Message) {
+			return func(ctx context.Context, message rawkmsg.Message) {
+				if name, _ := match(message.Message); name != "" {
+					select {
+					case events <- name:
+					case <-ctx.Done():
 					}
 				}
 			}
@@ -74,9 +76,7 @@ func TestKernelSubscriptionsShareOneSourceAndFilterInComponents(t *testing.T) {
 
 		stopCPU()
 		assert.Zero(t, closes.Load())
-		mu.Lock()
-		records = append(records, kmsgsource.Message{BootID: "boot", Sequence: 4, Timestamp: at, Priority: 6, Body: "nfs: server 192.0.2.1 OK"})
-		mu.Unlock()
+		feed <- kmsgsource.Message{BootID: "boot", Sequence: 4, Timestamp: at.Add(time.Second), Priority: 6, Body: "nfs: server 192.0.2.1 OK"}
 		require.Eventually(t, func() bool { return len(nfsEvents) == 1 }, 5*time.Second, time.Millisecond)
 		assert.Equal(t, "nfs_server_ok", <-nfsEvents)
 		assert.Empty(t, cpuEvents)
