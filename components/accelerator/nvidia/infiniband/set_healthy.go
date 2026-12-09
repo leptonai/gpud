@@ -46,7 +46,6 @@ func (c *component) SetHealthy() error {
 		log.Logger.Infow("successfully purged infiniband events", "count", purged)
 	}
 
-	c.ackTimeoutWarningUntil = time.Time{}
-	c.ackTimeoutWarning = ""
+	clear(c.retryWarnings)
 	return nil
 }

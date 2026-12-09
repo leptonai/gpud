@@ -210,6 +210,50 @@ func TestReaderCanceled(t *testing.T) {
 	assert.Nil(t, devices)
 }
 
+func TestReaderRetryExceededCounter(t *testing.T) {
+	const name = "mlx5_0/ports/1/hw_counters/req_transport_retries_exceeded"
+	for _, tc := range []struct {
+		name  string
+		file  *fstest.MapFile
+		err   error
+		fatal bool
+	}{
+		{name: "unavailable", file: &fstest.MapFile{Data: []byte("N/A (no PMA)")}},
+		{name: "nonregular", file: &fstest.MapFile{Mode: fs.ModeDir}},
+		{name: "unsupported", err: syscall.EOPNOTSUPP},
+		{name: "restricted", err: syscall.EINVAL},
+		{name: "permission denied", err: fs.ErrPermission},
+		{name: "I/O error", err: syscall.EIO, fatal: true},
+		{name: "malformed", file: &fstest.MapFile{Data: []byte("bad value")}, fatal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := portFiles()
+			files[name] = &fstest.MapFile{Data: []byte("1")}
+			if tc.file != nil {
+				files[name] = tc.file
+			}
+			failing := &failingFS{FS: files, failures: map[string]error{name: tc.err}, opens: make(map[string]int)}
+			reader := newReader(failing)
+			devices, err := reader.Read(t.Context())
+			if tc.fatal {
+				require.ErrorContains(t, err, name)
+				require.Nil(t, devices)
+				return
+			}
+			require.NoError(t, err)
+			require.Nil(t, devices[0].Ports[0].HWCounters.ReqTransportRetriesExceeded)
+			if tc.err == syscall.EINVAL {
+				opens := failing.opens[name]
+				delete(failing.failures, name)
+				devices, err = reader.Read(t.Context())
+				require.NoError(t, err)
+				require.Nil(t, devices[0].Ports[0].HWCounters.ReqTransportRetriesExceeded)
+				require.Equal(t, opens, failing.opens[name])
+			}
+		})
+	}
+}
+
 func TestDevicesFromObservations(t *testing.T) {
 	port := observation.InfiniBandPortTarget("mlx5_0", 1)
 	for _, tc := range []struct {

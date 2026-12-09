@@ -2,11 +2,11 @@ package infiniband
 
 import (
 	"strconv"
-	"strings"
 	"sync/atomic"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/leptonai/gpud/components/accelerator/nvidia/infiniband/types"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 )
 
@@ -35,6 +35,9 @@ var (
 	localAckTimeoutsDesc = prometheus.NewDesc(SubSystem+"_local_ack_timeouts_total",
 		"Number of recoverable sender ACK timer expirations reported by the RDMA function at this sysfs port.",
 		[]string{"device", "port"}, componentLabel)
+	retryExceededDesc = prometheus.NewDesc(SubSystem+"_req_transport_retries_exceeded_total",
+		"Number of requester transport retry-exceeded errors reported at this sysfs port.",
+		[]string{"device", "port"}, componentLabel)
 	portMetrics portCollector
 )
 
@@ -53,6 +56,7 @@ type portCollector struct {
 func (*portCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- portStateDesc
 	ch <- localAckTimeoutsDesc
+	ch <- retryExceededDesc
 }
 
 func (m *portCollector) Collect(ch chan<- prometheus.Metric) {
@@ -68,17 +72,18 @@ func (m *portCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 	for _, device := range result.ClassDevices {
 		for _, port := range device.Ports {
-			if !strings.EqualFold(port.LinkLayer, "InfiniBand") {
+			if !types.IsInfiniBand(port.LinkLayer) {
 				continue
 			}
 			number := strconv.FormatUint(uint64(port.Port), 10)
-			// A scrape can repeat the last host observation between checks. Keep its
-			// sample time so consumers can correlate the state and counter increase.
-			state := prometheus.MustNewConstMetric(portStateDesc, prometheus.GaugeValue, float64(port.StateID), device.Name, number)
-			ch <- prometheus.NewMetricWithTimestamp(result.ts, state)
+			// Export each present hardware total at scrape time. A driver reset can
+			// lower the absolute value, and an unavailable counter has no series.
+			ch <- prometheus.MustNewConstMetric(portStateDesc, prometheus.GaugeValue, float64(port.StateID), device.Name, number)
 			if count := port.HWCounters.LocalAckTimeoutErr; count != nil {
-				timeouts := prometheus.MustNewConstMetric(localAckTimeoutsDesc, prometheus.CounterValue, float64(*count), device.Name, number)
-				ch <- prometheus.NewMetricWithTimestamp(result.ts, timeouts)
+				ch <- prometheus.MustNewConstMetric(localAckTimeoutsDesc, prometheus.CounterValue, float64(*count), device.Name, number)
+			}
+			if count := port.HWCounters.ReqTransportRetriesExceeded; count != nil {
+				ch <- prometheus.MustNewConstMetric(retryExceededDesc, prometheus.CounterValue, float64(*count), device.Name, number)
 			}
 		}
 	}

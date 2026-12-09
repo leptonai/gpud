@@ -495,6 +495,8 @@ func parseInfiniBandHwCounters(cd classDirInterface, portDir string, op *Op) (*H
 			hwCounters.Lifespan = vp.PUInt64()
 		case "local_ack_timeout_err":
 			hwCounters.LocalAckTimeoutErr = vp.PUInt64()
+		case "req_transport_retries_exceeded":
+			hwCounters.ReqTransportRetriesExceeded = vp.PUInt64()
 		case "np_cnp_sent":
 			hwCounters.NpCnpSent = vp.PUInt64()
 		case "np_ecn_marked_roce_packets":

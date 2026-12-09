@@ -35,7 +35,7 @@ const (
 	defaultRequestTimeout = 15 * time.Second
 	// A short burst can finish between health-state polls. Hold the observation
 	// long enough for a consumer to see the transition to Degraded.
-	ackTimeoutWarningWindow = 10 * time.Minute
+	retryExceededWarningWindow = 10 * time.Minute
 	// Preserve the long-standing 5-minute coalescing behavior for the existing
 	// InfiniBand kmsg events unless a per-event override is configured.
 	defaultKmsgEventDedupWindow = 5 * time.Minute
@@ -75,12 +75,17 @@ type portKey struct {
 	port   uint
 }
 
-type component struct {
-	checkMu sync.Mutex // Scheduled and on-demand checks share the same stateful reader.
+type retryExceededWarning struct {
+	delta     uint64
+	sampledAt time.Time
+}
 
-	// Protected by checkMu. A quiet poll must not hide a recent warning.
-	ackTimeoutWarningUntil time.Time
-	ackTimeoutWarning      string
+type component struct {
+	// checkMu serializes scheduled and on-demand Check calls with SetHealthy,
+	// including its store tombstone and event purge, so a check cannot republish
+	// warnings during a reset. Take it before lastMu or thresholdRecoveryTimeMu.
+	checkMu       sync.Mutex
+	retryWarnings map[portKey]retryExceededWarning // protected by checkMu
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -343,7 +348,7 @@ func (c *component) Close() error {
 //   - Flap events exist (always sticky until SetHealthy), OR
 //   - Drop events exist AND (thresholds not met OR within sticky window OR recovery window)
 //
-// An otherwise healthy component reports Degraded after new local RDMA ACK timeouts.
+// An otherwise healthy component reports Degraded after a requester exhausts its transport retries.
 //
 // WHY THE STICKY WINDOW IS NEEDED FOR DROPS:
 // Previously, when a port dropped and caused threshold failure:
@@ -388,6 +393,7 @@ func (c *component) Check() components.CheckResult {
 	}
 	thresholds := resolveExpectedPortStates(product, c.getThresholdsFunc())
 	if thresholds.IsZero() {
+		clear(c.retryWarnings)
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = reasonNoThreshold
 		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPortStates)
@@ -438,9 +444,10 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 
+	sampledAt := c.getTimeNowFunc()
 	var sysClassIBPorts []types.IBPort
 	linkDownCounters := make(map[string]uint64)
-	cr.ackTimeoutCounts = make(map[portKey]uint64)
+	cr.retryExceededCounts = make(map[portKey]uint64)
 	for _, dev := range cr.ClassDevices {
 		for _, port := range dev.Ports {
 			ibport := types.IBPort{
@@ -457,11 +464,10 @@ func (c *component) Check() components.CheckResult {
 				continue
 			}
 
-			// A local port can stay ACTIVE at full rate while its sender waits for
-			// an ACK. mlx5 exposes the function's timer expirations through sysfs.
-			// The key identifies the reporting path, even if ports share a function.
-			if count := port.HWCounters.LocalAckTimeoutErr; count != nil {
-				cr.ackTimeoutCounts[portKey{device: dev.Name, port: port.Port}] = *count
+			// A port can stay ACTIVE at full rate while a requester exhausts its
+			// transport retries. A recoverable ACK timer expiry alone stays a metric.
+			if count := port.HWCounters.ReqTransportRetriesExceeded; count != nil {
+				cr.retryExceededCounts[portKey{device: dev.Name, port: port.Port}] = *count
 			}
 
 			if port.Counters.LinkDowned != nil {
@@ -497,12 +503,15 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	// no data, skip the evaluation
-	if len(sysClassIBPorts) == 0 && thresholds.Enabled == nil {
-		cr.health = apiv1.HealthStateTypeHealthy
-		cr.reason = reasonNoIbPortData
-		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
-		log.Logger.Warnw(cr.reason)
-		return cr
+	if len(sysClassIBPorts) == 0 {
+		clear(c.retryWarnings)
+		if thresholds.Enabled == nil {
+			cr.health = apiv1.HealthStateTypeHealthy
+			cr.reason = reasonNoIbPortData
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+			log.Logger.Warnw(cr.reason)
+			return cr
+		}
 	}
 
 	// STEP 1: Evaluate current threshold status
@@ -802,32 +811,37 @@ func (c *component) Check() components.CheckResult {
 		log.Logger.Debugw("no events store set, skipped ib port flap/drop event processing")
 	}
 
-	c.checkAckTimeouts(cr, prevCheckResult)
+	c.checkTransportRetries(cr, prevCheckResult, sampledAt)
 	return cr
 }
 
-func (c *component) checkAckTimeouts(cr, previous *checkResult) {
-	var increases []string
+func (c *component) checkTransportRetries(cr, previous *checkResult, sampledAt time.Time) {
 	if previous != nil && previous.err == nil {
-		for port, count := range cr.ackTimeoutCounts {
-			// Compare the same sysfs counter across two good reads. Its lifetime total
-			// may predate startup or a read gap. A decrease establishes a new baseline.
-			if last, ok := previous.ackTimeoutCounts[port]; ok && count > last {
-				increases = append(increases, fmt.Sprintf("%s port %d (+%d)", port.device, port.port, count-last))
+		for port, count := range cr.retryExceededCounts {
+			// Compare consecutive observations of the same sysfs counter. Startup,
+			// a read gap or a counter reset establishes a fresh baseline.
+			if last, ok := previous.retryExceededCounts[port]; ok && count > last {
+				if c.retryWarnings == nil {
+					c.retryWarnings = make(map[portKey]retryExceededWarning)
+				}
+				c.retryWarnings[port] = retryExceededWarning{delta: count - last, sampledAt: sampledAt}
 			}
 		}
 	}
-	if len(increases) > 0 {
-		sort.Strings(increases)
-		c.ackTimeoutWarning = fmt.Sprintf("local RDMA ACK timeout increases reported by %s (sampled %s)", strings.Join(increases, ", "), cr.ts.UTC().Format(time.RFC3339))
-		c.ackTimeoutWarningUntil = cr.ts.Add(ackTimeoutWarningWindow)
+	var affected []string
+	for port, warning := range c.retryWarnings {
+		if !sampledAt.Before(warning.sampledAt.Add(retryExceededWarningWindow)) {
+			delete(c.retryWarnings, port)
+			continue
+		}
+		affected = append(affected, fmt.Sprintf("%s port %d (+%d at %s)", port.device, port.port, warning.delta, warning.sampledAt.UTC().Format(time.RFC3339)))
 	}
-	// An ACK timer expiry is recoverable and its counter contains no peer or
-	// completion status. Degrade an otherwise healthy component without requesting
-	// repair. An existing port fault keeps its severity and suggested action.
-	if cr.health == apiv1.HealthStateTypeHealthy && cr.ts.Before(c.ackTimeoutWarningUntil) {
+	// The requester observed a failed operation. This counter cannot identify
+	// the faulty endpoint. Preserve existing port faults and their repair actions.
+	if cr.health == apiv1.HealthStateTypeHealthy && len(affected) > 0 {
+		sort.Strings(affected)
 		cr.health = apiv1.HealthStateTypeDegraded
-		cr.reason = c.ackTimeoutWarning
+		cr.reason = "RDMA transport retries exceeded: " + strings.Join(affected, ", ")
 	}
 }
 
@@ -838,7 +852,7 @@ type checkResult struct {
 
 	ClassDevices infinibandclass.Devices `json:"class_devices"`
 
-	ackTimeoutCounts map[portKey]uint64
+	retryExceededCounts map[portKey]uint64
 
 	// current unhealthy ib ports that are problematic
 	// (down/polling/disabled, below expected ib port thresholds)

@@ -142,6 +142,11 @@ type HWCounters struct {
 	// https://networking-docs.nvidia.com/doca/archive/3-6-1/doca-telemetry-service-guide
 	LocalAckTimeoutErr *uint64 `json:"local_ack_timeout_err"`
 
+	// ReqTransportRetriesExceeded counts requester errors after the transport retry limit
+	// is exhausted. The driver exposes this counter only on supported devices.
+	// https://docs.nvidia.com/networking/display/nvidia-mlnx-ofed-documentation-v24-07-0-6-1-0.0.pdf#page=26
+	ReqTransportRetriesExceeded *uint64 `json:"req_transport_retries_exceeded,omitempty"`
+
 	// NpCnpSent from hw_counters/np_cnp_sent - Number of Congestion Notification Packets (CNP) sent by notification point.
 	// Used in RoCE congestion control to signal network congestion to senders.
 	NpCnpSent *uint64 `json:"np_cnp_sent"`
