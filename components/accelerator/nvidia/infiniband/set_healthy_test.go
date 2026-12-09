@@ -121,9 +121,13 @@ func TestComponent_SetHealthy(t *testing.T) {
 		mockStore := &mockIBPortsStoreForSetHealthy{}
 
 		c := &component{
-			ctx:          ctx,
-			eventBucket:  mockBucket,
-			ibPortsStore: mockStore,
+			ctx:                   ctx,
+			eventBucket:           mockBucket,
+			ibPortsStore:          mockStore,
+			thresholdRecoveryTime: &fixedTime,
+			retryWarnings: map[portKey]retryExceededWarning{
+				{device: "mlx5_0", port: 1}: {delta: 1, sampledAt: fixedTime},
+			},
 			getTimeNowFunc: func() time.Time {
 				return fixedTime
 			},
@@ -132,6 +136,8 @@ func TestComponent_SetHealthy(t *testing.T) {
 		err := c.SetHealthy()
 		assert.Error(t, err)
 		assert.Equal(t, purgeErr, err)
+		assert.Nil(t, c.thresholdRecoveryTime)
+		assert.Empty(t, c.retryWarnings)
 
 		// Verify tombstone was still set before error
 		assert.Equal(t, fixedTime, mockStore.tombstoneTime)

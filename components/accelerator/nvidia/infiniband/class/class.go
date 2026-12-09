@@ -317,6 +317,14 @@ func parseInfiniBandPort(cd classDirInterface, portName string, portNumber uint,
 	return &ibp, nil
 }
 
+// A listed sysfs counter may still be unreadable on this device. Linux wraps
+// the driver errno with the path, and some readers return only the error text.
+func isUnavailableCounterError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, os.ErrInvalid) ||
+		errors.Is(err, syscall.EINVAL) || (err != nil && err.Error() == "operation not supported")
+}
+
 // parseInfiniBandCounters parses the counters exposed under
 // /sys/class/infiniband/<device>/ports/<port-num>/counters, which first appeared in kernel v2.6.12.
 // Prior to kernel v4.5, 64-bit counters were exposed separately under the "counters_ext" directory.
@@ -343,7 +351,7 @@ func parseInfiniBandCounters(cd classDirInterface, portDir string, op *Op) (*Cou
 
 		value, err := cd.readFile(name)
 		if err != nil {
-			if os.IsNotExist(err) || os.IsPermission(err) || err.Error() == "operation not supported" || errors.Is(err, os.ErrInvalid) || errors.Is(err, syscall.EINVAL) {
+			if isUnavailableCounterError(err) {
 				// Cache EINVAL failures to avoid re-reading files that cause ACCESS_REG kernel errors.
 				//
 				// On systems with restricted Physical Functions (DGX, Umbriel, GB200 with ConnectX-7),
@@ -471,7 +479,7 @@ func parseInfiniBandHwCounters(cd classDirInterface, portDir string, op *Op) (*H
 
 		value, err := cd.readFile(file)
 		if err != nil {
-			if os.IsNotExist(err) || os.IsPermission(err) || err.Error() == "operation not supported" || errors.Is(err, os.ErrInvalid) || errors.Is(err, syscall.EINVAL) {
+			if isUnavailableCounterError(err) {
 				// Cache EINVAL failures to avoid re-reading files that cause ACCESS_REG kernel errors.
 				// EINVAL (-22) is returned when the mlx5 driver's ACCESS_REG command fails on restricted PFs.
 				// See parseInfiniBandCounters for detailed explanation.
@@ -495,6 +503,8 @@ func parseInfiniBandHwCounters(cd classDirInterface, portDir string, op *Op) (*H
 			hwCounters.Lifespan = vp.PUInt64()
 		case "local_ack_timeout_err":
 			hwCounters.LocalAckTimeoutErr = vp.PUInt64()
+		case "req_transport_retries_exceeded":
+			hwCounters.ReqTransportRetriesExceeded = vp.PUInt64()
 		case "np_cnp_sent":
 			hwCounters.NpCnpSent = vp.PUInt64()
 		case "np_ecn_marked_roce_packets":

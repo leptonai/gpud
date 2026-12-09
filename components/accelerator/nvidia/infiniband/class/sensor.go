@@ -18,12 +18,15 @@ package class
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"os"
 	"path"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dsx-ai-factory/health-validation/collect"
@@ -33,10 +36,12 @@ import (
 	ibsource "github.com/dsx-ai-factory/health-validation/collect/source/infiniband"
 )
 
-// Reader is this component's sensor shim. It retains one sensor across checks
-// and converts observations to GPUd device data without reading sysfs itself.
+// Reader retains one sensor across checks and supplements its port inventory
+// with the optional retry-exceeded counter until the sensor exposes that signal.
 type Reader struct {
-	sensor collect.Sensor
+	sensor     collect.Sensor
+	files      fs.FS
+	restricted sync.Map // sysfs paths returning EINVAL on restricted functions
 }
 
 func New(rootDir string, excludedDevices ...string) *Reader {
@@ -50,7 +55,10 @@ func newReader(files fs.FS, excludedDevices ...string) *Reader {
 	source := ibsource.New(files, ibsource.WithExcludedDevices(excludedDevices...))
 	// Keep the full Linux RDMA port inventory. The component selects IB ports
 	// when it evaluates health and publishes counters.
-	return &Reader{sensor: ibsensor.New(source, ibsensor.WithLinkLayers("InfiniBand", "Ethernet", "Unknown", "Unspecified"))}
+	return &Reader{
+		sensor: ibsensor.New(source, ibsensor.WithLinkLayers("InfiniBand", "Ethernet", "Unknown", "Unspecified")),
+		files:  files,
+	}
 }
 
 // Read collects the configured port inventory through the public sensor.
@@ -67,7 +75,53 @@ func (r *Reader) Read(ctx context.Context) (Devices, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return devicesFromObservations(batch)
+	devices, err := devicesFromObservations(batch)
+	if err != nil {
+		return nil, err
+	}
+	for _, device := range devices {
+		for i := range device.Ports {
+			port := &device.Ports[i]
+			name := fmt.Sprintf("%s/ports/%d/hw_counters/req_transport_retries_exceeded", device.Name, port.Port)
+			port.HWCounters.ReqTransportRetriesExceeded, err = r.readRetryExceeded(name)
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", name, err)
+			}
+		}
+	}
+	return devices, nil
+}
+
+func (r *Reader) readRetryExceeded(name string) (*uint64, error) {
+	if _, skip := r.restricted.Load(name); skip {
+		return nil, nil
+	}
+	// Match the sensor's optional counter policy, including skipping special files
+	// and remembering EINVAL so a restricted function is only probed once.
+	info, err := fs.Lstat(r.files, name)
+	var raw []byte
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, nil
+		}
+		raw, err = fs.ReadFile(r.files, name)
+	}
+	switch {
+	case errors.Is(err, syscall.EINVAL):
+		r.restricted.Store(name, true)
+		return nil, nil
+	case isUnavailableCounterError(err):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+	value := strings.TrimSpace(string(raw))
+	if strings.Contains(value, "N/A (no PMA)") {
+		return nil, nil
+	}
+	parser := newValueParser(value)
+	count := parser.PUInt64()
+	return count, parser.Err()
 }
 
 // devicesFromObservations is a pure conversion: missing counters remain nil,

@@ -32,5 +32,10 @@ type IBPort struct {
 
 // IsIBPort reports whether the port is using the InfiniBand link layer.
 func (p IBPort) IsIBPort() bool {
-	return strings.EqualFold(p.LinkLayer, "infiniband")
+	return IsInfiniBand(p.LinkLayer)
+}
+
+// IsInfiniBand identifies a native InfiniBand port by its kernel link_layer value.
+func IsInfiniBand(linkLayer string) bool {
+	return strings.EqualFold(linkLayer, "infiniband")
 }

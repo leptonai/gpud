@@ -33,6 +33,9 @@ const (
 
 	defaultCheckInterval  = 30 * time.Second
 	defaultRequestTimeout = 15 * time.Second
+	// A short burst can finish between health-state polls. Hold the observation
+	// long enough for a consumer to see the transition to Degraded.
+	retryExceededWarningWindow = 10 * time.Minute
 	// Preserve the long-standing 5-minute coalescing behavior for the existing
 	// InfiniBand kmsg events unless a per-event override is configured.
 	defaultKmsgEventDedupWindow = 5 * time.Minute
@@ -67,8 +70,22 @@ const (
 
 var _ components.Component = &component{}
 
+type portKey struct {
+	device string
+	port   uint
+}
+
+type retryExceededWarning struct {
+	delta     uint64
+	sampledAt time.Time
+}
+
 type component struct {
-	checkMu sync.Mutex // Scheduled and on-demand checks share the same stateful reader.
+	// checkMu serializes scheduled and on-demand Check calls with SetHealthy,
+	// including its store tombstone and event purge, so a check cannot republish
+	// warnings during a reset. Take it before lastMu or thresholdRecoveryTimeMu.
+	checkMu       sync.Mutex
+	retryWarnings map[portKey]retryExceededWarning // protected by checkMu
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -252,6 +269,7 @@ func (c *component) IsSupported() bool {
 }
 
 func (c *component) Start() error {
+	portMetrics.active.Store(c)
 	go func() {
 		ticker := time.NewTicker(c.checkInterval)
 		defer ticker.Stop()
@@ -299,6 +317,7 @@ func (c *component) Events(ctx context.Context, since time.Time) (apiv1.Events, 
 func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 
+	portMetrics.active.CompareAndSwap(c, nil)
 	c.cancel()
 
 	if c.nvsUnsubscribe != nil {
@@ -328,6 +347,8 @@ func (c *component) Close() error {
 //   - Current state violates thresholds, OR
 //   - Flap events exist (always sticky until SetHealthy), OR
 //   - Drop events exist AND (thresholds not met OR within sticky window OR recovery window)
+//
+// An otherwise healthy component reports Degraded after a requester exhausts its transport retries.
 //
 // WHY THE STICKY WINDOW IS NEEDED FOR DROPS:
 // Previously, when a port dropped and caused threshold failure:
@@ -372,6 +393,7 @@ func (c *component) Check() components.CheckResult {
 	}
 	thresholds := resolveExpectedPortStates(product, c.getThresholdsFunc())
 	if thresholds.IsZero() {
+		clear(c.retryWarnings)
 		cr.health = apiv1.HealthStateTypeHealthy
 		cr.reason = reasonNoThreshold
 		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedPortStates)
@@ -422,8 +444,10 @@ func (c *component) Check() components.CheckResult {
 		return cr
 	}
 
+	sampledAt := c.getTimeNowFunc()
 	var sysClassIBPorts []types.IBPort
 	linkDownCounters := make(map[string]uint64)
+	cr.retryExceededCounts = make(map[portKey]uint64)
 	for _, dev := range cr.ClassDevices {
 		for _, port := range dev.Ports {
 			ibport := types.IBPort{
@@ -438,6 +462,12 @@ func (c *component) Check() components.CheckResult {
 
 			if !ibport.IsIBPort() {
 				continue
+			}
+
+			// A port can stay ACTIVE at full rate while a requester exhausts its
+			// transport retries. A recoverable ACK timer expiry alone stays a metric.
+			if count := port.HWCounters.ReqTransportRetriesExceeded; count != nil {
+				cr.retryExceededCounts[portKey{device: dev.Name, port: port.Port}] = *count
 			}
 
 			if port.Counters.LinkDowned != nil {
@@ -473,12 +503,15 @@ func (c *component) Check() components.CheckResult {
 	}
 
 	// no data, skip the evaluation
-	if len(sysClassIBPorts) == 0 && thresholds.Enabled == nil {
-		cr.health = apiv1.HealthStateTypeHealthy
-		cr.reason = reasonNoIbPortData
-		cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
-		log.Logger.Warnw(cr.reason)
-		return cr
+	if len(sysClassIBPorts) == 0 {
+		clear(c.retryWarnings)
+		if thresholds.Enabled == nil {
+			cr.health = apiv1.HealthStateTypeHealthy
+			cr.reason = reasonNoIbPortData
+			cr.Evaluation = apiv1.NotEvaluated(apiv1.NotEvaluatedNoData)
+			log.Logger.Warnw(cr.reason)
+			return cr
+		}
 	}
 
 	// STEP 1: Evaluate current threshold status
@@ -569,10 +602,6 @@ func (c *component) Check() components.CheckResult {
 			ibDropDevs := []string{}
 			ibFlapDevs := []string{}
 
-			type portKey struct {
-				device string
-				port   uint
-			}
 			currentPortStates := make(map[portKey]string, len(sysClassIBPorts))
 			for _, port := range sysClassIBPorts {
 				currentPortStates[portKey{device: port.Device, port: port.Port}] = port.State
@@ -782,7 +811,38 @@ func (c *component) Check() components.CheckResult {
 		log.Logger.Debugw("no events store set, skipped ib port flap/drop event processing")
 	}
 
+	c.checkTransportRetries(cr, prevCheckResult, sampledAt)
 	return cr
+}
+
+func (c *component) checkTransportRetries(cr, previous *checkResult, sampledAt time.Time) {
+	if previous != nil && previous.err == nil {
+		for port, count := range cr.retryExceededCounts {
+			// Compare consecutive observations of the same sysfs counter. Startup,
+			// a read gap or a counter reset establishes a fresh baseline.
+			if last, ok := previous.retryExceededCounts[port]; ok && count > last {
+				if c.retryWarnings == nil {
+					c.retryWarnings = make(map[portKey]retryExceededWarning)
+				}
+				c.retryWarnings[port] = retryExceededWarning{delta: count - last, sampledAt: sampledAt}
+			}
+		}
+	}
+	var affected []string
+	for port, warning := range c.retryWarnings {
+		if !sampledAt.Before(warning.sampledAt.Add(retryExceededWarningWindow)) {
+			delete(c.retryWarnings, port)
+			continue
+		}
+		affected = append(affected, fmt.Sprintf("%s port %d (+%d at %s)", port.device, port.port, warning.delta, warning.sampledAt.UTC().Format(time.RFC3339)))
+	}
+	// The requester observed a failed operation. This counter cannot identify
+	// the faulty endpoint. Preserve existing port faults and their repair actions.
+	if cr.health == apiv1.HealthStateTypeHealthy && len(affected) > 0 {
+		sort.Strings(affected)
+		cr.health = apiv1.HealthStateTypeDegraded
+		cr.reason = "RDMA transport retries exceeded: " + strings.Join(affected, ", ")
+	}
 }
 
 var _ components.CheckResult = &checkResult{}
@@ -791,6 +851,8 @@ type checkResult struct {
 	apiv1.Evaluation
 
 	ClassDevices infinibandclass.Devices `json:"class_devices"`
+
+	retryExceededCounts map[portKey]uint64
 
 	// current unhealthy ib ports that are problematic
 	// (down/polling/disabled, below expected ib port thresholds)
