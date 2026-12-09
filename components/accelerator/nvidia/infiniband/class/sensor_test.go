@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -162,8 +164,7 @@ func TestReaderRejectsInvalidValues(t *testing.T) {
 		{"phys_state", "-1: LinkUp"},
 		{"rate", "NaN Gb/sec"},
 		{"counters/link_downed", "-1"},
-		{"counters/link_downed", "9223372036854775808"},
-		{"counters/port_rcv_data", "2305843009213693952"},
+		{"counters/port_rcv_data", "4611686018427387904"},
 	} {
 		t.Run(tc.path+"/"+tc.value, func(t *testing.T) {
 			files := portFiles()
@@ -243,5 +244,93 @@ func TestDevicesFromObservations(t *testing.T) {
 				assert.Equal(t, Devices{}, devices)
 			}
 		})
+	}
+}
+
+func TestWideCountersPreservePort(t *testing.T) {
+	files := portFiles()
+	files["mlx5_0/ports/1/link_layer"].Data = []byte("Unspecified")
+	files["mlx5_0/ports/1/counters/port_rcv_data"] = &fstest.MapFile{Data: []byte("2305843009213693952")}
+	files["mlx5_0/ports/1/counters/link_downed"] = &fstest.MapFile{Data: []byte("2")}
+	devices, err := newReader(files).Read(t.Context())
+	require.NoError(t, err)
+	require.Len(t, devices, 1)
+	require.Len(t, devices[0].Ports, 1)
+	port := devices[0].Ports[0]
+	require.Equal(t, "Unspecified", port.LinkLayer)
+	require.Equal(t, uint64(1)<<63, *port.Counters.PortRcvData)
+	require.Equal(t, uint64(2), *port.Counters.LinkDowned)
+}
+
+func TestPortCounterWireTypes(t *testing.T) {
+	for _, tc := range []struct {
+		value *observation.Value
+		want  uint64
+		valid bool
+	}{
+		{&observation.Value{Kind: &observation.Value_UintValue{UintValue: ^uint64(0)}}, ^uint64(0), true},
+		{&observation.Value{Kind: &observation.Value_IntValue{IntValue: 0}}, 0, true},
+		{&observation.Value{Kind: &observation.Value_IntValue{IntValue: -1}}, 0, false},
+		{&observation.Value{Kind: &observation.Value_StringValue{StringValue: "0"}}, 0, false},
+	} {
+		var port Port
+		err := setPortValue(&port, &observation.Observation{SignalId: ibsignals.LinkDowned.ID(), Outcome: &observation.Observation_Value{Value: tc.value}})
+		if tc.valid {
+			require.NoError(t, err)
+			require.Equal(t, tc.want, *port.Counters.LinkDowned)
+		} else {
+			require.Error(t, err)
+			require.Nil(t, port.Counters.LinkDowned)
+		}
+	}
+}
+
+func TestPortSignalTypes(t *testing.T) {
+	for _, tc := range []struct {
+		signal string
+		value  *observation.Value
+	}{
+		{ibsignals.LinkLayer.ID(), &observation.Value{Kind: &observation.Value_IntValue{IntValue: 1}}},
+		{ibsignals.RateGbps.ID(), &observation.Value{Kind: &observation.Value_StringValue{StringValue: "100"}}},
+		{ibsignals.RateGbps.ID(), &observation.Value{Kind: &observation.Value_DoubleValue{DoubleValue: -1}}},
+		{ibsignals.RateGbps.ID(), &observation.Value{Kind: &observation.Value_DoubleValue{DoubleValue: math.NaN()}}},
+		{ibsignals.RateGbps.ID(), &observation.Value{Kind: &observation.Value_DoubleValue{DoubleValue: math.Inf(1)}}},
+	} {
+		var port Port
+		err := setPortValue(&port, &observation.Observation{SignalId: tc.signal, Outcome: &observation.Observation_Value{Value: tc.value}})
+		require.Error(t, err)
+		require.Equal(t, Port{}, port)
+	}
+	for _, signal := range []string{ibsignals.State.ID(), ibsignals.PhysicalState.ID()} {
+		var port Port
+		value := &observation.Value{Kind: &observation.Value_UintValue{UintValue: math.MaxUint64}}
+		err := setPortValue(&port, &observation.Observation{SignalId: signal, Outcome: &observation.Observation_Value{Value: value}})
+		if strconv.IntSize == 32 {
+			require.ErrorContains(t, err, "overflows")
+			require.Equal(t, Port{}, port)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, ^uint(0), port.StateID|port.PhysStateID)
+		}
+	}
+}
+
+func TestDeviceSignalsRequireText(t *testing.T) {
+	for _, id := range []string{ibsignals.FirmwareVersion.ID(), ibsignals.BoardID.ID(), ibsignals.HCAType.ID()} {
+		reading := &observation.Observation{SignalId: id, Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_UintValue{UintValue: 1}}}}
+		_, err := devicesFromObservations(&observation.ObservationBatch{Observations: []*observation.Observation{reading}})
+		require.ErrorContains(t, err, "requires text")
+	}
+}
+
+func TestUnsupportedPortSignal(t *testing.T) {
+	for _, value := range []*observation.Value{nil,
+		{Kind: &observation.Value_StringValue{StringValue: "unknown"}},
+		{Kind: &observation.Value_UintValue{UintValue: 1}},
+	} {
+		var port Port
+		err := setPortValue(&port, &observation.Observation{SignalId: "unknown", Outcome: &observation.Observation_Value{Value: value}})
+		require.ErrorContains(t, err, "unsupported InfiniBand signal unknown")
+		require.Equal(t, Port{}, port)
 	}
 }

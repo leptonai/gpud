@@ -1,44 +1,51 @@
-// Package kmsg shares health-validation kernel observations among GPUd components.
+// Package kmsg shares kernel observations among GPUd components.
 package kmsg
 
 import (
 	"context"
-	"fmt"
+	"slices"
 	"sync"
 	"syscall"
-	"time"
 
-	"github.com/dsx-ai-factory/health-validation/collect"
-	"github.com/dsx-ai-factory/health-validation/collect/observation"
-	kmsgsensor "github.com/dsx-ai-factory/health-validation/collect/sensors/kmsg"
 	kmsgsource "github.com/dsx-ai-factory/health-validation/collect/source/kmsg"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	rawkmsg "github.com/leptonai/gpud/pkg/kmsg"
 	"github.com/leptonai/gpud/pkg/log"
 )
 
-// Stream owns one shared sensor and its subscriber lifetimes.
-// The native reader opens on the first subscription and closes after the last.
+// Observer delivers kernel records. The completion callback runs after delivery stops.
+type Observer func(context.Context, func(context.Context, rawkmsg.Message), func()) (func(), error)
+
+// Stream shares one incremental kernel reader among active subscribers.
 type Stream struct {
-	ctx   context.Context
-	mu    sync.Mutex
-	cycle *sensorCycle
-	users int
+	ctx    context.Context
+	mu     sync.Mutex
+	active *liveReader
 }
 
-// New creates a stream owned by the daemon's root context.
+type liveReader struct {
+	closeSource func()
+	subs        []*subscriber
+	done        chan struct{}
+}
+
+type subscriber struct {
+	queue chan queuedRecord
+	sent  uint64 // Only the follower writes this counter.
+}
+
+type queuedRecord struct {
+	record rawkmsg.Message
+	number uint64
+}
+
+// New creates a stream that opens its reader on the first subscription.
 func New(ctx context.Context) *Stream { return &Stream{ctx: ctx} }
 
-// Observer subscribes a component shim to health-validation observations.
-// The final callback reports completion after all deliveries have finished.
-type Observer func(context.Context, func(context.Context, *observation.ObservationBatch), func()) (func(), error)
-
-const sensorPollInterval = 100 * time.Millisecond
-
-// Subscribe delivers fresh observations in encounter order to a component.
-// The callback owns conversion and policy; a slow callback cannot block peers.
-// onDone, when non-nil, runs once after the last callback, including on reader failure.
-// Stop cancels delivery and waits for both callbacks before its event bucket closes.
-func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *observation.ObservationBatch), onDone func()) (func(), error) {
+// Subscribe reads retained records first, then delivers each new record in
+// kernel order. A slow subscriber keeps the newest records without delaying its peers.
+func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, rawkmsg.Message), onDone func()) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -48,175 +55,178 @@ func (s *Stream) Subscribe(ctx context.Context, consume func(context.Context, *o
 	if err := checkKernelPath(); err != nil {
 		return nil, err
 	}
-	s.mu.Lock()
-	if s.cycle == nil {
-		source, err := kmsgsource.NewStream(0)
-		if err != nil {
-			s.mu.Unlock()
-			return nil, err
-		}
-		sensor, err := newStreamSensor(source.Read)
-		if err != nil {
-			_ = source.Close()
-			s.mu.Unlock()
-			return nil, err
-		}
-		s.cycle = &sensorCycle{sensor: sensor, close: source.Close}
-	}
-	shared := s.cycle
-	s.users++
-	s.mu.Unlock()
 	ctx, cancel := context.WithCancel(ctx)
 	stopRoot := context.AfterFunc(s.ctx, cancel)
+	sub := &subscriber{queue: make(chan queuedRecord, kmsgsource.DefaultStreamCapacity)}
+	reader, replay, snapshotTail, err := s.register(ctx, sub)
+	if err != nil {
+		stopRoot()
+		cancel()
+		return nil, err
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		if onDone != nil {
 			defer onDone()
 		}
-		defer cancel()
 		defer stopRoot()
-		defer func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.users--
-			if s.users == 0 {
-				if err := shared.close(); err != nil {
-					log.Logger.Errorw("failed to close kernel source", "error", err)
-				}
-				s.cycle = nil
+		defer s.remove(reader, sub)
+		defer cancel()
+		var previous rawkmsg.Message
+		deliver := func(record rawkmsg.Message) {
+			if previous.BootID != "" && previous.BootID == record.BootID && record.SequenceNumber > previous.SequenceNumber && record.SequenceNumber-previous.SequenceNumber > 1 {
+				log.Logger.Warnw("kernel sequence gap for subscriber", "bootID", record.BootID, "previous", previous.SequenceNumber, "next", record.SequenceNumber)
 			}
-		}()
-		timer := time.NewTimer(0)
-		defer timer.Stop()
-		seen := make(map[string]int64)
-		var lastBatch *observation.ObservationBatch
+			previous = record
+			consume(ctx, record)
+		}
+		for _, record := range replay {
+			if ctx.Err() != nil {
+				return
+			}
+			deliver(record)
+		}
+		replay = nil
+		var lastNumber uint64
+		live := func(item queuedRecord) {
+			lost := item.number - lastNumber - 1
+			lastNumber = item.number
+			record := item.record
+			if snapshotTail != nil && record.BootID == snapshotTail.bootID {
+				seq := int64(record.SequenceNumber)
+				if seq <= snapshotTail.sequence {
+					return
+				}
+				// Any evicted records covered by the snapshot were already delivered.
+				lost = min(lost, uint64(seq-snapshotTail.sequence-1))
+			}
+			snapshotTail = nil
+			if lost > 0 {
+				log.Logger.Warnw("kernel subscriber queue overrun", "dropped", lost, "bootID", record.BootID)
+			}
+			deliver(record)
+		}
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-timer.C:
-			}
-			batch, err := shared.measure(s.ctx)
-			if batch != nil && batch != lastBatch {
-				lastBatch = batch
-				fresh := freshKernelObservations(batch, seen)
-				if len(fresh.Observations) > 0 {
-					consume(ctx, fresh)
-				}
-			}
-			if err != nil {
-				if ctx.Err() == nil {
-					log.Logger.Errorw("kernel sensor collection failed", "error", err)
+			case record := <-sub.queue:
+				live(record)
+			case <-reader.done:
+				// The producer finished sending before closing done.
+				for len(sub.queue) > 0 && ctx.Err() == nil {
+					live(<-sub.queue)
 				}
 				return
 			}
-			timer.Reset(sensorPollInterval)
 		}
 	}()
 	return func() { cancel(); <-done }, nil
 }
 
-// newStreamSensor skips unchanged windows before the sensor matches their records.
-func newStreamSensor(read func(context.Context) ([]kmsgsource.Message, error)) (collect.Sensor, error) {
-	var last recordID
-	return newSensor(func(ctx context.Context) ([]kmsgsource.Message, error) {
-		records, err := read(ctx)
-		// A live source retains a bare EPIPE after an overrun. Pass it
-		// through even if the records are unchanged. Terminal errors
-		// include the full window for subscribers still catching up.
-		if (err == nil || err == syscall.EPIPE) && len(records) > 0 {
-			tail := records[len(records)-1]
-			id := recordID{bootID: tail.BootID, sequence: tail.Sequence}
-			if id.bootID != "" && id == last {
-				return nil, err
-			}
-			last = id
-		}
-		return records, err
-	})
-}
-
-// sensorCycle serializes a shared sensor's Measure calls and retains the batch
-// for one polling interval. It holds no GPUd data types or event policy.
-type sensorCycle struct {
-	mu              sync.Mutex
-	sensor          collect.Sensor
-	close           func() error
-	next            time.Time
-	batch           *observation.ObservationBatch
-	err             error
-	overrunReported bool
-}
-
-func (s *sensorCycle) measure(ctx context.Context) (*observation.ObservationBatch, error) {
+func (s *Stream) register(ctx context.Context, sub *subscriber) (*liveReader, []rawkmsg.Message, *recordID, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.err == nil && !time.Now().Before(s.next) {
-		batch, err := Measure(ctx, s.sensor)
-		s.err = err
-		if batch != nil {
-			delivered := &observation.ObservationBatch{CollectionId: batch.CollectionId}
-			for _, o := range batch.Observations {
-				if failure := o.GetCollectionError(); failure != nil {
-					if recoverableKernelOverrun(failure) {
-						if !s.overrunReported {
-							log.Logger.Errorw("kernel records lost after source overrun; continuing collection", "error", failure.Detail)
-							s.overrunReported = true
-						}
-						continue
-					}
-					if s.err == nil {
-						s.err = fmt.Errorf("%s: %s", failure.Category, failure.Detail)
-					}
-				}
-				delivered.Observations = append(delivered.Observations, o)
-			}
-			// An unchanged source window produces no observations. Preserve
-			// the previous batch for late subscribers, including after EPIPE.
-			if len(delivered.Observations) > 0 || s.batch == nil {
-				s.batch = delivered
-			}
-		}
-
-		s.next = time.Now().Add(sensorPollInterval)
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return nil, nil, nil, err
 	}
-	return s.batch, s.err
+	r := s.active
+	if r == nil {
+		source, err := kmsgsource.OpenFollower()
+		if err != nil {
+			s.mu.Unlock()
+			return nil, nil, nil, err
+		}
+		r = &liveReader{subs: []*subscriber{sub}, done: make(chan struct{})}
+		r.closeSource = sync.OnceFunc(func() {
+			if err := source.Close(); err != nil {
+				log.Logger.Errorw("closing kernel follower", "error", err)
+			}
+		})
+		s.active = r
+		s.mu.Unlock()
+		go s.follow(r, source.Follow)
+		return r, nil, nil, nil
+	}
+
+	// Register before reading a snapshot so live delivery covers the handoff.
+	r.subs = append(slices.Clone(r.subs), sub)
+	s.mu.Unlock()
+	rows, err := kmsgsource.ReadAll(ctx)
+	if err != nil {
+		if ctx.Err() != nil || (len(rows) == 0 && err != syscall.EPIPE) {
+			s.remove(r, sub)
+			if ctx.Err() != nil {
+				return nil, nil, nil, ctx.Err()
+			}
+			return nil, nil, nil, err
+		}
+		log.Logger.Warnw("incomplete kernel history for joining subscriber", "error", err)
+	}
+	if len(rows) == 0 {
+		return r, nil, nil, nil
+	}
+	replay := make([]rawkmsg.Message, len(rows))
+	for i, row := range rows {
+		replay[i] = rawMessage(row)
+	}
+	last := rows[len(rows)-1]
+	tail := &recordID{bootID: last.BootID, sequence: last.Sequence}
+	return r, replay, tail, nil
 }
 
-func freshKernelObservations(batch *observation.ObservationBatch, seen map[string]int64) *observation.ObservationBatch {
-	fresh := &observation.ObservationBatch{CollectionId: batch.CollectionId}
-	next := make(map[string]int64)
-	for _, o := range batch.Observations {
-		target := o.GetTarget().GetKernelRecord()
-		if target == nil || target.GetBootId() == "" || target.GetSequence() < 0 {
-			fresh.Observations = append(fresh.Observations, o)
-			continue
+func (s *Stream) follow(r *liveReader, read func(func(kmsgsource.Message), func(error)) error) {
+	defer close(r.done)
+	defer r.closeSource()
+	err := read(func(m kmsgsource.Message) {
+		record := rawMessage(m)
+		s.mu.Lock()
+		subs := r.subs
+		s.mu.Unlock()
+		for _, sub := range subs {
+			sub.sent++
+			item := queuedRecord{record: record, number: sub.sent}
+			select {
+			case sub.queue <- item:
+				continue
+			default:
+			}
+			// Only this follower writes the queue. If the consumer raced us
+			// to the oldest record, the replacement still has room.
+			select {
+			case <-sub.queue:
+			default:
+			}
+			sub.queue <- item
 		}
-		boot, seq := target.GetBootId(), target.GetSequence()
-		if last, ok := seen[boot]; ok && seq <= last {
-			continue
-		}
-		fresh.Observations = append(fresh.Observations, o)
-		previous, ok := next[boot]
-		if !ok {
-			previous, ok = seen[boot]
-		}
-		if ok && seq > previous+1 {
-			log.Logger.Errorw("kernel records lost before component delivery", "bootID", boot, "after", previous, "before", seq)
-		}
-		if !ok || seq > previous {
-			next[boot] = seq
-		}
+	}, func(err error) { log.Logger.Warnw("kernel records lost to a kernel ring overrun", "error", err) })
+	s.mu.Lock()
+	active := s.active == r
+	if active {
+		s.active = nil
 	}
-	for boot, seq := range next {
-		seen[boot] = seq
+	s.mu.Unlock()
+	if active && err != nil {
+		log.Logger.Errorw("kernel follower stopped", "error", err)
 	}
-	return fresh
 }
 
-// Only the library's typed overrun classification is recoverable. A joined
-// EPIPE and terminal error does not carry this code (health-validation #247).
-func recoverableKernelOverrun(failure *observation.CollectionError) bool {
-	return failure.Category == observation.CollectionErrorCategorySourceError && failure.SourceError == kmsgsensor.SourceErrorOverrun
+func (s *Stream) remove(r *liveReader, sub *subscriber) {
+	s.mu.Lock()
+	i := slices.Index(r.subs, sub)
+	r.subs = slices.Delete(slices.Clone(r.subs), i, i+1)
+	last := len(r.subs) == 0
+	if last && s.active == r {
+		s.active = nil
+	}
+	s.mu.Unlock()
+	if last {
+		r.closeSource()
+		<-r.done
+	}
+}
+
+func rawMessage(m kmsgsource.Message) rawkmsg.Message {
+	return rawkmsg.Message{BootID: m.BootID, SequenceNumber: int(m.Sequence), Priority: m.Priority, Timestamp: metav1.NewTime(m.Timestamp.UTC()), Message: m.Body}
 }

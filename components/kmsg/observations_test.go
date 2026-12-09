@@ -115,7 +115,7 @@ func TestRecordsFromObservations(t *testing.T) {
 		{name: "priority first", batch: &observation.ObservationBatch{Observations: []*observation.Observation{priority, message}}, count: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			records, err := Messages(tc.batch)
+			records, err := messagesFromObservations(tc.batch)
 			if tc.fail {
 				require.Error(t, err)
 			} else {
@@ -130,9 +130,9 @@ func kernelTestRecord(sequence int64, body string) kmsgsource.Message {
 	return kmsgsource.Message{BootID: "boot-a", Sequence: sequence, Timestamp: time.Unix(1700000000, 0), Priority: 6, Body: body}
 }
 func kernelTestMessages(ctx context.Context, sensor collect.Sensor) ([]rawkmsg.Message, error) {
-	batch, err := Measure(ctx, sensor)
+	batch, err := measure(ctx, sensor)
 	if err != nil {
 		return nil, err
 	}
-	return Messages(batch)
+	return messagesFromObservations(batch)
 }

@@ -406,6 +406,9 @@ gpud:
   experimentalHealthValidation: true
 ```
 
+The experimental kernel reader requires the host `/dev/kmsg`. Leave
+`KMSG_FILE_PATH` unset or set it to `/dev/kmsg`.
+
 The setting applies to every GPUd pod in that release. To roll back, set it
 to `false` and upgrade the release. If you use `gpud.commandOverride`, add or
 remove `--experimental-health-validation` in your custom command instead.

@@ -48,6 +48,15 @@ func TestComponentsSelectKernelCollector(t *testing.T) {
 						require.Zero(t, watcher.Times()+sensor.Times())
 						return
 					}
+					if enabled && (name == "xid" || name == "sxid") {
+						require.NoError(t, err)
+						require.Zero(t, sensor.Times(), "event-loop watchers subscribe only in Watch")
+						require.ErrorIs(t, c.Start(), sensorErr)
+						require.Equal(t, 1, sensor.Times())
+						require.Zero(t, watcher.Times())
+						require.NoError(t, c.Close())
+						return
+					}
 					require.True(t, bucket.closed, "release the event bucket after either collector fails to open")
 					if enabled {
 						require.ErrorIs(t, err, sensorErr)

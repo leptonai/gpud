@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -49,7 +50,7 @@ func newReader(files fs.FS, excludedDevices ...string) *Reader {
 	source := ibsource.New(files, ibsource.WithExcludedDevices(excludedDevices...))
 	// Keep the full Linux RDMA port inventory. The component selects IB ports
 	// when it evaluates health and publishes counters.
-	return &Reader{sensor: ibsensor.New(source, ibsensor.WithLinkLayers("InfiniBand", "Ethernet", "Unknown"))}
+	return &Reader{sensor: ibsensor.New(source, ibsensor.WithLinkLayers("InfiniBand", "Ethernet", "Unknown", "Unspecified"))}
 }
 
 // Read collects the configured port inventory through the public sensor.
@@ -104,13 +105,14 @@ func devicesFromObservations(batch *observation.ObservationBatch) (Devices, erro
 			devices = append(devices, Device{Name: name, Ports: make([]Port, 0)})
 		}
 		device := &devices[len(devices)-1]
+		var text *string
 		switch reading.SignalId {
 		case ibsignals.FirmwareVersion.ID():
-			device.FirmwareVersion = reading.GetValue().GetStringValue()
+			text = &device.FirmwareVersion
 		case ibsignals.BoardID.ID():
-			device.BoardID = reading.GetValue().GetStringValue()
+			text = &device.BoardID
 		case ibsignals.HCAType.ID():
-			device.HCAType = reading.GetValue().GetStringValue()
+			text = &device.HCAType
 		default:
 			if portRef == nil {
 				return nil, fmt.Errorf("InfiniBand signal %s has no port target", reading.SignalId)
@@ -123,6 +125,10 @@ func devicesFromObservations(batch *observation.ObservationBatch) (Devices, erro
 			if err := setPortValue(port, reading); err != nil {
 				return nil, err
 			}
+			continue
+		}
+		if err := setText(text, reading); err != nil {
+			return nil, err
 		}
 	}
 	return devices, nil
@@ -153,130 +159,179 @@ func readingError(reading *observation.Observation) error {
 	return fmt.Errorf("collect InfiniBand %s (%s): %s", reading.SignalId, failure.Operation, failure.Detail)
 }
 
+func setText(dst *string, reading *observation.Observation) error {
+	value, ok := reading.GetValue().GetKind().(*observation.Value_StringValue)
+	if !ok {
+		return fmt.Errorf("InfiniBand signal %s requires text", reading.SignalId)
+	}
+	*dst = value.StringValue
+	return nil
+}
+
+func unsignedValue(reading *observation.Observation) (uint64, error) {
+	switch number := reading.GetValue().GetKind().(type) {
+	case *observation.Value_UintValue:
+		return number.UintValue, nil
+	case *observation.Value_IntValue:
+		if number.IntValue < 0 {
+			return 0, fmt.Errorf("negative InfiniBand value for %s", reading.SignalId)
+		}
+		return uint64(number.IntValue), nil
+	default:
+		return 0, fmt.Errorf("InfiniBand signal %s requires an integer", reading.SignalId)
+	}
+}
+
+func setStateID(dst *uint, reading *observation.Observation) error {
+	n, err := unsignedValue(reading)
+	if err != nil {
+		return err
+	}
+	if uint64(uint(n)) != n {
+		return fmt.Errorf("InfiniBand state ID overflows uint for %s", reading.SignalId)
+	}
+	*dst = uint(n)
+	return nil
+}
+
 func setPortValue(port *Port, reading *observation.Observation) error {
-	value := reading.GetValue()
-	counter := uint64(value.GetIntValue())
+	var field **uint64
 	switch reading.SignalId {
 	case ibsignals.LinkLayer.ID():
-		port.LinkLayer = value.GetStringValue()
+		return setText(&port.LinkLayer, reading)
 	case ibsignals.State.ID():
-		port.StateID = uint(value.GetIntValue())
+		return setStateID(&port.StateID, reading)
 	case ibsignals.StateName.ID():
-		port.State = value.GetStringValue()
+		return setText(&port.State, reading)
 	case ibsignals.PhysicalState.ID():
-		port.PhysStateID = uint(value.GetIntValue())
+		return setStateID(&port.PhysStateID, reading)
 	case ibsignals.PhysicalStateName.ID():
-		port.PhysState = value.GetStringValue()
+		return setText(&port.PhysState, reading)
 	case ibsignals.Rate.ID():
-		port.Rate = uint64(value.GetIntValue())
+		n, err := unsignedValue(reading)
+		if err != nil {
+			return err
+		}
+		port.Rate = n
+		return nil
 	case ibsignals.RateGbps.ID():
-		port.RateGBSec = value.GetDoubleValue()
+		rate, ok := reading.GetValue().GetKind().(*observation.Value_DoubleValue)
+		if !ok || rate.DoubleValue < 0 || math.IsInf(rate.DoubleValue, 0) || math.IsNaN(rate.DoubleValue) {
+			return fmt.Errorf("invalid InfiniBand port rate for %s", reading.SignalId)
+		}
+		port.RateGBSec = rate.DoubleValue
+		return nil
 	case ibsignals.ExcessiveBufferOverrunErrors.ID():
-		port.Counters.ExcessiveBufferOverrunErrors = &counter
+		field = &port.Counters.ExcessiveBufferOverrunErrors
 	case ibsignals.LinkDowned.ID():
-		port.Counters.LinkDowned = &counter
+		field = &port.Counters.LinkDowned
 	case ibsignals.LinkErrorRecovery.ID():
-		port.Counters.LinkErrorRecovery = &counter
+		field = &port.Counters.LinkErrorRecovery
 	case ibsignals.LocalLinkIntegrityErrors.ID():
-		port.Counters.LocalLinkIntegrityErrors = &counter
+		field = &port.Counters.LocalLinkIntegrityErrors
 	case ibsignals.MulticastRcvPackets.ID():
-		port.Counters.MulticastRcvPackets = &counter
+		field = &port.Counters.MulticastRcvPackets
 	case ibsignals.MulticastXmitPackets.ID():
-		port.Counters.MulticastXmitPackets = &counter
+		field = &port.Counters.MulticastXmitPackets
 	case ibsignals.PortRcvConstraintErrors.ID():
-		port.Counters.PortRcvConstraintErrors = &counter
+		field = &port.Counters.PortRcvConstraintErrors
 	case ibsignals.PortRcvData.ID():
-		port.Counters.PortRcvData = &counter
+		field = &port.Counters.PortRcvData
 	case ibsignals.PortRcvDiscards.ID():
-		port.Counters.PortRcvDiscards = &counter
+		field = &port.Counters.PortRcvDiscards
 	case ibsignals.PortRcvErrors.ID():
-		port.Counters.PortRcvErrors = &counter
+		field = &port.Counters.PortRcvErrors
 	case ibsignals.PortRcvPackets.ID():
-		port.Counters.PortRcvPackets = &counter
+		field = &port.Counters.PortRcvPackets
 	case ibsignals.PortRcvRemotePhysicalErrors.ID():
-		port.Counters.PortRcvRemotePhysicalErrors = &counter
+		field = &port.Counters.PortRcvRemotePhysicalErrors
 	case ibsignals.PortRcvSwitchRelayErrors.ID():
-		port.Counters.PortRcvSwitchRelayErrors = &counter
+		field = &port.Counters.PortRcvSwitchRelayErrors
 	case ibsignals.PortXmitConstraintErrors.ID():
-		port.Counters.PortXmitConstraintErrors = &counter
+		field = &port.Counters.PortXmitConstraintErrors
 	case ibsignals.PortXmitData.ID():
-		port.Counters.PortXmitData = &counter
+		field = &port.Counters.PortXmitData
 	case ibsignals.PortXmitDiscards.ID():
-		port.Counters.PortXmitDiscards = &counter
+		field = &port.Counters.PortXmitDiscards
 	case ibsignals.PortXmitPackets.ID():
-		port.Counters.PortXmitPackets = &counter
+		field = &port.Counters.PortXmitPackets
 	case ibsignals.PortXmitWait.ID():
-		port.Counters.PortXmitWait = &counter
+		field = &port.Counters.PortXmitWait
 	case ibsignals.SymbolError.ID():
-		port.Counters.SymbolError = &counter
+		field = &port.Counters.SymbolError
 	case ibsignals.UnicastRcvPackets.ID():
-		port.Counters.UnicastRcvPackets = &counter
+		field = &port.Counters.UnicastRcvPackets
 	case ibsignals.UnicastXmitPackets.ID():
-		port.Counters.UnicastXmitPackets = &counter
+		field = &port.Counters.UnicastXmitPackets
 	case ibsignals.VL15Dropped.ID():
-		port.Counters.VL15Dropped = &counter
+		field = &port.Counters.VL15Dropped
 	case ibsignals.HardwareDuplicateRequest.ID():
-		port.HWCounters.DuplicateRequest = &counter
+		field = &port.HWCounters.DuplicateRequest
 	case ibsignals.HardwareImpliedNakSeqErr.ID():
-		port.HWCounters.ImpliedNakSeqErr = &counter
+		field = &port.HWCounters.ImpliedNakSeqErr
 	case ibsignals.HardwareLifespan.ID():
-		port.HWCounters.Lifespan = &counter
+		field = &port.HWCounters.Lifespan
 	case ibsignals.HardwareLocalAckTimeoutErr.ID():
-		port.HWCounters.LocalAckTimeoutErr = &counter
+		field = &port.HWCounters.LocalAckTimeoutErr
 	case ibsignals.HardwareNpCnpSent.ID():
-		port.HWCounters.NpCnpSent = &counter
+		field = &port.HWCounters.NpCnpSent
 	case ibsignals.HardwareNpEcnMarkedRocePackets.ID():
-		port.HWCounters.NpEcnMarkedRocePackets = &counter
+		field = &port.HWCounters.NpEcnMarkedRocePackets
 	case ibsignals.HardwareOutOfBuffer.ID():
-		port.HWCounters.OutOfBuffer = &counter
+		field = &port.HWCounters.OutOfBuffer
 	case ibsignals.HardwareOutOfSequence.ID():
-		port.HWCounters.OutOfSequence = &counter
+		field = &port.HWCounters.OutOfSequence
 	case ibsignals.HardwarePacketSeqErr.ID():
-		port.HWCounters.PacketSeqErr = &counter
+		field = &port.HWCounters.PacketSeqErr
 	case ibsignals.HardwareReqCqeError.ID():
-		port.HWCounters.ReqCqeError = &counter
+		field = &port.HWCounters.ReqCqeError
 	case ibsignals.HardwareReqCqeFlushError.ID():
-		port.HWCounters.ReqCqeFlushError = &counter
+		field = &port.HWCounters.ReqCqeFlushError
 	case ibsignals.HardwareReqRemoteAccessErrors.ID():
-		port.HWCounters.ReqRemoteAccessErrors = &counter
+		field = &port.HWCounters.ReqRemoteAccessErrors
 	case ibsignals.HardwareReqRemoteInvalidRequest.ID():
-		port.HWCounters.ReqRemoteInvalidRequest = &counter
+		field = &port.HWCounters.ReqRemoteInvalidRequest
 	case ibsignals.HardwareRespCqeError.ID():
-		port.HWCounters.RespCqeError = &counter
+		field = &port.HWCounters.RespCqeError
 	case ibsignals.HardwareRespCqeFlushError.ID():
-		port.HWCounters.RespCqeFlushError = &counter
+		field = &port.HWCounters.RespCqeFlushError
 	case ibsignals.HardwareRespLocalLengthError.ID():
-		port.HWCounters.RespLocalLengthError = &counter
+		field = &port.HWCounters.RespLocalLengthError
 	case ibsignals.HardwareRespRemoteAccessErrors.ID():
-		port.HWCounters.RespRemoteAccessErrors = &counter
+		field = &port.HWCounters.RespRemoteAccessErrors
 	case ibsignals.HardwareRnrNakRetryErr.ID():
-		port.HWCounters.RnrNakRetryErr = &counter
+		field = &port.HWCounters.RnrNakRetryErr
 	case ibsignals.HardwareRoceAdpRetrans.ID():
-		port.HWCounters.RoceAdpRetrans = &counter
+		field = &port.HWCounters.RoceAdpRetrans
 	case ibsignals.HardwareRoceAdpRetransTo.ID():
-		port.HWCounters.RoceAdpRetransTo = &counter
+		field = &port.HWCounters.RoceAdpRetransTo
 	case ibsignals.HardwareRoceSlowRestart.ID():
-		port.HWCounters.RoceSlowRestart = &counter
+		field = &port.HWCounters.RoceSlowRestart
 	case ibsignals.HardwareRoceSlowRestartCnps.ID():
-		port.HWCounters.RoceSlowRestartCnps = &counter
+		field = &port.HWCounters.RoceSlowRestartCnps
 	case ibsignals.HardwareRoceSlowRestartTrans.ID():
-		port.HWCounters.RoceSlowRestartTrans = &counter
+		field = &port.HWCounters.RoceSlowRestartTrans
 	case ibsignals.HardwareRpCnpHandled.ID():
-		port.HWCounters.RpCnpHandled = &counter
+		field = &port.HWCounters.RpCnpHandled
 	case ibsignals.HardwareRpCnpIgnored.ID():
-		port.HWCounters.RpCnpIgnored = &counter
+		field = &port.HWCounters.RpCnpIgnored
 	case ibsignals.HardwareRxAtomicRequests.ID():
-		port.HWCounters.RxAtomicRequests = &counter
+		field = &port.HWCounters.RxAtomicRequests
 	case ibsignals.HardwareRxDctConnect.ID():
-		port.HWCounters.RxDctConnect = &counter
+		field = &port.HWCounters.RxDctConnect
 	case ibsignals.HardwareRxIcrcEncapsulated.ID():
-		port.HWCounters.RxIcrcEncapsulated = &counter
+		field = &port.HWCounters.RxIcrcEncapsulated
 	case ibsignals.HardwareRxReadRequests.ID():
-		port.HWCounters.RxReadRequests = &counter
+		field = &port.HWCounters.RxReadRequests
 	case ibsignals.HardwareRxWriteRequests.ID():
-		port.HWCounters.RxWriteRequests = &counter
+		field = &port.HWCounters.RxWriteRequests
 	default:
 		return fmt.Errorf("unsupported InfiniBand signal %s", reading.SignalId)
 	}
+	n, err := unsignedValue(reading)
+	if err != nil {
+		return err
+	}
+	*field = &n
 	return nil
 }

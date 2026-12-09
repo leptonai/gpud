@@ -18,10 +18,6 @@ type kernelRecoveryEntry struct {
 // Observe preserves native recovery handling unless the daemon opted into the
 // sensor. Sensor batches can arrive out of order, including after a restart.
 func (r *recoveryAccumulator) observe(detail xidErrorEventDetail, event eventstore.Event, devices map[string]device.Device) {
-	if r.kernelReports == nil {
-		r.update(detail, event.Type, event.Time, devices)
-		return
-	}
 	health := apiv1.HealthStateTypeHealthy
 	switch event.Type {
 	case string(apiv1.EventTypeFatal):
@@ -30,8 +26,13 @@ func (r *recoveryAccumulator) observe(detail xidErrorEventDetail, event eventsto
 		health = apiv1.HealthStateTypeDegraded
 	}
 	key := xidDeviceKey(detail.DeviceUUID, devices)
+	entry := recoveryEntry{detail: detail, health: health, timestamp: event.Time}
+	if r.kernelReports == nil {
+		r.update(key, entry)
+		return
+	}
 	r.kernelReports[key] = append(r.kernelReports[key], kernelRecoveryEntry{
-		recoveryEntry: recoveryEntry{detail: detail, health: health, timestamp: event.Time},
+		recoveryEntry: entry,
 		sequence:      event.ExtraInfo[eventKeyKmsgSequence], bootID: event.ExtraInfo[eventKeyKmsgBootID],
 	})
 }
@@ -43,54 +44,56 @@ func (r *recoveryAccumulator) resolveKernelReports() {
 	r.active = make(map[string]recoveryEntry, len(r.kernelReports))
 	for key, reports := range r.kernelReports {
 		latest := currentRecovery(reports)
-		if !recoveryIsNone(latest) {
-			r.active[key] = latest.recoveryEntry
-		}
+		r.update(key, latest.recoveryEntry)
 	}
 }
 
 // currentRecovery discards superseded actions within each source of ordering
 // evidence, then chooses among the reports that can still be current.
 func currentRecovery(reports []kernelRecoveryEntry) kernelRecoveryEntry {
+	// Unknown ABI values may supersede a clearance, but cannot retire an
+	// outstanding known request. Evaluate the known state using the same
+	// ordering as the complete history.
 	known := make([]kernelRecoveryEntry, 0, len(reports))
 	for _, report := range reports {
 		if knownRecoveryAction(report.detail.RecoveryAction) {
 			known = append(known, report)
 		}
 	}
-	// Future ABI values cannot retire a known request.
-	if len(known) > 0 {
-		reports = known
+	if len(known) > 0 && len(known) != len(reports) {
+		if active := latestRecovery(known); active.detail.RecoveryAction.To != 0 {
+			return active
+		}
 	}
+	return latestRecovery(reports)
+}
 
+func latestRecovery(reports []kernelRecoveryEntry) kernelRecoveryEntry {
+	// Within an identified boot, sequence is authoritative even when the
+	// wall clock steps backwards. Sequences from different boots cannot be compared.
 	highest := make(map[string]int64)
-	var latestTime time.Time
 	for _, report := range reports {
-		if seq, ok := report.kernelSequence(); ok {
+		if seq, ok := report.kernelSequence(); ok && report.bootID != "" {
 			if prev, found := highest[report.bootID]; !found || seq > prev {
 				highest[report.bootID] = seq
 			}
-		} else if report.sequence == "" && report.timestamp.After(latestTime) {
-			latestTime = report.timestamp
 		}
 	}
-	// The accumulator is already scoped by reboot events. Across a collector
-	// switch, a legacy sequence can share a single unambiguous explicit boot.
-	if legacy, ok := highest[""]; ok && len(highest) == 2 {
-		for boot, seq := range highest {
-			if boot != "" {
-				highest[boot], highest[""] = max(seq, legacy), max(seq, legacy)
-			}
-		}
-	}
-
-	var strongest *kernelRecoveryEntry
-	for i := range reports {
-		report := &reports[i]
-		if seq, ok := report.kernelSequence(); ok && seq < highest[report.bootID] {
+	var latest time.Time
+	candidates := make([]kernelRecoveryEntry, 0, len(reports))
+	for _, report := range reports {
+		if seq, ok := report.kernelSequence(); ok && report.bootID != "" && seq < highest[report.bootID] {
 			continue
 		}
-		if report.sequence == "" && !report.timestamp.IsZero() && report.timestamp.Before(latestTime) {
+		candidates = append(candidates, report)
+		if report.timestamp.After(latest) {
+			latest = report.timestamp
+		}
+	}
+	var strongest *kernelRecoveryEntry
+	for i := range candidates {
+		report := &candidates[i]
+		if !report.timestamp.IsZero() && report.timestamp.Before(latest) {
 			continue
 		}
 		if strongest == nil || strongerRecovery(report.recoveryEntry, strongest.recoveryEntry) {
@@ -103,8 +106,4 @@ func currentRecovery(reports []kernelRecoveryEntry) kernelRecoveryEntry {
 func (e kernelRecoveryEntry) kernelSequence() (int64, bool) {
 	seq, err := strconv.ParseInt(e.sequence, 10, 64)
 	return seq, err == nil && seq >= 0
-}
-
-func recoveryIsNone(entry kernelRecoveryEntry) bool {
-	return knownRecoveryAction(entry.detail.RecoveryAction) && entry.detail.RecoveryAction.To == 0
 }

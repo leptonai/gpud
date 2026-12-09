@@ -48,7 +48,7 @@ func (ss devPortSnapshots) findDrops(device string, port uint, threshold time.Du
 	var downLatest *devPortSnapshot
 	for _, snapshot := range ss {
 		// only "drop" when the "down" events are consecutive
-		if snapshot.state == "active" || snapshot.linkDownedUnavailable {
+		if snapshot.state == "active" {
 			downOldest = nil
 			downLatest = nil
 			continue
@@ -56,7 +56,9 @@ func (ss devPortSnapshots) findDrops(device string, port uint, threshold time.Du
 
 		// the for-loop is sorted by timestamp in ascending order
 		// thus only set once!
-		if downOldest == nil {
+		// A consistently restricted counter leaves the port state as the available
+		// evidence. Restart the window when counter visibility changes.
+		if downOldest == nil || downOldest.linkDownedUnavailable != snapshot.linkDownedUnavailable {
 			downOldest = &snapshot
 		}
 
@@ -75,7 +77,7 @@ func (ss devPortSnapshots) findDrops(device string, port uint, threshold time.Du
 	// now we know that
 	// [devPortSnapshot.state] has been "down" and has not changed
 
-	if downOldest.totalLinkDowned != downLatest.totalLinkDowned {
+	if !downLatest.linkDownedUnavailable && downOldest.totalLinkDowned != downLatest.totalLinkDowned {
 		// the total link downed count has changed, thus no ib port drop
 		// possible flap event
 		log.Logger.Warnw("persistent ib port down but different total link downed count (potential ib port flap)",
@@ -107,9 +109,13 @@ func (ss devPortSnapshots) findDrops(device string, port uint, threshold time.Du
 		return nil
 	}
 
+	reason := fmt.Sprintf("%s port %d down since %s", device, port, downOldest.ts.UTC().Format(time.RFC3339))
+	if downLatest.linkDownedUnavailable {
+		reason += " (link-down counter unavailable)"
+	}
 	return []devPortSnapshotWithReason{
 		{
-			reason:          fmt.Sprintf("%s port %d down since %s", device, port, downOldest.ts.UTC().Format(time.RFC3339)),
+			reason:          reason,
 			devPortSnapshot: *downLatest,
 		},
 	}

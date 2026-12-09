@@ -14,7 +14,7 @@ func ReadMessages(ctx context.Context, opts ...rawkmsg.OpOption) ([]rawkmsg.Mess
 	if err != nil {
 		return nil, err
 	}
-	records, err := Messages(batch)
+	records, err := messagesFromObservations(batch)
 	accept := rawkmsg.NewMessageFilter(opts...)
 	messages := make([]rawkmsg.Message, 0, len(records))
 	for _, record := range records {
@@ -34,5 +34,5 @@ func snapshot(ctx context.Context) (*observation.ObservationBatch, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Measure(ctx, sensor)
+	return measure(ctx, sensor)
 }

@@ -201,7 +201,7 @@ func TestKernelRecoveryReplayAfterRestart(t *testing.T) {
 	}
 }
 
-func TestRecoveryRetiresSupersededRequestsWithinEachSource(t *testing.T) {
+func TestRecoveryRetiresSupersededRequestsAcrossSources(t *testing.T) {
 	event := func(to, sequence, boot string, second int64) eventstore.Event {
 		ev := recoveryEvent(t, "0000:01:00", to)
 		ev.Time = time.Unix(second, 0)
@@ -217,10 +217,17 @@ func TestRecoveryRetiresSupersededRequestsWithinEachSource(t *testing.T) {
 		events eventstore.Events
 		want   apiv1.HealthStateType
 	}{
+		{"same-boot clock correction", eventstore.Events{event("0x2 (OS Reboot)", "100", "boot", 1001), event("0x0 (None)", "101", "boot", 1000)}, apiv1.HealthStateTypeHealthy},
+		{"unknown after clearance", eventstore.Events{clear, event("0x9 (Future)", "3", "boot", 2)}, apiv1.HealthStateTypeDegraded},
+		{"unknown after active request", eventstore.Events{request, event("0x9 (Future)", "3", "boot", 2)}, apiv1.HealthStateTypeUnhealthy},
 		{"timestamp-only report", eventstore.Events{request, clear, drain}, apiv1.HealthStateTypeDegraded},
 		{"duplicate older sequence", eventstore.Events{request, request, clear}, apiv1.HealthStateTypeHealthy},
 		{"another boot", eventstore.Events{request, clear, event("0x3 (Drain P2P)", "5", "other", 1)}, apiv1.HealthStateTypeDegraded},
-		{"timestamp-only clearance", eventstore.Events{event("0x2 (OS Reboot)", "", "", 1), event("0x0 (None)", "", "", 2), event("0x3 (Drain P2P)", "1", "boot", 1)}, apiv1.HealthStateTypeDegraded},
+		{"timestamp-only clearance", eventstore.Events{event("0x2 (OS Reboot)", "", "", 1), event("0x0 (None)", "", "", 2), event("0x3 (Drain P2P)", "1", "boot", 1)}, apiv1.HealthStateTypeHealthy},
+		{"NVSentinel clears native", eventstore.Events{request, event("0x0 (None)", "", "", 2)}, apiv1.HealthStateTypeHealthy},
+		{"native clears NVSentinel", eventstore.Events{event("0x2 (OS Reboot)", "", "", 1), event("0x0 (None)", "2", "boot", 2)}, apiv1.HealthStateTypeHealthy},
+		{"missed reboot", eventstore.Events{event("0x0 (None)", "500", "", 1), event("0x2 (OS Reboot)", "10", "boot-2", 2)}, apiv1.HealthStateTypeUnhealthy},
+		{"missed reboot with tied timestamps", eventstore.Events{event("0x0 (None)", "500", "", 1), event("0x2 (OS Reboot)", "10", "boot-2", 1)}, apiv1.HealthStateTypeUnhealthy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for range 2 {
