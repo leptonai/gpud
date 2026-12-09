@@ -11,6 +11,9 @@ import (
 var _ components.HealthSettable = &component{}
 
 func (c *component) SetHealthy() error {
+	c.checkMu.Lock()
+	defer c.checkMu.Unlock()
+
 	log.Logger.Debugw("set healthy event received")
 
 	now := c.getTimeNowFunc()
@@ -43,5 +46,7 @@ func (c *component) SetHealthy() error {
 		log.Logger.Infow("successfully purged infiniband events", "count", purged)
 	}
 
+	c.ackTimeoutWarningUntil = time.Time{}
+	c.ackTimeoutWarning = ""
 	return nil
 }

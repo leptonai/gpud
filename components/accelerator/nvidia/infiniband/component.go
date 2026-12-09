@@ -33,6 +33,9 @@ const (
 
 	defaultCheckInterval  = 30 * time.Second
 	defaultRequestTimeout = 15 * time.Second
+	// A short burst can finish between health-state polls. Hold the observation
+	// long enough for a consumer to see the transition to Degraded.
+	ackTimeoutWarningWindow = 10 * time.Minute
 	// Preserve the long-standing 5-minute coalescing behavior for the existing
 	// InfiniBand kmsg events unless a per-event override is configured.
 	defaultKmsgEventDedupWindow = 5 * time.Minute
@@ -67,8 +70,17 @@ const (
 
 var _ components.Component = &component{}
 
+type portKey struct {
+	device string
+	port   uint
+}
+
 type component struct {
 	checkMu sync.Mutex // Scheduled and on-demand checks share the same stateful reader.
+
+	// Protected by checkMu. A quiet poll must not hide a recent warning.
+	ackTimeoutWarningUntil time.Time
+	ackTimeoutWarning      string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -252,6 +264,7 @@ func (c *component) IsSupported() bool {
 }
 
 func (c *component) Start() error {
+	portMetrics.active.Store(c)
 	go func() {
 		ticker := time.NewTicker(c.checkInterval)
 		defer ticker.Stop()
@@ -299,6 +312,7 @@ func (c *component) Events(ctx context.Context, since time.Time) (apiv1.Events, 
 func (c *component) Close() error {
 	log.Logger.Debugw("closing component")
 
+	portMetrics.active.CompareAndSwap(c, nil)
 	c.cancel()
 
 	if c.nvsUnsubscribe != nil {
@@ -328,6 +342,8 @@ func (c *component) Close() error {
 //   - Current state violates thresholds, OR
 //   - Flap events exist (always sticky until SetHealthy), OR
 //   - Drop events exist AND (thresholds not met OR within sticky window OR recovery window)
+//
+// An otherwise healthy component reports Degraded after new local RDMA ACK timeouts.
 //
 // WHY THE STICKY WINDOW IS NEEDED FOR DROPS:
 // Previously, when a port dropped and caused threshold failure:
@@ -424,6 +440,7 @@ func (c *component) Check() components.CheckResult {
 
 	var sysClassIBPorts []types.IBPort
 	linkDownCounters := make(map[string]uint64)
+	cr.ackTimeoutCounts = make(map[portKey]uint64)
 	for _, dev := range cr.ClassDevices {
 		for _, port := range dev.Ports {
 			ibport := types.IBPort{
@@ -438,6 +455,13 @@ func (c *component) Check() components.CheckResult {
 
 			if !ibport.IsIBPort() {
 				continue
+			}
+
+			// A local port can stay ACTIVE at full rate while its sender waits for
+			// an ACK. mlx5 exposes the function's timer expirations through sysfs.
+			// The key identifies the reporting path, even if ports share a function.
+			if count := port.HWCounters.LocalAckTimeoutErr; count != nil {
+				cr.ackTimeoutCounts[portKey{device: dev.Name, port: port.Port}] = *count
 			}
 
 			if port.Counters.LinkDowned != nil {
@@ -569,10 +593,6 @@ func (c *component) Check() components.CheckResult {
 			ibDropDevs := []string{}
 			ibFlapDevs := []string{}
 
-			type portKey struct {
-				device string
-				port   uint
-			}
 			currentPortStates := make(map[portKey]string, len(sysClassIBPorts))
 			for _, port := range sysClassIBPorts {
 				currentPortStates[portKey{device: port.Device, port: port.Port}] = port.State
@@ -782,7 +802,33 @@ func (c *component) Check() components.CheckResult {
 		log.Logger.Debugw("no events store set, skipped ib port flap/drop event processing")
 	}
 
+	c.checkAckTimeouts(cr, prevCheckResult)
 	return cr
+}
+
+func (c *component) checkAckTimeouts(cr, previous *checkResult) {
+	var increases []string
+	if previous != nil && previous.err == nil {
+		for port, count := range cr.ackTimeoutCounts {
+			// Compare the same sysfs counter across two good reads. Its lifetime total
+			// may predate startup or a read gap. A decrease establishes a new baseline.
+			if last, ok := previous.ackTimeoutCounts[port]; ok && count > last {
+				increases = append(increases, fmt.Sprintf("%s port %d (+%d)", port.device, port.port, count-last))
+			}
+		}
+	}
+	if len(increases) > 0 {
+		sort.Strings(increases)
+		c.ackTimeoutWarning = fmt.Sprintf("local RDMA ACK timeout increases reported by %s (sampled %s)", strings.Join(increases, ", "), cr.ts.UTC().Format(time.RFC3339))
+		c.ackTimeoutWarningUntil = cr.ts.Add(ackTimeoutWarningWindow)
+	}
+	// An ACK timer expiry is recoverable and its counter contains no peer or
+	// completion status. Degrade an otherwise healthy component without requesting
+	// repair. An existing port fault keeps its severity and suggested action.
+	if cr.health == apiv1.HealthStateTypeHealthy && cr.ts.Before(c.ackTimeoutWarningUntil) {
+		cr.health = apiv1.HealthStateTypeDegraded
+		cr.reason = c.ackTimeoutWarning
+	}
 }
 
 var _ components.CheckResult = &checkResult{}
@@ -791,6 +837,8 @@ type checkResult struct {
 	apiv1.Evaluation
 
 	ClassDevices infinibandclass.Devices `json:"class_devices"`
+
+	ackTimeoutCounts map[portKey]uint64
 
 	// current unhealthy ib ports that are problematic
 	// (down/polling/disabled, below expected ib port thresholds)

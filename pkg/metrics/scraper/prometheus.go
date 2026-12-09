@@ -45,6 +45,10 @@ func (s *promScraper) Scrape(_ context.Context) (pkgmetrics.Metrics, error) {
 				UnixMilliseconds: now,
 				Name:             metricFamily.GetName(),
 			}
+			// A collector can serve the same timestamped observation across scrapes.
+			if mtRaw.TimestampMs != nil {
+				m.UnixMilliseconds = mtRaw.GetTimestampMs()
+			}
 
 			labels := make(map[string]string, 0)
 			for _, label := range mtRaw.GetLabel() {

@@ -133,12 +133,13 @@ type HWCounters struct {
 	// These occur when the expected sequence number doesn't match, indicating packet loss or reordering.
 	ImpliedNakSeqErr *uint64 `json:"implied_nak_seq_err"`
 
-	// Lifespan from hw_counters/lifespan - Hardware-specific counter tracking connection lifespan metrics.
-	// Used for monitoring connection duration and stability patterns.
+	// Lifespan is the maximum age in milliseconds of a cached hardware counter read.
 	Lifespan *uint64 `json:"lifespan"`
 
-	// LocalAckTimeoutErr from hw_counters/local_ack_timeout_err - Number of local acknowledgment timeout errors.
-	// High values indicate the remote peer is not responding within expected timeframes.
+	// LocalAckTimeoutErr counts sender ACK timer expirations on RC, XRC and DCT queue pairs.
+	// The sender can still retry. A terminal retry-exceeded work completion is a separate outcome.
+	// See Hardware Counters in the NVIDIA DOCA Telemetry Service Guide.
+	// https://networking-docs.nvidia.com/doca/archive/3-6-1/doca-telemetry-service-guide
 	LocalAckTimeoutErr *uint64 `json:"local_ack_timeout_err"`
 
 	// NpCnpSent from hw_counters/np_cnp_sent - Number of Congestion Notification Packets (CNP) sent by notification point.
@@ -263,10 +264,9 @@ type Port struct {
 	// e.g., 1 for /sys/class/infiniband/<Name>/ports/1.
 	Port uint `json:"port"`
 
-	// State is the string representation from /sys/class/infiniband/<Name>/ports/<Port>/state.
-	// If "State" is "ACTIVE", the physical connection is up and working properly.
-	// If "State" is "DOWN", the physical connection is down.
-	// e.g., "ACTIVE" for "4: ACTIVE".
+	// State is the logical name from /sys/class/infiniband/<Name>/ports/<Port>/state.
+	// For example, "4: ACTIVE" means the local port can send and receive packets.
+	// PhysState reports the state of the physical link separately.
 	State string `json:"state"`
 
 	// StateID is the ID from /sys/class/infiniband/<Name>/ports/<Port>/state.

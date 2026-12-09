@@ -1,6 +1,10 @@
 package infiniband
 
 import (
+	"strconv"
+	"strings"
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
@@ -23,12 +27,61 @@ var (
 		},
 		[]string{pkgmetrics.MetricComponentLabelKey, "device_port"}, // label is device name + "_" + port name (e.g., "mlx5_0_1")
 	).MustCurryWith(componentLabel)
+
+	// Device and port identify the sysfs path that supplied each observation.
+	portStateDesc = prometheus.NewDesc(SubSystem+"_port_state",
+		"Logical InfiniBand port state reported by the kernel (4 = ACTIVE).",
+		[]string{"device", "port"}, componentLabel)
+	localAckTimeoutsDesc = prometheus.NewDesc(SubSystem+"_local_ack_timeouts_total",
+		"Number of recoverable sender ACK timer expirations reported by the RDMA function at this sysfs port.",
+		[]string{"device", "port"}, componentLabel)
+	portMetrics portCollector
 )
 
 func init() {
 	pkgmetrics.MustRegister(
 		metricIbLinkedDowned,
+		&portMetrics,
 	)
+}
+
+// portCollector reads the running component's last completed check on scrape.
+type portCollector struct {
+	active atomic.Pointer[component]
+}
+
+func (*portCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- portStateDesc
+	ch <- localAckTimeoutsDesc
+}
+
+func (m *portCollector) Collect(ch chan<- prometheus.Metric) {
+	c := m.active.Load()
+	if c == nil || c.ctx.Err() != nil {
+		return
+	}
+	c.lastMu.RLock()
+	result := c.lastCheckResult
+	c.lastMu.RUnlock()
+	if result == nil || result.err != nil {
+		return
+	}
+	for _, device := range result.ClassDevices {
+		for _, port := range device.Ports {
+			if !strings.EqualFold(port.LinkLayer, "InfiniBand") {
+				continue
+			}
+			number := strconv.FormatUint(uint64(port.Port), 10)
+			// A scrape can repeat the last host observation between checks. Keep its
+			// sample time so consumers can correlate the state and counter increase.
+			state := prometheus.MustNewConstMetric(portStateDesc, prometheus.GaugeValue, float64(port.StateID), device.Name, number)
+			ch <- prometheus.NewMetricWithTimestamp(result.ts, state)
+			if count := port.HWCounters.LocalAckTimeoutErr; count != nil {
+				timeouts := prometheus.MustNewConstMetric(localAckTimeoutsDesc, prometheus.CounterValue, float64(*count), device.Name, number)
+				ch <- prometheus.NewMetricWithTimestamp(result.ts, timeouts)
+			}
+		}
+	}
 }
 
 // Publish a complete inventory so a missing counter or port expires its old series.
