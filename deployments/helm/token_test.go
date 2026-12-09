@@ -65,8 +65,8 @@ printf '%s' "${GPUD_TOKEN+set}" > "$GPUD_TEST_DIR/present"
 			script := container.Command[2]
 			require.Equal(t, 1, strings.Count(script, `exec /usr/local/bin/gpud "$@"`))
 			script = strings.Replace(script, `exec /usr/local/bin/gpud "$@"`, `exec "$GPUD_TEST_BINARY" "$@"`, 1)
-			require.Equal(t, 1, strings.Count(script, `/usr/local/bin/gpud up --help`))
-			script = strings.Replace(script, `/usr/local/bin/gpud up --help`, `"$GPUD_TEST_BINARY" up --help`, 1)
+			require.Equal(t, 1, strings.Count(script, `gpud_reads_token /usr/local/bin/gpud`))
+			script = strings.Replace(script, `gpud_reads_token /usr/local/bin/gpud`, `gpud_reads_token "$GPUD_TEST_BINARY"`, 1)
 			cmd := exec.Command(container.Command[0], container.Command[1], script)
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "GPUD_TEST_BINARY=" + binary, "GPUD_TEST_DIR=" + dir, "GPUD_TOKEN=" + tt.secret}
 			if tt.unsupported {
