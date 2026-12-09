@@ -587,11 +587,13 @@ func TestParseInfiniBandHwCountersEdgeCases(t *testing.T) {
 			"test_port/hw_counters": {
 				mockDirEntry{name: "lifespan", dir: false},
 				mockDirEntry{name: "out_of_buffer", dir: false},
+				mockDirEntry{name: "req_transport_retries_exceeded", dir: false},
 			},
 		},
 		files: map[string]string{
-			"test_port/hw_counters/lifespan":      "N/A (no PMA)",
-			"test_port/hw_counters/out_of_buffer": "50",
+			"test_port/hw_counters/lifespan":                       "N/A (no PMA)",
+			"test_port/hw_counters/out_of_buffer":                  "50",
+			"test_port/hw_counters/req_transport_retries_exceeded": "0",
 		},
 	}
 
@@ -600,6 +602,7 @@ func TestParseInfiniBandHwCountersEdgeCases(t *testing.T) {
 	assert.Nil(t, hwCounters.Lifespan) // Should be nil due to N/A
 	assert.NotNil(t, hwCounters.OutOfBuffer)
 	assert.Equal(t, uint64(50), *hwCounters.OutOfBuffer)
+	assert.Equal(t, new(uint64(0)), hwCounters.ReqTransportRetriesExceeded)
 
 	// Test error listing directory
 	mockFS = &mockClassDirInterface{
