@@ -18,14 +18,11 @@ func (c *component) SetHealthy() error {
 
 	now := c.getTimeNowFunc()
 
-	// Clear the recovery time when SetHealthy is called
-	// This ensures a fresh start for sticky window tracking.
-	// When an operator explicitly marks the component as healthy (after inspecting
-	// the hardware issue), we reset all sticky window state so new port drops/flaps
-	// will be tracked independently without interference from previous recovery times.
+	// Clear the in-memory port warnings even if purging unrelated kernel events fails.
 	c.thresholdRecoveryTimeMu.Lock()
 	c.thresholdRecoveryTime = nil
 	c.thresholdRecoveryTimeMu.Unlock()
+	clear(c.retryWarnings)
 
 	if c.ibPortsStore != nil {
 		// past events will be discarded
@@ -46,6 +43,5 @@ func (c *component) SetHealthy() error {
 		log.Logger.Infow("successfully purged infiniband events", "count", purged)
 	}
 
-	clear(c.retryWarnings)
 	return nil
 }

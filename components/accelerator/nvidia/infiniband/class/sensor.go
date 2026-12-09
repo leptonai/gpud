@@ -110,7 +110,7 @@ func (r *Reader) readRetryExceeded(name string) (*uint64, error) {
 	case errors.Is(err, syscall.EINVAL):
 		r.restricted.Store(name, true)
 		return nil, nil
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, fs.ErrPermission), errors.Is(err, fs.ErrInvalid), errors.Is(err, syscall.EOPNOTSUPP):
+	case isUnavailableCounterError(err):
 		return nil, nil
 	case err != nil:
 		return nil, err

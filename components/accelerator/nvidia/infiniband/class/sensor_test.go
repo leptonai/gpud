@@ -98,18 +98,34 @@ func TestReaderEnumeration(t *testing.T) {
 }
 
 type failingFS struct {
-	fs.FS
-	failures map[string]error
-	opens    map[string]int
+	fs.ReadLinkFS // Lstat inspects the leaf without calling Open.
+	openErrors    map[string]error
+	readErrors    map[string]error
+	opens         map[string]int
 }
 
 func (f *failingFS) Open(name string) (fs.File, error) {
 	f.opens[name]++
-	if err := f.failures[name]; err != nil {
+	if err := f.openErrors[name]; err != nil {
 		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
 	}
-	return f.FS.Open(name)
+	file, err := f.ReadLinkFS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	// A sysfs counter can return the driver's errno on Read after Open succeeds.
+	if err := f.readErrors[name]; err != nil {
+		return readErrorFile{File: file, err: &fs.PathError{Op: "read", Path: name, Err: err}}, nil
+	}
+	return file, nil
 }
+
+type readErrorFile struct {
+	fs.File
+	err error
+}
+
+func (f readErrorFile) Read([]byte) (int, error) { return 0, f.err }
 
 func TestReaderFailurePolicy(t *testing.T) {
 	const counter = "mlx5_0/ports/1/counters/link_downed"
@@ -141,7 +157,7 @@ func TestReaderFailurePolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			files := portFiles()
 			files[counter] = &fstest.MapFile{Data: []byte("0")}
-			failing := &failingFS{FS: files, failures: map[string]error{tc.path: tc.err}, opens: make(map[string]int)}
+			failing := &failingFS{ReadLinkFS: files, openErrors: map[string]error{tc.path: tc.err}, opens: make(map[string]int)}
 			devices, err := newReader(failing).Read(t.Context())
 			if tc.fatal {
 				require.Error(t, err)
@@ -182,11 +198,11 @@ func TestReaderRestrictedCounterCache(t *testing.T) {
 			name := "mlx5_0/ports/1/" + group
 			files := portFiles()
 			files[name] = &fstest.MapFile{Data: []byte("0")}
-			failing := &failingFS{FS: files, failures: map[string]error{name: syscall.EINVAL}, opens: make(map[string]int)}
+			failing := &failingFS{ReadLinkFS: files, openErrors: map[string]error{name: syscall.EINVAL}, opens: make(map[string]int)}
 			reader := newReader(failing)
 			_, err := reader.Read(t.Context())
 			require.NoError(t, err)
-			delete(failing.failures, name)
+			delete(failing.openErrors, name)
 			// Port state is refreshed while the restricted counter remains cached.
 			files["mlx5_0/ports/1/state"].Data = []byte("1: DOWN")
 			devices, err := reader.Read(t.Context())
@@ -211,7 +227,8 @@ func TestReaderCanceled(t *testing.T) {
 }
 
 func TestReaderRetryExceededCounter(t *testing.T) {
-	const name = "mlx5_0/ports/1/hw_counters/req_transport_retries_exceeded"
+	const dir = "mlx5_0/ports/1/hw_counters/"
+	const name = dir + "req_transport_retries_exceeded"
 	for _, tc := range []struct {
 		name  string
 		file  *fstest.MapFile
@@ -220,6 +237,7 @@ func TestReaderRetryExceededCounter(t *testing.T) {
 	}{
 		{name: "unavailable", file: &fstest.MapFile{Data: []byte("N/A (no PMA)")}},
 		{name: "nonregular", file: &fstest.MapFile{Mode: fs.ModeDir}},
+		{name: "leaf symlink", file: &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte("local_ack_timeout_err")}},
 		{name: "unsupported", err: syscall.EOPNOTSUPP},
 		{name: "restricted", err: syscall.EINVAL},
 		{name: "permission denied", err: fs.ErrPermission},
@@ -228,13 +246,19 @@ func TestReaderRetryExceededCounter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := portFiles()
+			files[dir+"local_ack_timeout_err"] = &fstest.MapFile{Data: []byte("7")}
 			files[name] = &fstest.MapFile{Data: []byte("1")}
 			if tc.file != nil {
 				files[name] = tc.file
 			}
-			failing := &failingFS{FS: files, failures: map[string]error{name: tc.err}, opens: make(map[string]int)}
+			failing := &failingFS{ReadLinkFS: files, readErrors: map[string]error{name: tc.err}, opens: make(map[string]int)}
 			reader := newReader(failing)
 			devices, err := reader.Read(t.Context())
+			if tc.file != nil && !tc.file.Mode.IsRegular() {
+				require.Zero(t, failing.opens[name])
+			} else {
+				require.Equal(t, 1, failing.opens[name])
+			}
 			if tc.fatal {
 				require.ErrorContains(t, err, name)
 				require.Nil(t, devices)
@@ -242,13 +266,19 @@ func TestReaderRetryExceededCounter(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Nil(t, devices[0].Ports[0].HWCounters.ReqTransportRetriesExceeded)
+			require.Equal(t, new(uint64(7)), devices[0].Ports[0].HWCounters.LocalAckTimeoutErr)
+			if tc.err != syscall.EINVAL && tc.err != syscall.EOPNOTSUPP {
+				return
+			}
+			delete(failing.readErrors, name)
+			devices, err = reader.Read(t.Context())
+			require.NoError(t, err)
 			if tc.err == syscall.EINVAL {
-				opens := failing.opens[name]
-				delete(failing.failures, name)
-				devices, err = reader.Read(t.Context())
-				require.NoError(t, err)
 				require.Nil(t, devices[0].Ports[0].HWCounters.ReqTransportRetriesExceeded)
-				require.Equal(t, opens, failing.opens[name])
+				require.Equal(t, 1, failing.opens[name], "a restricted function is only probed once")
+			} else {
+				require.Equal(t, new(uint64(1)), devices[0].Ports[0].HWCounters.ReqTransportRetriesExceeded)
+				require.Equal(t, 2, failing.opens[name], "an unsupported read can recover on the next check")
 			}
 		})
 	}

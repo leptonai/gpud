@@ -466,25 +466,28 @@ func TestParseInfiniBandCountersEdgeCases(t *testing.T) {
 	assert.NotNil(t, counters.LinkDowned)
 	assert.Equal(t, uint64(100), *counters.LinkDowned)
 
-	// Test with permission errors (should be skipped)
+	// Individual counters can be denied or unsupported while their siblings work.
 	mockFS = &mockClassDirInterface{
 		dirs: map[string][]os.DirEntry{
 			"test_port/counters": {
 				mockDirEntry{name: "link_downed", dir: false},
 				mockDirEntry{name: "port_xmit_data", dir: false},
+				mockDirEntry{name: "port_rcv_errors", dir: false},
 			},
 		},
 		files: map[string]string{
 			"test_port/counters/port_xmit_data": "2000",
 		},
 		readErrors: map[string]error{
-			"test_port/counters/link_downed": os.ErrPermission,
+			"test_port/counters/link_downed":     os.ErrPermission,
+			"test_port/counters/port_rcv_errors": &os.PathError{Op: "read", Path: "test_port/counters/port_rcv_errors", Err: syscall.EOPNOTSUPP},
 		},
 	}
 
 	counters, err = parseInfiniBandCounters(mockFS, "test_port", nil)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Nil(t, counters.LinkDowned) // Should be nil due to permission error
+	assert.Nil(t, counters.PortRcvErrors)
 	assert.NotNil(t, counters.PortXmitData)
 	assert.Equal(t, uint64(8000), *counters.PortXmitData) // Should be multiplied by 4
 }
@@ -603,6 +606,15 @@ func TestParseInfiniBandHwCountersEdgeCases(t *testing.T) {
 	assert.NotNil(t, hwCounters.OutOfBuffer)
 	assert.Equal(t, uint64(50), *hwCounters.OutOfBuffer)
 	assert.Equal(t, new(uint64(0)), hwCounters.ReqTransportRetriesExceeded)
+
+	const retryCounter = "test_port/hw_counters/req_transport_retries_exceeded"
+	mockFS.readErrors = map[string]error{
+		retryCounter: &os.PathError{Op: "read", Path: retryCounter, Err: syscall.EOPNOTSUPP},
+	}
+	hwCounters, err = parseInfiniBandHwCounters(mockFS, "test_port", nil)
+	require.NoError(t, err)
+	assert.Nil(t, hwCounters.ReqTransportRetriesExceeded)
+	assert.Equal(t, new(uint64(50)), hwCounters.OutOfBuffer)
 
 	// Test error listing directory
 	mockFS = &mockClassDirInterface{
