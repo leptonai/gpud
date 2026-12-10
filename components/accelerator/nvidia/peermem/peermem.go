@@ -103,7 +103,7 @@ func hasLsmodPeermemDependent(lsmodOutput, moduleName string) bool {
 
 // LsmodPeermemModuleOutput captures filtered `lsmod` output for peermem detection.
 type LsmodPeermemModuleOutput struct {
-	Raw                      string `json:"raw"`
+	Raw                        string `json:"raw"`
 	IbcoreUsingPeermemModule   bool   `json:"ibcore_using_peermem_module"`
 	IbUverbsUsingPeermemModule bool   `json:"ib_uverbs_using_peermem_module"`
 }
