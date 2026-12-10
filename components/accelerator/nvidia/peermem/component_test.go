@@ -509,3 +509,29 @@ func TestStart(t *testing.T) {
 	// This is just to ensure the goroutine has a chance to start
 	time.Sleep(50 * time.Millisecond)
 }
+
+func TestCheckWithIbUverbsPeermem(t *testing.T) {
+	c := &component{
+		ctx:          context.Background(),
+		cancel:       func() {},
+		nvmlInstance: &mockNVMLInstance{exists: true},
+		checkLsmodPeermemModuleFunc: func(context.Context) (*LsmodPeermemModuleOutput, error) {
+			return &LsmodPeermemModuleOutput{
+				Raw:                        "ib_uverbs 180224 3 nvidia_peermem,rdma_ucm,mlx5_ib",
+				IbUverbsUsingPeermemModule: true,
+			}, nil
+		},
+	}
+
+	result := c.Check()
+	assert.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
+	assert.Contains(t, result.Summary(), "ib_uverbs successfully loaded peermem module")
+	assert.Contains(t, result.String(), "ib_uverbs using peermem module: true")
+	assert.Contains(t, result.String(), "ibcore using peermem module: false")
+
+	states := result.HealthStates()
+	assert.Len(t, states, 1)
+	if len(states) == 1 {
+		assert.Contains(t, states[0].ExtraInfo["data"], "ib_uverbs_using_peermem_module")
+	}
+}
