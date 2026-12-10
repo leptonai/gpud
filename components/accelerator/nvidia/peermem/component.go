@@ -221,7 +221,7 @@ func (c *component) Check() components.CheckResult {
 	} else if cr.PeerMemModuleOutput != nil && cr.PeerMemModuleOutput.IbUverbsUsingPeermemModule {
 		cr.reason = "ib_uverbs successfully loaded peermem module"
 	} else {
-		cr.reason = "ibcore and ib_uverbs are not using peermem module"
+		cr.reason = "ibcore is not using peermem module (nor is ib_uverbs)"
 	}
 
 	return cr
