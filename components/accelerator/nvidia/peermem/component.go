@@ -218,8 +218,10 @@ func (c *component) Check() components.CheckResult {
 	cr.health = apiv1.HealthStateTypeHealthy
 	if cr.PeerMemModuleOutput != nil && cr.PeerMemModuleOutput.IbcoreUsingPeermemModule {
 		cr.reason = "ibcore successfully loaded peermem module"
+	} else if cr.PeerMemModuleOutput != nil && cr.PeerMemModuleOutput.IbUverbsUsingPeermemModule {
+		cr.reason = "ib_uverbs successfully loaded peermem module"
 	} else {
-		cr.reason = "ibcore is not using peermem module"
+		cr.reason = "ibcore and ib_uverbs are not using peermem module"
 	}
 
 	return cr
@@ -257,7 +259,8 @@ func (cr *checkResult) String() string {
 		return "no data"
 	}
 
-	return fmt.Sprintf("ibcore using peermem module: %t", cr.PeerMemModuleOutput.IbcoreUsingPeermemModule)
+	return fmt.Sprintf("ibcore using peermem module: %t, ib_uverbs using peermem module: %t",
+		cr.PeerMemModuleOutput.IbcoreUsingPeermemModule, cr.PeerMemModuleOutput.IbUverbsUsingPeermemModule)
 }
 
 func (cr *checkResult) Summary() string {
