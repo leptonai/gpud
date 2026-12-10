@@ -259,8 +259,11 @@ func (cr *checkResult) String() string {
 		return "no data"
 	}
 
-	return fmt.Sprintf("ibcore using peermem module: %t, ib_uverbs using peermem module: %t",
-		cr.PeerMemModuleOutput.IbcoreUsingPeermemModule, cr.PeerMemModuleOutput.IbUverbsUsingPeermemModule)
+	if cr.PeerMemModuleOutput.IbUverbsUsingPeermemModule {
+		return fmt.Sprintf("ibcore using peermem module: %t, ib_uverbs using peermem module: true",
+			cr.PeerMemModuleOutput.IbcoreUsingPeermemModule)
+	}
+	return fmt.Sprintf("ibcore using peermem module: %t", cr.PeerMemModuleOutput.IbcoreUsingPeermemModule)
 }
 
 func (cr *checkResult) Summary() string {
