@@ -1,20 +1,28 @@
-package osutil
+package mock
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"github.com/leptonai/gpud/e2e/mock"
 )
 
 func TestGetMockDirInitializationAndCache(t *testing.T) {
+	mu.Lock()
+	prevMockDir := mockDir
+	mockDir = ""
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		mockDir = prevMockDir
+		mu.Unlock()
+	})
+
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
 	const originalPath = "/known/path"
 	t.Setenv("PATH", originalPath)
 
-	dir, err := mock.GetMockDir()
+	dir, err := GetMockDir()
 	if err != nil {
 		t.Fatalf("GetMockDir() error: %v", err)
 	}
@@ -33,7 +41,7 @@ func TestGetMockDirInitializationAndCache(t *testing.T) {
 		t.Errorf("PATH after initialization = %q, want %q", got, wantPath)
 	}
 
-	cachedDir, err := mock.GetMockDir()
+	cachedDir, err := GetMockDir()
 	if err != nil {
 		t.Fatalf("cached GetMockDir() error: %v", err)
 	}
