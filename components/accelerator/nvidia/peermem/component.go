@@ -218,6 +218,8 @@ func (c *component) Check() components.CheckResult {
 	cr.health = apiv1.HealthStateTypeHealthy
 	if cr.PeerMemModuleOutput != nil && cr.PeerMemModuleOutput.IbcoreUsingPeermemModule {
 		cr.reason = "ibcore successfully loaded peermem module"
+	} else if cr.PeerMemModuleOutput != nil && cr.PeerMemModuleOutput.PeermemDependsOnIbUverbs {
+		cr.reason = "nvidia_peermem depends on ib_uverbs"
 	} else {
 		cr.reason = "ibcore is not using peermem module"
 	}
@@ -257,6 +259,10 @@ func (cr *checkResult) String() string {
 		return "no data"
 	}
 
+	if cr.PeerMemModuleOutput.PeermemDependsOnIbUverbs {
+		return fmt.Sprintf("ibcore using peermem module: %t, nvidia_peermem depends on ib_uverbs: true",
+			cr.PeerMemModuleOutput.IbcoreUsingPeermemModule)
+	}
 	return fmt.Sprintf("ibcore using peermem module: %t", cr.PeerMemModuleOutput.IbcoreUsingPeermemModule)
 }
 

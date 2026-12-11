@@ -14,14 +14,14 @@ import (
 
 const peerMemModule = "nvidia_peermem"
 
-// CheckLsmodPeermemModule checks whether `ib_core` is using `nvidia_peermem`.
+// CheckLsmodPeermemModule checks whether the InfiniBand stack references `nvidia_peermem`.
 func CheckLsmodPeermemModule(ctx context.Context) (*LsmodPeermemModuleOutput, error) {
 	return checkLsmodPeermemModule(ctx, os.Geteuid, process.New)
 }
 
 func checkLsmodPeermemModule(ctx context.Context, getEuid func() int, newProcess func(opts ...process.OpOption) (process.Process, error)) (*LsmodPeermemModuleOutput, error) {
 	if getEuid() != 0 {
-		return nil, errors.New("requires sudo/root access to check if ib_core is using nvidia_peermem")
+		return nil, errors.New("requires sudo/root access to check if the InfiniBand stack is using nvidia_peermem")
 	}
 
 	proc, err := newProcess(
@@ -73,31 +73,29 @@ func checkLsmodPeermemModule(ctx context.Context, getEuid func() int, newProcess
 	o := &LsmodPeermemModuleOutput{
 		Raw: strings.Join(lines, "\n"),
 	}
-	o.IbcoreUsingPeermemModule = HasLsmodInfinibandPeerMem(o.Raw)
+	o.IbcoreUsingPeermemModule = hasLsmodPeermemDependent(o.Raw, "ib_core")
+	o.PeermemDependsOnIbUverbs = hasLsmodPeermemDependent(o.Raw, "ib_uverbs")
 
 	return o, nil
 }
 
-// HasLsmodInfinibandPeerMem reports whether `ib_core` is using `nvidia_peermem`.
+// HasLsmodInfinibandPeerMem reports whether either `ib_core` or `ib_uverbs`
+// lists `nvidia_peermem` as a dependent module.
 func HasLsmodInfinibandPeerMem(lsmodOutput string) bool {
-	if lsmodOutput == "" {
-		return false
-	}
+	return hasLsmodPeermemDependent(lsmodOutput, "ib_core") ||
+		hasLsmodPeermemDependent(lsmodOutput, "ib_uverbs")
+}
+
+func hasLsmodPeermemDependent(lsmodOutput, moduleName string) bool {
 	for line := range strings.SplitSeq(lsmodOutput, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 4 {
+		if len(fields) < 4 || fields[0] != moduleName || fields[2] == "0" {
 			continue
 		}
-
-		moduleName := fields[0]
-		if moduleName != "ib_core" {
-			continue
-		}
-
-		usageCount := fields[2]
-		dependentModules := fields[3]
-		if moduleName == "ib_core" && usageCount != "0" && strings.Contains(dependentModules, peerMemModule) {
-			return true
+		for dependent := range strings.SplitSeq(fields[3], ",") {
+			if dependent == peerMemModule {
+				return true
+			}
 		}
 	}
 	return false
@@ -107,4 +105,5 @@ func HasLsmodInfinibandPeerMem(lsmodOutput string) bool {
 type LsmodPeermemModuleOutput struct {
 	Raw                      string `json:"raw"`
 	IbcoreUsingPeermemModule bool   `json:"ibcore_using_peermem_module"`
+	PeermemDependsOnIbUverbs bool   `json:"peermem_depends_on_ib_uverbs"`
 }
