@@ -17,6 +17,7 @@ on:
       - NOTICE
       - THIRD-PARTY.txt
       - scripts/update-go-notices.py
+      - scripts/update-swagger-notices.py
       - scripts/verify-release-archive.py
     branches: ["**"]
 

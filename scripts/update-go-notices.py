@@ -15,9 +15,11 @@ END = "----- END GENERATED GO NOTICES -----\n"
 DOC_NAMES = ("license", "licence", "copying", "copyleft", "copyright", "notice",
              "patents", "authors", "contributors")
 SOURCE_EXTS = {".go", ".c", ".cc", ".h", ".s"}
-COPYRIGHT = re.compile(
-    rb"^[ \t]*(?://+|/\*+|\*+|#)?[ \t]*((?:SPDX-FileCopyrightText:|"
-    rb"(?i:copyright)[ \t]+(?=[0-9(A-Z]|\xc2\xa9))[^\r\n]+)", re.MULTILINE,
+COMMENTS = re.compile(rb"^[ \t]*(?:/\*[\s\S]*?\*/|//[^\n]*(?:\n[ \t]*//[^\n]*)*)", re.MULTILINE)
+LICENSE_HEADER = re.compile(
+    rb"^[ \t/*]*(?:SPDX-(?:FileCopyrightText|License-Identifier):|"
+    rb"(?i:copyright)[ \t]+(?=[0-9(A-Z]|\xc2\xa9)|Permission is hereby granted|"
+    rb"Redistribution and use in source and binary forms|Licensed under the )", re.MULTILINE,
 )
 
 
@@ -38,19 +40,19 @@ def generate(vendor, goroot):
                     raise SystemExit(f"Missing upstream license for {line[2:]}")
 
     documents = defaultdict(list)
-    headers = defaultdict(set)
+    seen_headers = set()
 
-    def add_document(path, label):
+    def add_document(text, label):
         # Keep upstream wording and paragraph breaks. Group identical texts.
-        body = "\n".join(line.rstrip() for line in path.read_text().splitlines()).strip("\n")
+        body = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
         if body:
             documents[body].append(label)
 
     for name in ("LICENSE", "PATENTS"):
-        add_document(goroot / name, "Go/" + name)
+        add_document((goroot / name).read_text(), "Go/" + name)
     for path in sorted((goroot / "src" / "vendor").rglob("*")):
         if path.is_file() and path.name.lower().startswith(DOC_NAMES):
-            add_document(path, "Go/" + path.relative_to(goroot).as_posix())
+            add_document(path.read_text(), "Go/" + path.relative_to(goroot).as_posix())
 
     for path in sorted(vendor.rglob("*")):
         if not path.is_file():
@@ -58,15 +60,19 @@ def generate(vendor, goroot):
         rel = path.relative_to(vendor)
         if path.suffix.lower() in SOURCE_EXTS:
             module = next(parent.as_posix() for parent in rel.parents if parent.as_posix() in modules)
-            for match in COPYRIGHT.finditer(path.read_bytes()):
-                headers[module].add(match[1].decode().removesuffix("*/").strip())
+            # Some files, including nvml.h, carry terms beyond the module's
+            # LICENSE. Keep the whole comment and one example path per module.
+            for match in COMMENTS.finditer(path.read_bytes()):
+                header = match[0]
+                key = (module, header)
+                if LICENSE_HEADER.search(header) and key not in seen_headers:
+                    add_document(header.decode(), rel.as_posix())
+                    seen_headers.add(key)
         elif (path.name.lower().startswith(DOC_NAMES) or path.name.lower() == "legal"
               or "licenses" in (part.lower() for part in rel.parts)):
-            add_document(path, rel.as_posix())
+            add_document(path.read_text(), rel.as_posix())
 
     parts = ["Module versions from vendor/modules.txt:\n" + "\n".join(modules.values())]
-    for module, lines in sorted(headers.items()):
-        parts.append(module + "\n" + "\n".join(sorted(lines)))
     for body, labels in sorted(documents.items(), key=lambda item: item[1]):
         parts.append("\n".join(labels) + "\n\n" + body)
     return "\n\n".join(parts) + "\n"
@@ -82,6 +88,9 @@ def main():
     manifest = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"], cwd=ROOT))
     direct = {(m["Path"], m["Version"]) for m in manifest["Require"] if not m.get("Indirect")}
     listed = set(re.findall(r"^(\S+) \| (v\S+) \| .+$", prefix, re.MULTILINE))
+    ui_pin = re.search(r"^Embedded asset module: (\S+) (\S+)$", suffix, re.MULTILINE)
+    if not ui_pin or ui_pin.groups() not in direct:
+        raise SystemExit("Refresh the embedded Swagger UI notices for the pinned swaggo/files release")
     if direct != listed:
         raise SystemExit(f"Update the direct dependency table in {NOTICE.name}: {sorted(direct ^ listed)}")
     goroot = Path(subprocess.check_output(["go", "env", "GOROOT"], cwd=ROOT, text=True).strip())
