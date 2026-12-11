@@ -312,7 +312,7 @@ func TestCheckWithNVML(t *testing.T) {
 
 	result = c.Check()
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
-	assert.Contains(t, result.Summary(), "ibcore is not using peermem module")
+	assert.Equal(t, "ibcore is not using peermem module", result.Summary())
 
 	// Test with error during peermem check
 	mockChecker = &mockPeermemChecker{
@@ -517,21 +517,21 @@ func TestCheckWithIbUverbsPeermem(t *testing.T) {
 		nvmlInstance: &mockNVMLInstance{exists: true},
 		checkLsmodPeermemModuleFunc: func(context.Context) (*LsmodPeermemModuleOutput, error) {
 			return &LsmodPeermemModuleOutput{
-				Raw:                        "ib_uverbs 180224 3 nvidia_peermem,rdma_ucm,mlx5_ib",
-				IbUverbsUsingPeermemModule: true,
+				Raw:                      "ib_uverbs 180224 3 nvidia_peermem,rdma_ucm,mlx5_ib",
+				PeermemDependsOnIbUverbs: true,
 			}, nil
 		},
 	}
 
 	result := c.Check()
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, result.HealthStateType())
-	assert.Contains(t, result.Summary(), "ib_uverbs successfully loaded peermem module")
-	assert.Contains(t, result.String(), "ib_uverbs using peermem module: true")
+	assert.Equal(t, "nvidia_peermem depends on ib_uverbs", result.Summary())
+	assert.Contains(t, result.String(), "nvidia_peermem depends on ib_uverbs: true")
 	assert.Contains(t, result.String(), "ibcore using peermem module: false")
 
 	states := result.HealthStates()
 	assert.Len(t, states, 1)
 	if len(states) == 1 {
-		assert.Contains(t, states[0].ExtraInfo["data"], "ib_uverbs_using_peermem_module")
+		assert.Contains(t, states[0].ExtraInfo["data"], `"peermem_depends_on_ib_uverbs":true`)
 	}
 }

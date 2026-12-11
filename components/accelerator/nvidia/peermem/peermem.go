@@ -74,7 +74,7 @@ func checkLsmodPeermemModule(ctx context.Context, getEuid func() int, newProcess
 		Raw: strings.Join(lines, "\n"),
 	}
 	o.IbcoreUsingPeermemModule = hasLsmodPeermemDependent(o.Raw, "ib_core")
-	o.IbUverbsUsingPeermemModule = hasLsmodPeermemDependent(o.Raw, "ib_uverbs")
+	o.PeermemDependsOnIbUverbs = hasLsmodPeermemDependent(o.Raw, "ib_uverbs")
 
 	return o, nil
 }
@@ -103,7 +103,7 @@ func hasLsmodPeermemDependent(lsmodOutput, moduleName string) bool {
 
 // LsmodPeermemModuleOutput captures filtered `lsmod` output for peermem detection.
 type LsmodPeermemModuleOutput struct {
-	Raw                        string `json:"raw"`
-	IbcoreUsingPeermemModule   bool   `json:"ibcore_using_peermem_module"`
-	IbUverbsUsingPeermemModule bool   `json:"ib_uverbs_using_peermem_module"`
+	Raw                      string `json:"raw"`
+	IbcoreUsingPeermemModule bool   `json:"ibcore_using_peermem_module"`
+	PeermemDependsOnIbUverbs bool   `json:"peermem_depends_on_ib_uverbs"`
 }
