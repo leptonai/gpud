@@ -26,7 +26,7 @@
 #   --push              Push image to registry after build
 #   --load              Load image to local Docker (single platform only)
 #   --no-cache          Build without cache
-#   --skip-verify       Skip verification of third-party sources (verify is ON by default)
+#   --skip-verify       Skip the post-build checks for a locally loaded image
 #   --help              Show this help message
 #
 # ==============================================================================
@@ -86,35 +86,17 @@
 # VERIFICATION COMMANDS (run after build with --load)
 # ==============================================================================
 #
-# After building with --load, you can manually verify third-party sources:
+# After building with --load, verify the inventories from the repository root:
 #
-#    # List third-party directory structure
-#    docker run --rm <TAG> ls -la /usr/share/third_party/
-#
-#    # Show main manifest
-#    docker run --rm <TAG> cat /usr/share/third_party/MANIFEST.txt
-#
-#    # Count Go vendor packages
-#    docker run --rm <TAG> ls /usr/share/third_party/go/vendor/ | wc -l
-#
-#    # List Go vendor packages
-#    docker run --rm <TAG> ls /usr/share/third_party/go/vendor/
-#
-#    # Show Go modules manifest
-#    docker run --rm <TAG> cat /usr/share/third_party/go/GO_MODULES.txt
-#
-#    # List APT source files
-#    docker run --rm <TAG> ls -la /usr/share/third_party/apt/
-#
-#    # Show APT sources manifest
-#    docker run --rm <TAG> cat /usr/share/third_party/apt/APT_SOURCES.txt
+#    docker run --rm -i --entrypoint bash <TAG> -s < scripts/image-notices/verify.sh
 #
 # ==============================================================================
 # THIRD-PARTY SOURCES LOCATION IN CONTAINER
 # ==============================================================================
 #
 #    /usr/share/third_party/
-#      MANIFEST.txt        - Main manifest file
+#      MANIFEST.txt        - Consolidated license and copyright notices
+#      THIRD-PARTY.txt     - Link to MANIFEST.txt
 #      go/
 #        vendor/           - Go module source code (~100+ packages)
 #        GO_MODULES.txt    - Go modules manifest with versions
@@ -353,8 +335,6 @@ if [[ "$VERIFY" == "true" && "$LOAD" == "true" ]]; then
     log_info "Checking Go vendor directory (first 20 entries):"
     echo ""
     docker run --rm --entrypoint "" "$TAG" ls /usr/share/third_party/go/vendor/ | head -20
-    GO_VENDOR_COUNT=$(docker run --rm --entrypoint "" "$TAG" ls /usr/share/third_party/go/vendor/ | wc -l)
-    echo "... ($GO_VENDOR_COUNT total Go packages)"
     echo ""
 
     log_info "Checking APT source packages:"
@@ -362,12 +342,12 @@ if [[ "$VERIFY" == "true" && "$LOAD" == "true" ]]; then
     docker run --rm --entrypoint "" "$TAG" ls -la /usr/share/third_party/apt/
     echo ""
 
-    log_info "Manifest file content:"
-    echo ""
-    docker run --rm --entrypoint "" "$TAG" cat /usr/share/third_party/MANIFEST.txt
+    log_info "Checking the consolidated image notices:"
+    docker run --rm -i --entrypoint bash "$TAG" -s < "$PROJECT_ROOT/scripts/image-notices/verify.sh"
     echo ""
 
-    log_info "Go modules manifest (first 30 lines):"
+    log_info "Go module count and first 30 records:"
+    docker run --rm --entrypoint "" "$TAG" wc -l /usr/share/third_party/go/GO_MODULES.txt
     echo ""
     docker run --rm --entrypoint "" "$TAG" head -30 /usr/share/third_party/go/GO_MODULES.txt
     echo ""
@@ -381,12 +361,8 @@ if [[ "$VERIFY" == "true" && "$LOAD" == "true" ]]; then
     log_info "Verification complete!"
     log_info "========================================"
 elif [[ "$VERIFY" == "true" && "$PUSH" == "true" && "$LOAD" != "true" ]]; then
-    log_warn "Skipping verification: image was pushed but not loaded locally."
-    log_info "To verify, pull the image and run:"
-    echo ""
-    echo "  docker run --rm --entrypoint \"\" $TAG ls -la /usr/share/third_party/"
-    echo "  docker run --rm --entrypoint \"\" $TAG cat /usr/share/third_party/MANIFEST.txt"
-    echo ""
+    log_info "The image build verified the inventories. To repeat the check locally, pull the image."
+    echo "  docker run --rm -i --entrypoint bash $TAG -s < scripts/image-notices/verify.sh"
 fi
 
 # Print summary
@@ -398,7 +374,7 @@ log_info "  go/vendor/          - Go module source code"
 log_info "  go/GO_MODULES.txt   - Go module manifest"
 log_info "  apt/                - APT package sources"
 log_info "  apt/APT_SOURCES.txt - APT sources manifest"
-log_info "  MANIFEST.txt        - Main manifest file"
+log_info "  THIRD-PARTY.txt     - Consolidated notices (link to MANIFEST.txt)"
 echo ""
 
 if [[ "$PUSH" == "true" ]]; then
@@ -411,7 +387,7 @@ if [[ "$LOAD" == "true" ]]; then
     echo ""
     echo "  docker run --rm --entrypoint \"\" $TAG ls -la /usr/share/third_party/"
     echo "  docker run --rm --entrypoint \"\" $TAG cat /usr/share/third_party/MANIFEST.txt"
-    echo "  docker run --rm --entrypoint \"\" $TAG ls /usr/share/third_party/go/vendor/ | wc -l"
+    echo "  docker run --rm --entrypoint \"\" $TAG wc -l /usr/share/third_party/go/GO_MODULES.txt"
     echo "  docker run --rm --entrypoint \"\" $TAG ls -la /usr/share/third_party/apt/"
     echo ""
 fi

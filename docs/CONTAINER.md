@@ -4,14 +4,11 @@ This document describes how to build, verify, and push the gpud Docker image.
 
 ## Overview
 
-The Dockerfile uses a multi-stage build:
-
-1. **Stage 1 (builder)**: Builds the gpud binary and vendors all Go dependencies
-2. **Stage 2 (apt-sources)**: Downloads source packages for all APT dependencies
-3. **Stage 3 (final)**: Creates the runtime image with third-party sources included
-
-All third-party open source component sources are stored in
-`/usr/share/third_party/` inside the container.
+The builder compiles GPUd and vendors its Go dependencies. The APT stage
+downloads selected source packages. After installing the runtime packages, the
+final stage writes the consolidated notice to
+`/usr/share/third_party/THIRD-PARTY.txt`. It includes the installed packages
+inherited from the CUDA base image.
 
 ---
 
@@ -68,7 +65,7 @@ Options:
   --push              Push image to registry after build
   --load              Load image to local Docker (single platform only)
   --no-cache          Build without cache
-  --skip-verify       Skip verification of third-party sources (verify is ON by default)
+  --skip-verify       Skip the post-build checks for a locally loaded image
   --help              Show help message
 ```
 
@@ -89,8 +86,7 @@ Options:
 
 ## Verify Third-Party Sources in Container
 
-After building with `--load`, run these commands to verify all third-party
-source code is included.
+After building with `--load`, inspect the vendored code, source archives and notices.
 
 **Note:** You must use `--entrypoint ""` to override the gpud entrypoint and run
 shell commands directly.
@@ -105,7 +101,7 @@ echo "=== 1. Directory Structure ==="
 ls -la /usr/share/third_party/
 echo ""
 echo "=== 2. Go Vendor Packages ==="
-echo "Total Go packages: $(ls /usr/share/third_party/go/vendor/ | wc -l)"
+echo "Go module records: $(wc -l < /usr/share/third_party/go/GO_MODULES.txt)"
 ls /usr/share/third_party/go/vendor/
 echo ""
 echo "=== 3. APT Source Packages ==="
@@ -133,10 +129,10 @@ docker run --rm --entrypoint "" gpud:test cat /usr/share/third_party/MANIFEST.tx
 
 ### Verify Go Module Source Code
 
-#### Count Go Vendor Packages
+#### Count Go Module Records
 
 ```bash
-docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/go/vendor/ | wc -l
+docker run --rm --entrypoint "" gpud:test wc -l /usr/share/third_party/go/GO_MODULES.txt
 ```
 
 #### List All Go Vendor Packages
@@ -237,14 +233,11 @@ docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/apt/ | grep 
 # Check docker-cli source exists
 docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/apt/ | grep -i docker
 
-# Check containerd source exists
-docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/apt/ | grep -i containerd
-
 # Check all expected packages
 docker run --rm --entrypoint "" gpud:test sh -c '
 echo "=== Checking APT Source Packages ==="
 pkgs="ca-certificates curl gnupg pciutils dmidecode"
-pkgs="$pkgs util-linux kmod sudo docker containerd"
+pkgs="$pkgs util-linux kmod sudo docker"
 for pkg in $pkgs; do
   count=$(ls /usr/share/third_party/apt/ 2>/dev/null | grep -i "$pkg" | wc -l)
   if [ "$count" -gt 0 ]; then
@@ -303,17 +296,6 @@ echo "=== docker-cli source files (first 10) ==="
 find . -name "*.go" 2>/dev/null | head -10
 '
 
-# Extract and view containerd source code (from GitHub tarball)
-docker run --rm --entrypoint "" gpud:test sh -c '
-cd /tmp
-cp /usr/share/third_party/apt/containerd*.tar.gz . 2>/dev/null
-tar -xzf containerd*.tar.gz 2>/dev/null
-echo "=== containerd source directory ==="
-ls -la containerd*/
-echo ""
-echo "=== containerd source files (first 10) ==="
-find containerd*/ -name "*.go" | head -10
-'
 ```
 
 #### View APT Source Package Contents Without Extraction
@@ -344,91 +326,26 @@ done
 
 ---
 
-### Full Compliance Verification Script
+### Verify the Notice Inventories
 
-Run this comprehensive verification to ensure all sources are present:
+The image build checks the module list against `vendor/modules.txt` and the
+installed packages against `dpkg-query`. To repeat the check on a locally loaded
+image, run this command from the repository root.
 
 ```bash
-docker run --rm --entrypoint "" gpud:test sh -c '
-echo "=============================================="
-echo "  Third-Party Source Code Compliance Check"
-echo "=============================================="
-echo ""
-
-echo "=== 1. Directory Structure ==="
-ls -la /usr/share/third_party/
-echo ""
-
-echo "=== 2. Main Manifest ==="
-cat /usr/share/third_party/MANIFEST.txt
-echo ""
-
-echo "=== 3. Go Module Sources ==="
-echo "Total Go packages in vendor/: $(ls /usr/share/third_party/go/vendor/ | wc -l)"
-echo ""
-echo "Key Go packages verification:"
-for pkg in "github.com/NVIDIA/go-nvml" "github.com/NVIDIA/go-nvlib" \
-           "github.com/gin-gonic/gin" "github.com/prometheus/client_golang" \
-           "k8s.io/api"; do
-  if [ -d "/usr/share/third_party/go/vendor/$pkg" ]; then
-    echo "[OK] $pkg"
-  else
-    echo "[MISSING] $pkg"
-  fi
-done
-echo ""
-
-echo "=== 4. Go Modules Manifest ==="
-head -40 /usr/share/third_party/go/GO_MODULES.txt
-echo ""
-
-echo "=== 5. APT Package Sources ==="
-ls -la /usr/share/third_party/apt/
-echo ""
-
-echo "=== 6. APT Sources Manifest ==="
-cat /usr/share/third_party/apt/APT_SOURCES.txt
-echo ""
-
-echo "=== 7. APT Source Package Verification ==="
-pkgs="ca-certificates curl gnupg pciutils dmidecode"
-pkgs="$pkgs util-linux kmod sudo docker containerd"
-for pkg in $pkgs; do
-  count=$(ls /usr/share/third_party/apt/ 2>/dev/null | grep -i "$pkg" | wc -l)
-  if [ "$count" -gt 0 ]; then
-    echo "[OK] $pkg: $count file(s)"
-  else
-    echo "[MISSING] $pkg"
-  fi
-done
-echo ""
-
-echo "=== 8. APT Source Tarball Contents Sample ==="
-for f in /usr/share/third_party/apt/*.orig.tar.* \
-         /usr/share/third_party/apt/*.tar.gz; do
-  if [ -f "$f" ]; then
-    echo ""
-    echo "--- $(basename $f) ---"
-    tar -tvf "$f" 2>/dev/null | head -5
-  fi
-done 2>/dev/null
-echo ""
-
-echo "=============================================="
-echo "  Verification Complete"
-echo "=============================================="
-'
+docker run --rm -i --entrypoint bash gpud:test -s < scripts/image-notices/verify.sh
 ```
 
 ---
 
 ## Third-Party Sources Location
 
-The container includes all third-party source code at:
+The container stores notices and source archives under `/usr/share/third_party/`.
 
 ```text
 /usr/share/third_party/
-  MANIFEST.txt        - Main manifest file
+  MANIFEST.txt        - Consolidated license and copyright notices
+  THIRD-PARTY.txt     - Link to MANIFEST.txt
   go/
     vendor/           - Go module source code (~100+ packages)
       github.com/
@@ -454,12 +371,12 @@ The container includes all third-party source code at:
     *.orig.tar.*      - APT original source tarballs
     *.dsc             - APT source description files
     *.debian.tar.*    - Debian packaging files
-    APT_SOURCES.txt   - APT sources manifest
+    APT_SOURCES.txt   - Downloaded archives and installed package versions
 ```
 
 ### Go Dependencies Included
 
-All Go modules from `go.mod` are vendored, including:
+The vendored Go packages include the following modules.
 
 - `github.com/NVIDIA/go-nvml` - NVIDIA NVML bindings
 - `github.com/NVIDIA/go-nvlib` - NVIDIA Go library
@@ -474,7 +391,7 @@ All Go modules from `go.mod` are vendored, including:
 
 ### APT Dependencies Included
 
-Source packages for all installed APT packages:
+The build requests source archives for selected packages, including the following.
 
 - `ca-certificates` - CA certificates
 - `curl` - URL transfer tool
