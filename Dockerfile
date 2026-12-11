@@ -1,8 +1,8 @@
 # This Dockerfile is designed for multi-architecture builds using `docker buildx`.
 # Use scripts/build-docker.sh to build this image.
 #
-# This image includes source code for all third-party open source components
-# in /usr/share/third_party/ for compliance requirements.
+# Vendored Go source, selected APT sources and image notices are under
+# /usr/share/third_party/.
 
 # Define build arguments for OS, version, and CUDA.
 # Example: --build-arg OS_NAME=ubuntu --build-arg OS_VERSION=24.04
@@ -46,16 +46,6 @@ RUN go mod vendor
 # caller must pass the version resolved from the source checkout.
 RUN test -n "${GPUD_VERSION}" && \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} make VERSION="${GPUD_VERSION}"
-
-# Generate Go module manifest with versions
-RUN echo "# Go Module Dependencies" > /workspace/GO_MODULES.txt && \
-    echo "# Generated at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /workspace/GO_MODULES.txt && \
-    echo "" >> /workspace/GO_MODULES.txt && \
-    go list -m -json all 2>/dev/null | \
-    grep -E '"(Path|Version|Dir)"' | \
-    sed 's/[",]//g' | \
-    paste - - - | \
-    awk '{print $2, $4}' >> /workspace/GO_MODULES.txt || true
 
 # ==============================================================================
 # Stage 2: APT Sources - Download source packages for all apt dependencies
@@ -101,34 +91,9 @@ RUN mkdir -p /apt-sources/packages && cd /apt-sources/packages && \
     apt-get source --download-only kmod || true && \
     apt-get source --download-only sudo || true
 
-# Download Docker package sources
-# First try apt-get source, then fall back to GitHub with matching versions
-RUN cd /apt-sources/packages && \
-    # Get docker-ce-cli source - try apt first, fallback to GitHub
-    (apt-get source --download-only docker-ce-cli 2>/dev/null || \
-     (echo "docker-ce-cli source not available via apt, downloading from GitHub..." && \
-      DOCKER_VERSION=$(apt-cache policy docker-ce-cli 2>/dev/null | grep Candidate | awk '{print $2}' | sed 's/.*://' | cut -d'-' -f1) && \
-      curl -fsSL -o docker-cli-v${DOCKER_VERSION}-source.tar.gz https://github.com/docker/cli/archive/refs/tags/v${DOCKER_VERSION}.tar.gz))
-
-# Generate manifest of downloaded sources
-RUN echo "# APT Package Sources" > /apt-sources/APT_SOURCES.txt && \
-    echo "# Generated at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /apt-sources/APT_SOURCES.txt && \
-    echo "" >> /apt-sources/APT_SOURCES.txt && \
-    echo "## Downloaded source packages:" >> /apt-sources/APT_SOURCES.txt && \
-    ls -la /apt-sources/packages/ >> /apt-sources/APT_SOURCES.txt && \
-    echo "" >> /apt-sources/APT_SOURCES.txt && \
-    echo "## Package versions installed in final image:" >> /apt-sources/APT_SOURCES.txt && \
-    echo "apt: $(apt-cache policy apt | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "ca-certificates: $(apt-cache policy ca-certificates | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "curl: $(apt-cache policy curl | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "gnupg: $(apt-cache policy gnupg | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "openssl: $(apt-cache policy openssl | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "pciutils: $(apt-cache policy pciutils | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "dmidecode: $(apt-cache policy dmidecode | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "util-linux: $(apt-cache policy util-linux | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "kmod: $(apt-cache policy kmod | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "sudo: $(apt-cache policy sudo | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt && \
-    echo "docker-ce-cli: $(apt-cache policy docker-ce-cli | grep Candidate | awk '{print $2}')" >> /apt-sources/APT_SOURCES.txt
+# Keep the Debian source package when Docker publishes one. The final stage
+# obtains the upstream CLI source matching the installed executable.
+RUN cd /apt-sources/packages && (apt-get source --download-only docker-ce-cli || true)
 
 # ==============================================================================
 # Stage 3: Final Runtime Image
@@ -206,44 +171,15 @@ COPY --from=builder /workspace/bin/gpud /usr/local/bin/gpud
 # ==============================================================================
 # Third-Party Source Code
 # ==============================================================================
-# Create third_party directory structure
-RUN mkdir -p /usr/share/third_party/go \
-             /usr/share/third_party/apt
-
-# Copy Go module source code (vendored dependencies)
 COPY --from=builder /workspace/vendor /usr/share/third_party/go/vendor
-COPY --from=builder /workspace/GO_MODULES.txt /usr/share/third_party/go/
-
-# Copy APT package sources
+COPY --from=builder /usr/local/go/LICENSE /usr/local/go/VERSION /usr/share/third_party/go/
 COPY --from=apt-sources /apt-sources/packages /usr/share/third_party/apt/
-COPY --from=apt-sources /apt-sources/APT_SOURCES.txt /usr/share/third_party/apt/
 
-# Generate main manifest file
-RUN echo "# Third-Party Open Source Components" > /usr/share/third_party/MANIFEST.txt && \
-    echo "# Source Code Inclusion for Compliance" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "# Generated at $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "This container includes source code for all third-party open source" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "components as required for compliance." >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "## Directory Structure" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "/usr/share/third_party/" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "  go/           - Go module dependencies (source code)" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "    vendor/     - Vendored Go packages" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "    GO_MODULES.txt - List of Go modules with versions" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "  apt/          - APT package sources" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "    APT_SOURCES.txt - List of APT packages with versions" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "  MANIFEST.txt  - This file" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "## Go Dependencies" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "See go/GO_MODULES.txt for complete list" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "## APT Dependencies" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "See apt/APT_SOURCES.txt for complete list" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "## Base Image" >> /usr/share/third_party/MANIFEST.txt && \
-    echo "This image is based on nvidia/cuda runtime image." >> /usr/share/third_party/MANIFEST.txt && \
-    echo "CUDA base image sources are managed separately by NVIDIA." >> /usr/share/third_party/MANIFEST.txt
+# Inventory the target filesystem after package installation and removal.
+RUN --mount=type=bind,source=scripts/image-notices,target=/tmp/image-notices \
+    --mount=type=bind,source=THIRD-PARTY.txt,target=/tmp/gpud-source-notices.txt \
+    bash /tmp/image-notices/generate.sh /tmp/gpud-source-notices.txt && \
+    ln -s MANIFEST.txt /usr/share/third_party/THIRD-PARTY.txt && \
+    bash /tmp/image-notices/verify.sh
 
 ENTRYPOINT ["/usr/local/bin/gpud"]
