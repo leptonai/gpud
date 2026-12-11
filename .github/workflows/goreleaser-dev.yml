@@ -13,6 +13,12 @@ on:
       - go.mod
       - go.sum
       - .goreleaser*
+      - LICENSE
+      - NOTICE
+      - THIRD-PARTY.txt
+      - scripts/update-go-notices.py
+      - scripts/update-swagger-notices.py
+      - scripts/verify-release-archive.py
     branches: ["**"]
 
 permissions:
@@ -98,6 +104,13 @@ jobs:
           workdir: .
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check the packaged notices and linked modules
+        run: python3 scripts/verify-release-archive.py dist/*.tgz
+
+      - name: Check notices against the pinned Go sources
+        if: matrix.job.os == 'ubuntu-24.04' && matrix.job.target == 'linux_amd64'
+        run: python3 scripts/update-go-notices.py --check
 
       # Snapshot builds stay on the workflow run; they do not create a GitHub Release.
       - name: Upload snapshot archive

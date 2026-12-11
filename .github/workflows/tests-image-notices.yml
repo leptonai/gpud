@@ -1,0 +1,38 @@
+name: Image notices
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/tests-image-notices.yml"
+      - "Dockerfile"
+      - "LICENSE"
+      - "NOTICE"
+      - "THIRD-PARTY.txt"
+      - "notices.go"
+      - "cmd/gpud/command/command.go"
+      - "cmd/gpud/command/licenses.go"
+      - "scripts/image-notices/**"
+      - "go.mod"
+      - "go.sum"
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Image notices (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the runtime image and run its notice checks
+        run: |
+          docker buildx build --platform "linux/${{ matrix.arch }}" \
+            --build-arg GPUD_VERSION=0.0.0-notice-check --output=type=cacheonly .

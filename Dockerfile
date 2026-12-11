@@ -37,6 +37,7 @@ COPY docs/ docs/
 COPY pkg/ pkg/
 COPY version/ version/
 COPY Makefile Makefile
+COPY notices.go LICENSE NOTICE THIRD-PARTY.txt ./
 
 # Create vendor directory with all source code (for compliance)
 # Must be after source code copy so Go can analyze imports
@@ -167,6 +168,7 @@ RUN apt-get update && \
 
 # Copy the gpud binary
 COPY --from=builder /workspace/bin/gpud /usr/local/bin/gpud
+COPY LICENSE NOTICE /usr/share/doc/gpud/
 
 # ==============================================================================
 # Third-Party Source Code
@@ -178,6 +180,9 @@ COPY --from=apt-sources /apt-sources/packages /usr/share/third_party/apt/
 # Inventory the target filesystem after package installation and removal.
 RUN --mount=type=bind,source=scripts/image-notices,target=/tmp/image-notices \
     --mount=type=bind,source=THIRD-PARTY.txt,target=/tmp/gpud-source-notices.txt \
+    gpud licenses THIRD-PARTY.txt > /tmp/gpud-embedded-notices.txt && \
+    cmp /tmp/gpud-embedded-notices.txt /tmp/gpud-source-notices.txt && \
+    rm /tmp/gpud-embedded-notices.txt && \
     bash /tmp/image-notices/generate.sh /tmp/gpud-source-notices.txt && \
     ln -s MANIFEST.txt /usr/share/third_party/THIRD-PARTY.txt && \
     bash /tmp/image-notices/verify.sh
