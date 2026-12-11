@@ -8,7 +8,8 @@ The builder compiles GPUd and vendors its Go dependencies. The APT stage
 downloads selected source packages. After installing the runtime packages, the
 final stage writes the consolidated notice to
 `/usr/share/third_party/THIRD-PARTY.txt`. It includes the installed packages
-inherited from the CUDA base image.
+inherited from the CUDA base image. The project license and attribution are in
+`/usr/share/doc/gpud/LICENSE` and `/usr/share/doc/gpud/NOTICE`.
 
 ---
 

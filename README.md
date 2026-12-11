@@ -197,6 +197,11 @@ Host installations started with `gpud up` enable automatic updates by default.
 To disable them, append `--enable-auto-update=false` to the existing `FLAGS`
 value in `/etc/default/gpud`, then restart the service.
 
+## Licenses
+
+Run `gpud licenses` to list the notices included in the executable.
+Run `gpud licenses THIRD-PARTY.txt` to read the third-party notices.
+
 ## Learn more
 
 - [Why GPUd](./docs/WHY.md)
