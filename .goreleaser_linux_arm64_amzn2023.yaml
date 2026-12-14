@@ -29,6 +29,11 @@ archives:
 
   - id: gpud
     formats: [ 'tgz' ]
+    files:
+      - README.md
+      - LICENSE
+      - NOTICE
+      - THIRD-PARTY.txt
 
     # "builds" reference which build instances should be archived in this archive
     builds:

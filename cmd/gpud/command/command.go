@@ -490,6 +490,12 @@ sudo rm /etc/systemd/system/gpud.service
 			},
 		},
 		{
+			Name:      "licenses",
+			Usage:     "list the embedded notices or print a notice file",
+			ArgsUsage: "[FILE]",
+			Action:    printLicenses,
+		},
+		{
 			Name:      "update",
 			Usage:     "update gpud",
 			UsageText: "",

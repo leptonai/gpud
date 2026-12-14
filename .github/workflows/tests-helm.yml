@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - "deployments/helm/**"
+      - "LICENSE"
+      - "NOTICE"
       - "pkg/custom-plugins/**"
       - "go.mod"
       - "go.sum"
@@ -31,3 +33,10 @@ jobs:
           helm version --short
           helm lint deployments/helm/gpud --strict
           go test -race ./deployments/helm
+      - name: Verify notices in the packaged chart
+        shell: bash
+        run: |
+          helm package deployments/helm/gpud --destination "$RUNNER_TEMP"
+          for file in LICENSE NOTICE; do
+            tar -xOzf "$RUNNER_TEMP"/gpud-*.tgz "gpud/$file" | cmp - "$file"
+          done

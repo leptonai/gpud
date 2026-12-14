@@ -27,6 +27,11 @@ archives:
 
   - id: gpud
     formats: [ 'tgz' ]
+    files:
+      - README.md
+      - LICENSE
+      - NOTICE
+      - THIRD-PARTY.txt
 
     name_template: >-
       {{ .Binary }}_v{{- .Version }}_{{- .Os }}_{{ .Arch }}_ubuntu26.04

@@ -6,6 +6,10 @@ cd /usr/share/third_party
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+for file in LICENSE NOTICE; do
+    gpud licenses "$file" | cmp - "/usr/share/doc/gpud/$file"
+done
+
 test -s THIRD-PARTY.txt
 cmp MANIFEST.txt THIRD-PARTY.txt
 test -s go/GO_MODULES.txt
