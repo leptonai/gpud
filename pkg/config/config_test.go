@@ -9,6 +9,26 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+func TestConfigValidateEarlyErrors(t *testing.T) {
+	invalidContainerd := &Config{}
+	invalidContainerd.Containerd.ConfigPath = "config.toml"
+	tests := []struct {
+		name string
+		cfg  *Config
+		want string
+	}{
+		{name: "nil_config", want: "config is required"},
+		{name: "containerd_before_address", cfg: invalidContainerd, want: `containerd config path must be an absolute file path: "config.toml"`},
+		{name: "address_before_retention", cfg: &Config{}, want: "address is required"},
+		{name: "retention_below_one_minute", cfg: &Config{Address: ":15132", MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute - time.Nanosecond}}, want: "metrics_retention_period must be at least 1 minute"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.ErrorContains(t, tt.cfg.Validate(), tt.want)
+		})
+	}
+}
+
 func TestConfigValidateSessionProtocol(t *testing.T) {
 	for _, protocol := range []string{"", "v1", "v2", "auto"} {
 		cfg := &Config{Address: ":15132", MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute}, SessionProtocol: protocol}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -571,4 +572,19 @@ func TestCommand_InvalidEventThresholds(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestCommand_DataDirectoryCreationError(t *testing.T) {
+	t.Setenv("GPUD_TOKEN", "")
+	existingFile := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(existingFile, []byte("file"), 0600))
+	ctx := newTestCLIContext(t, cliFlagValues{
+		stringFlags: map[string]string{
+			"log-level": "info",
+			"data-dir":  filepath.Join(existingFile, "child"),
+		},
+	})
+
+	err := Command(ctx)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
 }

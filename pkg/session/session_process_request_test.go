@@ -14,6 +14,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	componentsnvidianvlink "github.com/leptonai/gpud/components/accelerator/nvidia/nvlink"
+	pkgcustomplugins "github.com/leptonai/gpud/pkg/custom-plugins"
 	"github.com/leptonai/gpud/pkg/log"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 )
@@ -672,4 +673,25 @@ func TestRunConfiguredRebootCommandsReturnsExitError(t *testing.T) {
 	err := runConfiguredRebootCommands(context.Background(), "echo configured-reboot-failed; exit 7")
 
 	require.Error(t, err)
+}
+
+func TestSession_processRequestSetPluginSpecsSchedulesRestart(t *testing.T) {
+	called := false
+	session := &Session{savePluginSpecsFunc: func(_ context.Context, specs pkgcustomplugins.Specs) (bool, error) {
+		called = true
+		assert.Empty(t, specs)
+		return true, nil
+	}}
+	response := &Response{}
+	restartExitCode := -1
+
+	handledAsync := session.processRequest(context.Background(), "test-req", Request{
+		Method:            "setPluginSpecs",
+		CustomPluginSpecs: pkgcustomplugins.Specs{},
+	}, response, &restartExitCode)
+
+	assert.False(t, handledAsync)
+	assert.Empty(t, response.Error)
+	assert.True(t, called)
+	assert.Equal(t, 0, restartExitCode)
 }

@@ -1535,3 +1535,74 @@ func TestUnmarshalIfValid(t *testing.T) {
 		})
 	}
 }
+
+func TestGetByNameFilterAndLimit(t *testing.T) {
+	t.Parallel()
+
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	bucket, err := newTable(dbRW, dbRO, "named_events", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close()
+
+	since := time.Unix(1700000000, 0)
+	events := Events{
+		{Time: since.Add(time.Second), Name: "match", Type: string(apiv1.EventTypeWarning), Message: "older"},
+		{Time: since.Add(2 * time.Second), Name: "match", Type: string(apiv1.EventTypeWarning), Message: "newest match"},
+		{Time: since.Add(3 * time.Second), Name: "other", Type: string(apiv1.EventTypeWarning), Message: "newest overall"},
+	}
+	for _, event := range events {
+		if err := bucket.Insert(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := bucket.GetByName(ctx, since, "match", 1)
+	if assert.NoError(t, err) && assert.Len(t, got, 1) {
+		assert.Equal(t, events[1].Name, got[0].Name)
+		assert.Equal(t, events[1].Message, got[0].Message)
+		assert.Equal(t, events[1].Time.Unix(), got[0].Time.Unix())
+	}
+
+	missing, err := ReadEventsByName(ctx, dbRO, "missing_component", "match", since)
+	assert.NoError(t, err)
+	assert.Empty(t, missing)
+}
+
+func TestReadEventsByNameExistingBucket(t *testing.T) {
+	t.Parallel()
+
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	store, err := New(dbRW, dbRO, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const component = "Test Component-Name"
+	bucket, err := store.Bucket(component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bucket.Close()
+
+	since := time.Unix(1700000000, 0)
+	events := Events{
+		{Time: since.Add(time.Second), Name: "match", Type: string(apiv1.EventTypeWarning), Message: "older"},
+		{Time: since.Add(2 * time.Second), Name: "match", Type: string(apiv1.EventTypeWarning), Message: "newer"},
+		{Time: since.Add(3 * time.Second), Name: "other", Type: string(apiv1.EventTypeWarning), Message: "different name"},
+	}
+	for _, event := range events {
+		if err := bucket.Insert(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := ReadEventsByName(ctx, dbRO, component, "match", since)
+	if assert.NoError(t, err) {
+		assert.Equal(t, Events{events[1], events[0]}, got)
+	}
+}

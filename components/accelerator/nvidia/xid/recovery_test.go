@@ -23,6 +23,37 @@ func recoveryLine(device, to string) string {
 	return fmt.Sprintf("NVRM: Xid (PCI:%s): 154, GPU recovery action changed from 0x4 (Drain and Reset) to %s", device, to)
 }
 
+func TestStrongerRecoveryRepairPriority(t *testing.T) {
+	hardware := recoveryEntry{
+		health: apiv1.HealthStateTypeUnhealthy,
+		detail: xidErrorEventDetail{SuggestedActionsByGPUd: &apiv1.SuggestedActions{
+			RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeHardwareInspection},
+		}},
+	}
+	reboot := recoveryEntry{
+		health: apiv1.HealthStateTypeUnhealthy,
+		detail: xidErrorEventDetail{SuggestedActionsByGPUd: &apiv1.SuggestedActions{
+			RepairActions: []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem},
+		}},
+	}
+	assert.True(t, strongerRecovery(hardware, reboot))
+	assert.False(t, strongerRecovery(reboot, hardware))
+}
+
+func TestCanonicalXidPCIDomainless(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"  PCI:04:00.0  ", "0000:04:00.0"},
+		{"04:00", "0000:04:00"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			assert.Equal(t, tc.want, canonicalXidPCI(tc.input))
+		})
+	}
+}
+
 func TestIsRecoveryMessage(t *testing.T) {
 	cases := []struct {
 		name    string

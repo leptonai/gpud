@@ -400,3 +400,76 @@ func TestScanSeparatesRestrictedAndMeasuredDropWindows(t *testing.T) {
 	require.False(t, drop[0].Port.LinkDownedUnavailable)
 	require.Contains(t, drop[0].EventReason, start.Add(17*time.Minute).Format(time.RFC3339))
 }
+
+func TestScanEventUpdateFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		message   string
+		snapshots []struct {
+			offset time.Duration
+			state  string
+		}
+	}{
+		{
+			name: "drop", message: "drop update rejected",
+			snapshots: []struct {
+				offset time.Duration
+				state  string
+			}{{-5 * time.Minute, "down"}, {-2 * time.Minute, "down"}},
+		},
+		{
+			name: "flap", message: "flap update rejected",
+			snapshots: []struct {
+				offset time.Duration
+				state  string
+			}{
+				{-10 * time.Minute, "down"}, {-10*time.Minute + 25*time.Second, "down"}, {-10*time.Minute + 30*time.Second, "active"},
+				{-9 * time.Minute, "down"}, {-9*time.Minute + 25*time.Second, "down"}, {-9*time.Minute + 30*time.Second, "active"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+			defer cleanup()
+			store, err := New(ctx, dbRW, dbRO)
+			require.NoError(t, err)
+			s := store.(*ibPortsStore)
+			now := time.Date(2025, 1, 2, 12, 0, 0, 0, time.UTC)
+			s.getTimeNow = func() time.Time { return now }
+			s.retentionPeriod = time.Hour
+			s.ibPortDropThreshold = 2 * time.Minute
+			if tc.name == "flap" {
+				s.ibPortDropThreshold = time.Hour
+			}
+			s.ibPortFlapDownIntervalThreshold = 20 * time.Second
+			s.ibPortFlapBackToActiveThreshold = 2
+			s.updateAllDeviceValues(map[string]any{"mlx5_0": nil})
+			s.updateAllPortValues(map[uint]any{1: nil})
+			for _, snapshot := range tc.snapshots {
+				insertSnapshotData(ctx, t, dbRW, s.historyTable, now.Add(snapshot.offset), "mlx5_0", 1, snapshot.state, 5)
+			}
+
+			drops, err := s.scanIBPortDrops("mlx5_0", 1, now.Add(-time.Hour))
+			require.NoError(t, err)
+			flaps, err := s.scanIBPortFlaps("mlx5_0", 1, now.Add(-time.Hour))
+			require.NoError(t, err)
+			if tc.name == "drop" {
+				require.Len(t, drops, 1)
+			} else {
+				require.Empty(t, drops)
+				require.Len(t, flaps, 1)
+			}
+
+			_, err = dbRW.ExecContext(ctx, fmt.Sprintf("CREATE TRIGGER reject_event BEFORE UPDATE ON %s BEGIN SELECT RAISE(FAIL, '%s'); END", s.historyTable, tc.message))
+			require.NoError(t, err)
+			err = store.Scan()
+			require.ErrorContains(t, err, tc.message)
+
+			var marked int
+			err = dbRO.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE COALESCE(event_type, '') != '' OR COALESCE(event_reason, '') != ''", s.historyTable)).Scan(&marked)
+			require.NoError(t, err)
+			assert.Zero(t, marked)
+		})
+	}
+}

@@ -653,3 +653,53 @@ func TestNVSentinelIBEventCoveredAfterPersist(t *testing.T) {
 	assert.Empty(t, name)
 	assert.Empty(t, message)
 }
+
+type healthyCoverageSource struct {
+	nvsentinel.Source
+	event   nvsentinel.HealthEvent
+	called  bool
+	matched bool
+}
+
+func (s *healthyCoverageSource) Covers(_ time.Duration, match func(nvsentinel.HealthEvent) bool) bool {
+	s.called = true
+	s.matched = match(s.event)
+	return s.matched
+}
+
+func TestMatchPreferNVSentinelHealthyCoverage(t *testing.T) {
+	ev := newNVSentinelNICEvent("pci_power_insufficient", "mlx5_0")
+	ev.IsHealthy = true
+	src := &healthyCoverageSource{event: ev}
+	c := &component{nvsSource: src}
+
+	name, message := c.matchPreferNVSentinel("mlx5_core: Detected insufficient power on the PCIe slot (27W).")
+
+	assert.True(t, src.called)
+	assert.False(t, src.matched)
+	assert.Equal(t, eventPCIPowerInsufficient, name)
+	assert.Equal(t, messagePCIPowerInsufficient, message)
+}
+
+func TestResolveNICPCIAddressInvalidAndUppercaseSymlinks(t *testing.T) {
+	c := &component{}
+	c.toolOverwrites.InfinibandClassRootDir = writeFakeIBClassRoot(t, map[string]string{
+		"mlx5_invalid": "not-a-pci-address",
+		"mlx5_valid":   "0000:AB:CD.0",
+	})
+
+	assert.Empty(t, c.resolveNICPCIAddress("mlx5_invalid"))
+	assert.Equal(t, "0000:ab:cd.0", c.resolveNICPCIAddress("mlx5_valid"))
+	require.NoError(t, os.Remove(filepath.Join(c.toolOverwrites.InfinibandClassRootDir, "mlx5_valid", "device")))
+	assert.Equal(t, "0000:ab:cd.0", c.resolveNICPCIAddress("mlx5_valid"))
+}
+
+func TestSameAccessRegDeviceUnresolvableNIC(t *testing.T) {
+	c := &component{}
+	c.toolOverwrites.InfinibandClassRootDir = t.TempDir()
+
+	stored := eventstore.Event{
+		Message: "MLX5 ACCESS_REG command failed (PCI device 0000:5c:00.0)",
+	}
+	assert.False(t, c.sameAccessRegDevice(stored, "mlx5_0"))
+}

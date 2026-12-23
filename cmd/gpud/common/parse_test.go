@@ -6,6 +6,28 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestParseInfinibandExcludeDevices(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected []string
+	}{
+		{name: "empty string", input: "", expected: nil},
+		{name: "whitespace and empty entries", input: " \t, ,\n, ", expected: nil},
+		{
+			name:     "ordered devices",
+			input:    " mlx5_0, ,mlx5_1, ",
+			expected: []string{"mlx5_0", "mlx5_1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, ParseInfinibandExcludeDevices(tt.input))
+		})
+	}
+}
+
 func TestParseGPUUUIDs(t *testing.T) {
 	tests := []struct {
 		name     string

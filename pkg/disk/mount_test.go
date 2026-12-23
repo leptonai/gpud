@@ -2,6 +2,7 @@ package disk
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -9,6 +10,43 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type mountinfoErrorReader struct{ err error }
+
+func (r mountinfoErrorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestMountinfoSkipsMalformedRecords(t *testing.T) {
+	t.Run("exact target", func(t *testing.T) {
+		input := "1 2 0:3 / /mnt rw a b c - nfs\n2 1 0:4 / /mnt rw - nfs server:/share rw"
+		dev, fsType, err := findExactMntTargetDevice(bufio.NewScanner(strings.NewReader(input)), "/mnt")
+		require.NoError(t, err)
+		assert.Equal(t, "server:/share", dev)
+		assert.Equal(t, "nfs", fsType)
+	})
+	t.Run("minor number", func(t *testing.T) {
+		input := "1 2 invalid / /mnt rw a b c - nfs server:/share rw\n2 1 0:53 / /mnt rw - nfs server:/share rw"
+		fsType, dev, err := findFsTypeAndDeviceByMinorNumber(bufio.NewScanner(strings.NewReader(input)), 53)
+		require.NoError(t, err)
+		assert.Equal(t, "nfs", fsType)
+		assert.Equal(t, "server:/share", dev)
+	})
+}
+
+func TestMountinfoScannerErrors(t *testing.T) {
+	sentinel := errors.New("mountinfo read failed")
+	t.Run("exact mount target", func(t *testing.T) {
+		dev, fsType, err := findExactMntTargetDevice(bufio.NewScanner(mountinfoErrorReader{sentinel}), "/test")
+		require.ErrorIs(t, err, sentinel)
+		assert.Empty(t, dev)
+		assert.Empty(t, fsType)
+	})
+	t.Run("minor number", func(t *testing.T) {
+		fsType, dev, err := findFsTypeAndDeviceByMinorNumber(bufio.NewScanner(mountinfoErrorReader{sentinel}), 10)
+		require.ErrorIs(t, err, sentinel)
+		assert.Empty(t, fsType)
+		assert.Empty(t, dev)
+	})
+}
 
 func Test_findExactMntTargetDevice(t *testing.T) {
 	scanner := bufio.NewScanner(strings.NewReader("1 2 3 4 /test/subdir 6 7 8 9 10 11 - nfs server:/export rw"))

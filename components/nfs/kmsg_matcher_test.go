@@ -6,6 +6,30 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func TestMessageWithNFSServer(t *testing.T) {
+	tests := []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "missing server capture",
+			line: "nfs: server not responding",
+			want: messageNFSServerNotResponding,
+		},
+		{
+			name: "server captured",
+			line: "nfs: server 7.247.192.16 not responding, timed out",
+			want: messageNFSServerNotResponding + ": 7.247.192.16",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, messageWithNFSServer(messageNFSServerNotResponding, tt.line, compiledNFSServerNotResponding))
+		})
+	}
+}
+
 func TestMatch(t *testing.T) {
 	tests := []struct {
 		name          string

@@ -356,3 +356,18 @@ func newV2ManagerPacket(payload any) *sessionv2.ManagerPacket {
 	reflect.ValueOf(packet).Elem().FieldByName("Payload").Set(reflect.ValueOf(payload))
 	return packet
 }
+
+func TestRequestFromV2RejectsInvalidEventsEndTime(t *testing.T) {
+	got, err := requestFromV2(newV2ManagerPacket(&sessionv2.ManagerPacket_GetEvents{GetEvents: &sessionv2.GetEventsRequest{
+		StartTime: timestamppb.New(time.Unix(1, 0)),
+		EndTime:   &timestamppb.Timestamp{Seconds: 1, Nanos: 1000000000},
+	}}))
+	require.ErrorContains(t, err, "invalid get-events end time")
+	assert.Equal(t, Request{}, got)
+}
+
+func TestRequestFromV2RejectsControlPacket(t *testing.T) {
+	got, err := requestFromV2(newV2ManagerPacket(&sessionv2.ManagerPacket_HelloAck{}))
+	require.ErrorContains(t, err, "unsupported v2 request payload")
+	assert.Equal(t, Request{}, got)
+}

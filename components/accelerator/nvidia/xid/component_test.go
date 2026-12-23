@@ -1619,3 +1619,16 @@ func TestStartWithXID63And64NotSkippedWhenNoRowRemapping(t *testing.T) {
 	states := comp.LastHealthStates()
 	assert.NotNil(t, states)
 }
+
+func TestFallenOffBusError(t *testing.T) {
+	message := "NVRM: The NVIDIA GPU 0000:18:00.0\n" +
+		"NVRM: (PCI ID: 10de:2901) installed in this system has\n" +
+		"NVRM: fallen off the bus and is not responding to commands."
+
+	incident := fallenOffBusError(message)
+	require.NotNil(t, incident)
+	assert.Equal(t, 79, incident.Xid)
+	assert.Equal(t, "PCI:0000:18:00", incident.DeviceUUID)
+	assert.NotNil(t, incident.Detail)
+	assert.Nil(t, fallenOffBusError("unrelated kernel message"))
+}

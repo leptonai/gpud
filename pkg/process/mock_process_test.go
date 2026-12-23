@@ -883,3 +883,33 @@ func TestProcess_StartAndWaitForCombinedOutput_StartErrorWithMockey(t *testing.T
 		assert.Len(t, out, 0)
 	})
 }
+
+func TestWatchCmd_ExternalKill(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	p, err := New(WithCommand("sleep", "30"))
+	require.NoError(t, err)
+	require.NoError(t, p.Start(ctx))
+	defer func() { _ = p.Close(context.Background()) }()
+
+	proc := p.(*process)
+	require.NoError(t, proc.cmd.Process.Kill())
+	select {
+	case err, ok := <-p.Wait():
+		require.True(t, ok)
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		assert.Equal(t, -1, exitErr.ExitCode())
+		assert.Equal(t, int32(-1), p.ExitCode())
+		assert.NoError(t, ctx.Err())
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for killed process")
+	}
+	select {
+	case _, ok := <-p.Wait():
+		assert.False(t, ok, "wait channel should be closed")
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for wait channel to close")
+	}
+}

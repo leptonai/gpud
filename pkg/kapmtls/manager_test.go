@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -788,4 +789,228 @@ func newTestCA(t *testing.T, commonName string) (*x509.Certificate, *ecdsa.Priva
 	certificate, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
 	return certificate, key, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+type failingQueryRunner struct {
+	calls []string
+	err   error
+}
+
+func (r *failingQueryRunner) Run(_ context.Context, command string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, strings.Join(append([]string{command}, args...), " "))
+	return nil, r.err
+}
+
+func TestStatusServiceQueryFailure(t *testing.T) {
+	manager, _, _ := newTestManager(t)
+	sentinel := errors.New("service query failed")
+	runner := &failingQueryRunner{err: sentinel}
+	manager.runner = runner
+
+	status, err := manager.Status(context.Background(), "machine-1")
+	require.ErrorIs(t, err, sentinel)
+	assert.Nil(t, status)
+	assert.Equal(t, []string{"systemctl is-active " + AgentService}, runner.calls)
+}
+
+func TestActivateServiceQueryFailure(t *testing.T) {
+	manager, _, _ := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	require.NoError(t, manager.UpdateCredentials(context.Background(), "machine-1", credentials))
+	sentinel := errors.New("service query failed")
+	runner := &failingQueryRunner{err: sentinel}
+	manager.runner = runner
+
+	err := manager.Activate(context.Background())
+	require.ErrorIs(t, err, sentinel)
+	assert.Equal(t, []string{"systemctl is-active " + AgentService}, runner.calls)
+}
+
+func TestInspectCredentialsRejectsWrongGenerationID(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	require.NoError(t, manager.UpdateCredentials(context.Background(), "machine-1", credentials))
+	releaseID, err := manager.currentReleaseID()
+	require.NoError(t, err)
+	wrongID := strings.Repeat("0", sha256HexLength)
+	if wrongID == releaseID {
+		wrongID = strings.Repeat("1", sha256HexLength)
+	}
+	releases := filepath.Join(paths.StateDir, ReleasesDirectoryName)
+	require.NoError(t, os.Rename(filepath.Join(releases, releaseID), filepath.Join(releases, wrongID)))
+	current := filepath.Join(paths.StateDir, CurrentSymlinkName)
+	require.NoError(t, os.Remove(current))
+	require.NoError(t, os.Symlink(filepath.Join(ReleasesDirectoryName, wrongID), current))
+
+	_, err = manager.inspectCredentials("machine-1")
+	require.ErrorContains(t, err, "release does not match its generation ID")
+}
+
+func TestWriteSyncedFileWriteFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials")
+	sentinel := errors.New("write failure")
+	var target *os.File
+	var original func(*os.File, []byte) (int, error)
+	patch := mockey.Mock((*os.File).Write).To(func(file *os.File, data []byte) (int, error) {
+		if file.Name() == path {
+			target = file
+			return 0, sentinel
+		}
+		return original(file, data)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	err := writeSyncedFile(path, []byte("credentials"), 0600)
+	require.ErrorIs(t, err, sentinel)
+	assert.ErrorContains(t, err, "write "+path)
+	require.NotNil(t, target)
+	_, err = target.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
+	assert.NoError(t, os.Remove(path))
+}
+
+func TestWriteSyncedFileSyncFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credentials")
+	data := []byte("credentials")
+	sentinel := errors.New("sync failure")
+	var target *os.File
+	var original func(*os.File) error
+	patch := mockey.Mock((*os.File).Sync).To(func(file *os.File) error {
+		if file.Name() == path {
+			target = file
+			return sentinel
+		}
+		return original(file)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	err := writeSyncedFile(path, data, 0600)
+	require.ErrorIs(t, err, sentinel)
+	assert.ErrorContains(t, err, "sync "+path)
+	require.NotNil(t, target)
+	_, err = target.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+}
+
+func TestStageCredentialsWriteFailure(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	sentinel := errors.New("staged write failed")
+	var writtenPath string
+	patch := mockey.Mock(writeSyncedFile).To(func(path string, _ []byte, _ os.FileMode) error {
+		writtenPath = path
+		return sentinel
+	}).Build()
+	defer patch.UnPatch()
+
+	id, err := manager.stageCredentials("machine-1", credentials)
+	require.ErrorIs(t, err, sentinel)
+	assert.Empty(t, id)
+	assert.Equal(t, ClientCertificateFileName, filepath.Base(writtenPath))
+	entries, err := os.ReadDir(filepath.Join(paths.StateDir, ReleasesDirectoryName))
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestStageCredentialsPendingSyncFailure(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	sentinel := errors.New("pending sync failed")
+	releases := filepath.Join(paths.StateDir, ReleasesDirectoryName)
+	var original func(string) error
+	var pending string
+	patch := mockey.Mock(syncDirectory).To(func(path string) error {
+		if filepath.Dir(path) == releases && strings.HasPrefix(filepath.Base(path), ".pending-") {
+			pending = path
+			return sentinel
+		}
+		return original(path)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	id, err := manager.stageCredentials("machine-1", credentials)
+	require.ErrorIs(t, err, sentinel)
+	assert.Empty(t, id)
+	assert.NotEmpty(t, pending)
+	entries, err := os.ReadDir(releases)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestStageCredentialsRenameFailure(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	sentinel := errors.New("release rename failed")
+	releases := filepath.Join(paths.StateDir, ReleasesDirectoryName)
+	var original func(string, string) error
+	var pending string
+	patch := mockey.Mock(os.Rename).To(func(oldpath, newpath string) error {
+		if filepath.Dir(oldpath) == releases && strings.HasPrefix(filepath.Base(oldpath), ".pending-") {
+			pending = oldpath
+			return sentinel
+		}
+		return original(oldpath, newpath)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	id, err := manager.stageCredentials("machine-1", credentials)
+	require.ErrorIs(t, err, sentinel)
+	assert.ErrorContains(t, err, "commit KAP mTLS release")
+	assert.Empty(t, id)
+	assert.NotEmpty(t, pending)
+	entries, err := os.ReadDir(releases)
+	require.NoError(t, err)
+	assert.Empty(t, entries)
+}
+
+func TestSwapCurrentSymlinkRenameFailure(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	oldID := strings.Repeat("a", sha256HexLength)
+	newID := strings.Repeat("b", sha256HexLength)
+	current := filepath.Join(paths.StateDir, CurrentSymlinkName)
+	oldTarget := filepath.Join(ReleasesDirectoryName, oldID)
+	require.NoError(t, os.Symlink(oldTarget, current))
+	temporary := filepath.Join(paths.StateDir, ".current-"+newID)
+	sentinel := errors.New("symlink rename failed")
+	var original func(string, string) error
+	patch := mockey.Mock(os.Rename).To(func(oldpath, newpath string) error {
+		if oldpath == temporary && newpath == current {
+			return sentinel
+		}
+		return original(oldpath, newpath)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	err := manager.swapCurrentSymlink(newID)
+	require.ErrorIs(t, err, sentinel)
+	assert.ErrorContains(t, err, "commit KAP mTLS current symlink")
+	target, err := os.Readlink(current)
+	require.NoError(t, err)
+	assert.Equal(t, oldTarget, target)
+	_, err = os.Lstat(temporary)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestStageCredentialsStateChmodFailure(t *testing.T) {
+	manager, _, paths := newTestManager(t)
+	credentials := newTestCredentials(t, "worker-1", "machine-1", 1)
+	sentinel := errors.New("state chmod failed")
+	var original func(string, os.FileMode) error
+	patch := mockey.Mock(os.Chmod).To(func(path string, mode os.FileMode) error {
+		if path == paths.StateDir {
+			return sentinel
+		}
+		return original(path, mode)
+	}).Origin(&original).Build()
+	defer patch.UnPatch()
+
+	id, err := manager.stageCredentials("machine-1", credentials)
+	assert.Empty(t, id)
+	require.ErrorIs(t, err, sentinel)
+	assert.ErrorContains(t, err, "secure KAP mTLS state directory")
+	_, err = os.Lstat(filepath.Join(paths.StateDir, ReleasesDirectoryName))
+	assert.ErrorIs(t, err, os.ErrNotExist)
 }

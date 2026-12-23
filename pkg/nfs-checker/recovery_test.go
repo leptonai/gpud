@@ -401,3 +401,142 @@ func TestRecoveryRejectsMissingIdentityBeforeCreatingDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, entries, "do not create a checker directory without a mount identity")
 }
+
+type recoveryErrorReader struct{ err error }
+
+func (r recoveryErrorReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestRecoveryFailurePaths(t *testing.T) {
+	t.Run("canceled before inventory", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		err := runRecoveryProbe(ctx, RecoveryRequest{}, func() ([]recoveryMount, error) {
+			calls++
+			return nil, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Zero(t, calls)
+	})
+	t.Run("inventory read error", func(t *testing.T) {
+		want := errors.New("inventory read failure")
+		mounts, err := parseRecoveryMounts(recoveryErrorReader{err: want})
+		require.ErrorIs(t, err, want)
+		require.Nil(t, mounts)
+	})
+	t.Run("different inventory lengths", func(t *testing.T) {
+		mounts := []recoveryMount{{path: "/nfs"}}
+		require.False(t, equalRecoveryMounts(mounts, nil))
+		require.False(t, equalRecoveryMounts(nil, mounts))
+	})
+	t.Run("malformed source", func(t *testing.T) {
+		mount := recoveryMount{source: "server-export", address: "192.0.2.1"}
+		require.False(t, mount.matches("192.0.2.1"))
+	})
+	t.Run("missing mount path", func(t *testing.T) {
+		path := recoveryPath{mount: recoveryMount{path: filepath.Join(t.TempDir(), "missing")}, dir: ".check"}
+		err := probeRecoveryPath(context.Background(), path)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
+func TestRecoveryProbeCancellationAfterRootValidation(t *testing.T) {
+	mockey.PatchConvey("cancellation after root validation", t, func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		dir := t.TempDir()
+		path := recoveryPath{mount: recoveryMount{path: dir}, dir: ".check"}
+		calls := 0
+		mockey.Mock(checkRecoveryFileMount).To(func(*os.File, string) error {
+			calls++
+			cancel()
+			return nil
+		}).Build()
+
+		err := probeRecoveryPath(ctx, path)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, calls)
+		_, err = os.Stat(filepath.Join(dir, ".check"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+	})
+}
+
+func TestRecoveryProbeFileMountFailureCleansUp(t *testing.T) {
+	mockey.PatchConvey("file mount validation failure", t, func() {
+		dir := t.TempDir()
+		path := recoveryPath{mount: recoveryMount{path: dir}, dir: ".check"}
+		want := errors.New("file mount validation failed")
+		calls := 0
+		mockey.Mock(checkRecoveryFileMount).To(func(*os.File, string) error {
+			calls++
+			if calls == 2 {
+				return want
+			}
+			return nil
+		}).Build()
+
+		err := probeRecoveryPath(context.Background(), path)
+		require.ErrorIs(t, err, want)
+		require.Equal(t, 2, calls)
+		entries, err := os.ReadDir(filepath.Join(dir, ".check"))
+		require.NoError(t, err)
+		require.Empty(t, entries)
+	})
+}
+
+func TestRecoveryCancellationBeforeFinalInventory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dir := t.TempDir()
+	req := RecoveryRequest{Servers: []string{"server"}, Configs: Configs{{VolumePath: dir, DirName: ".check"}}}
+	probes := 0
+	patch := mockey.Mock(probeRecoveryPath).To(func(_ context.Context, path recoveryPath) error {
+		probes++
+		require.Equal(t, dir, path.mount.path)
+		cancel()
+		return nil
+	}).Build()
+	defer patch.UnPatch()
+	reads := 0
+	err := runRecoveryProbe(ctx, req, func() ([]recoveryMount, error) {
+		reads++
+		return []recoveryMount{{path: dir, source: "server:/export"}}, nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, probes)
+	require.Equal(t, 1, reads)
+}
+
+func TestRecoveryProbeOpenFileFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := recoveryPath{mount: recoveryMount{path: dir}, dir: ".check"}
+	want := errors.New("probe file open failed")
+	identity := mockey.Mock(checkRecoveryFileMount).Return(nil).Build()
+	defer identity.UnPatch()
+	patch := mockey.Mock((*os.Root).OpenFile).When(func(_ *os.Root, name string, _ int, _ os.FileMode) bool {
+		return strings.Contains(name, ".gpud-recovery-")
+	}).Return((*os.File)(nil), want).Build()
+	defer patch.UnPatch()
+
+	err := probeRecoveryPath(context.Background(), path)
+	require.ErrorIs(t, err, want)
+	entries, err := os.ReadDir(filepath.Join(dir, ".check"))
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestRecoveryRootDirectoryOpenFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := recoveryPath{mount: recoveryMount{path: dir}, dir: ".check"}
+	want := errors.New("root directory open failed")
+	patch := mockey.Mock((*os.Root).Open).When(func(_ *os.Root, name string) bool {
+		return name == "."
+	}).Return((*os.File)(nil), want).Build()
+	defer patch.UnPatch()
+
+	err := probeRecoveryPath(context.Background(), path)
+	require.ErrorIs(t, err, want)
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}

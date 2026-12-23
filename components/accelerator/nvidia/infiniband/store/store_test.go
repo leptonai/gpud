@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -703,4 +706,115 @@ func TestStoreWithZeroRetentionAndPurge(t *testing.T) {
 	// Both should succeed
 	assert.NoError(t, err1, "Store1 insert should succeed")
 	assert.NoError(t, err2, "Store2 insert should succeed")
+}
+
+func TestCreateHistoryTableIndexFailureRollsBack(t *testing.T) {
+	const tableName = "test_history"
+	for _, suffix := range []string{"timestamp", "device", "port", "event_type", "state"} {
+		t.Run(suffix, func(t *testing.T) {
+			ctx := context.Background()
+			db, err := sql.Open("sqlite3", ":memory:")
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, db.Close()) }()
+			db.SetMaxOpenConns(1)
+
+			conflict := "idx_" + tableName + "_" + suffix
+			//nolint:gosec // conflict is built from fixed test identifiers.
+			_, err = db.ExecContext(ctx, fmt.Sprintf(`CREATE TABLE %s (value INTEGER)`, conflict))
+			require.NoError(t, err)
+
+			err = createHistoryTable(ctx, db, tableName)
+			require.Error(t, err)
+			require.ErrorContains(t, err, conflict)
+
+			var count int
+			err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, tableName).Scan(&count)
+			require.NoError(t, err)
+			assert.Zero(t, count, "history table must be rolled back")
+
+			err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, conflict).Scan(&count)
+			require.NoError(t, err)
+			assert.Equal(t, 1, count, "conflicting table must remain")
+
+			err = db.QueryRowContext(ctx, `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = ?`, tableName).Scan(&count)
+			require.NoError(t, err)
+			assert.Zero(t, count, "earlier indexes must also be rolled back")
+		})
+	}
+}
+
+func TestReadAllDeviceValuesNullDevice(t *testing.T) {
+	ctx := context.Background()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+
+	_, err := dbRW.ExecContext(ctx, `CREATE TABLE bad_devices (device TEXT)`)
+	require.NoError(t, err)
+	_, err = dbRW.ExecContext(ctx, `INSERT INTO bad_devices (device) VALUES (NULL)`)
+	require.NoError(t, err)
+
+	devices, err := readAllDeviceValues(ctx, dbRO, "bad_devices")
+	require.ErrorContains(t, err, "converting NULL to string is unsupported")
+	assert.Nil(t, devices)
+}
+
+type iterationErrorConnector struct {
+	column string
+	value  driver.Value
+	err    error
+}
+
+func (c iterationErrorConnector) Connect(context.Context) (driver.Conn, error) { return c, nil }
+func (c iterationErrorConnector) Driver() driver.Driver                        { return iterationErrorDriver{} }
+func (c iterationErrorConnector) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("unexpected prepare")
+}
+func (c iterationErrorConnector) Close() error { return nil }
+func (c iterationErrorConnector) Begin() (driver.Tx, error) {
+	return nil, errors.New("unexpected begin")
+}
+func (c iterationErrorConnector) QueryContext(context.Context, string, []driver.NamedValue) (driver.Rows, error) {
+	return &iterationErrorRows{connector: c}, nil
+}
+
+type iterationErrorDriver struct{}
+
+func (iterationErrorDriver) Open(string) (driver.Conn, error) {
+	return nil, errors.New("unexpected open")
+}
+
+type iterationErrorRows struct {
+	connector iterationErrorConnector
+	returned  bool
+}
+
+func (r *iterationErrorRows) Columns() []string { return []string{r.connector.column} }
+func (r *iterationErrorRows) Close() error      { return nil }
+func (r *iterationErrorRows) Next(dest []driver.Value) error {
+	if !r.returned {
+		r.returned = true
+		dest[0] = r.connector.value
+		return nil
+	}
+	return r.connector.err
+}
+
+func TestReadAllDeviceValuesIterationError(t *testing.T) {
+	sentinel := errors.New("device iteration failed")
+	db := sql.OpenDB(iterationErrorConnector{column: "device", value: "mlx5_0", err: sentinel})
+	defer func() { assert.NoError(t, db.Close()) }()
+
+	devices, err := readAllDeviceValues(context.Background(), db, "history")
+	require.ErrorIs(t, err, sentinel)
+	assert.Nil(t, devices)
+}
+
+func TestReadAllPortValuesIterationError(t *testing.T) {
+	sentinel := errors.New("port iteration failed")
+	db := sql.OpenDB(iterationErrorConnector{column: "port", value: int64(1), err: sentinel})
+	defer func() { assert.NoError(t, db.Close()) }()
+
+	ports, err := readAllPortValues(context.Background(), db, "history")
+	require.ErrorIs(t, err, sentinel)
+	assert.Nil(t, ports)
 }

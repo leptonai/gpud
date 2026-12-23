@@ -20,6 +20,7 @@ import (
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
+	configcommon "github.com/leptonai/gpud/pkg/config/common"
 	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	"github.com/leptonai/gpud/pkg/nvidia/nvml/device"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
@@ -4623,4 +4624,26 @@ func TestDanglingPodCountImmediateParity(t *testing.T) {
 	require.Equal(t, 1, c.danglingPodCount(pods, present, now.Add(time.Minute)))
 	present = append(present, kubeletPodStatus{Namespace: "b", Name: "same"})
 	require.Zero(t, c.danglingPodCount(pods, present, now.Add(2*time.Minute)))
+}
+
+func TestNewInvalidContainerdConfiguration(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  configcommon.ContainerdConfig
+		wantErr string
+	}{
+		{"tcp endpoint", configcommon.ContainerdConfig{Endpoint: "tcp://localhost:2375"}, `containerd endpoint must be unix:///absolute/socket/path: "tcp://localhost:2375"`},
+		{"relative config path", configcommon.ContainerdConfig{ConfigPath: "containerd/config.toml"}, `containerd config path must be an absolute file path: "containerd/config.toml"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := New(&components.GPUdInstance{
+				RootCtx:                          context.Background(),
+				Containerd:                       tt.config,
+				ContainerdDanglingPodGracePeriod: 0,
+			})
+			require.Nil(t, got)
+			require.EqualError(t, err, tt.wantErr)
+		})
+	}
 }

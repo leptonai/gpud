@@ -1423,3 +1423,57 @@ func TestHealthStateInvalidAndUnknownXIDDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestUint64FromIntBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		input int
+		want  uint64
+		ok    bool
+	}{
+		{name: "negative", input: -1, want: 0, ok: false},
+		{name: "zero", input: 0, want: 0, ok: true},
+		{name: "positive", input: 95, want: 95, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := uint64FromInt(tc.input)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.ok, ok)
+		})
+	}
+}
+
+func TestAddEventDetailsNVLinkRegistersUnavailable(t *testing.T) {
+	base, ok := GetDetail(144)
+	require.True(t, ok)
+	require.NotNil(t, base)
+
+	event := eventstore.Event{
+		Name:      EventNameErrorXid,
+		Time:      time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC),
+		ExtraInfo: map[string]string{"other": "preserved"},
+	}
+	detail := &xidErrorEventDetail{
+		Xid:                        144,
+		DeviceUUID:                 "PCI:0000:9b:00",
+		NVLinkRegistersUnavailable: true,
+	}
+
+	got := addEventDetails(event, detail, nil)
+	assert.Equal(t, string(base.EventType), got.Type)
+	assert.Contains(t, got.Message, "XID 144 ")
+	assert.Contains(t, got.Message, base.Description)
+	assert.NotContains(t, got.Message, "err status")
+	assert.Equal(t, "preserved", got.ExtraInfo["other"])
+
+	var stored xidErrorEventDetail
+	require.NoError(t, json.Unmarshal([]byte(got.ExtraInfo[EventKeyErrorXidData]), &stored))
+	assert.Equal(t, uint64(144), stored.Xid)
+	assert.True(t, stored.NVLinkRegistersUnavailable)
+	assert.Equal(t, base.Description, stored.Description)
+	assert.Equal(t, base.SubCode, stored.SubCode)
+	assert.Equal(t, base.SubCodeDescription, stored.SubCodeDescription)
+	assert.Equal(t, base.SuggestedActionsByGPUd, stored.SuggestedActionsByGPUd)
+	assert.Equal(t, "kmsg", stored.DataSource)
+	assert.True(t, stored.Time.Time.Equal(event.Time))
+}

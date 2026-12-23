@@ -2586,3 +2586,20 @@ func TestComponentCheckDropEventsProcessedWhenUnhealthy(t *testing.T) {
 	events := mockBucket.GetAPIEvents()
 	assert.Len(t, events, 0)
 }
+
+func TestNewUsesInstanceExpectedPortStates(t *testing.T) {
+	t.Parallel()
+
+	enabled := true
+	profile := types.ExpectedPortStates{Enabled: &enabled, AtLeastPorts: 7, AtLeastRate: 200}
+	created, err := New(&components.GPUdInstance{
+		RootCtx:                      context.Background(),
+		InfinibandExpectedPortStates: &profile,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, created.Close()) })
+
+	c, ok := created.(*component)
+	require.True(t, ok)
+	assert.Equal(t, profile, c.getThresholdsFunc())
+}

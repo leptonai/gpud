@@ -28,3 +28,27 @@ func TestParseThresholds(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "sxid thresholds")
 }
+
+func TestParseThresholdsEmptyOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "empty", raw: ""},
+		{name: "whitespace", raw: " \t\n "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overrides, err := parseThresholds(tc.raw, "test thresholds")
+			require.NoError(t, err)
+			assert.Empty(t, overrides)
+
+			xid, err := parseXIDThresholds(tc.raw)
+			require.NoError(t, err)
+			assert.Empty(t, xid.Overrides)
+
+			sxid, err := parseSXIDThresholds(tc.raw)
+			require.NoError(t, err)
+			assert.Empty(t, sxid.Overrides)
+		})
+	}
+}

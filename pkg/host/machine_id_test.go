@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -162,5 +163,20 @@ func Test_getOSName(t *testing.T) {
 	}
 	if name != "Ubuntu 22.04.5 LTS" {
 		t.Errorf("getOSName() = %q, want %q", name, "Ubuntu 22.04.5 LTS")
+	}
+}
+
+func TestGetDmidecodeUUID_CanceledContext(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "dmidecode"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	uuid, err := GetDmidecodeUUID(ctx)
+	if uuid != "" || !errors.Is(err, context.Canceled) {
+		t.Errorf("GetDmidecodeUUID() = %q, %v; want empty UUID and context.Canceled", uuid, err)
 	}
 }

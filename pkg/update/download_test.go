@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -323,6 +324,65 @@ func TestUnpackLinuxTarballInvalidContents(t *testing.T) {
 			}
 			if !bytes.Equal(got, original) {
 				t.Errorf("destination contents = %q, want %q", got, original)
+			}
+		})
+	}
+}
+
+type failingUpdateReader struct{ err error }
+
+func (r failingUpdateReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestUpdateExtractionFailures(t *testing.T) {
+	t.Run("writeFile reader error", func(t *testing.T) {
+		want := errors.New("reader failed")
+		err := writeFile(failingUpdateReader{want}, filepath.Join(t.TempDir(), "output"), 0644)
+		if !errors.Is(err, want) {
+			t.Fatalf("writeFile error = %v, want %v", err, want)
+		}
+	})
+
+	for _, name := range []string{"invalid gzip", "truncated tar entry"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			archive := filepath.Join(dir, "update.tgz")
+			installed := filepath.Join(dir, "gpud")
+			original := []byte("installed binary")
+			if err := os.WriteFile(installed, original, 0755); err != nil {
+				t.Fatal(err)
+			}
+			switch name {
+			case "invalid gzip":
+				if err := os.WriteFile(archive, []byte("not gzip"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "truncated tar entry":
+				var data bytes.Buffer
+				gw := gzip.NewWriter(&data)
+				tw := tar.NewWriter(gw)
+				if err := tw.WriteHeader(&tar.Header{Name: "gpud", Mode: 0755, Size: 100}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tw.Write([]byte("short")); err != nil {
+					t.Fatal(err)
+				}
+				if err := gw.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(archive, data.Bytes(), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			destination := installed
+			if err := unpackLinuxTarball(archive, destination); err == nil {
+				t.Fatal("unpackLinuxTarball succeeded, want an error")
+			}
+			got, err := os.ReadFile(installed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("installed contents = %q, want %q", got, original)
 			}
 		})
 	}

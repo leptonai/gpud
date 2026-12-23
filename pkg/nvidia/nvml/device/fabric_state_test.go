@@ -1,11 +1,78 @@
 package device
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"github.com/stretchr/testify/assert"
 )
+
+func TestFabricStateQueryErrorRenderAndMappings(t *testing.T) {
+	t.Parallel()
+
+	entry := FabricStateEntry{GPUUUID: "GPU-test-uuid", Error: "fabric query failed", State: "Completed"}
+	var output bytes.Buffer
+	entry.RenderTable(&output)
+	assert.Contains(t, output.String(), "GPU-test-uuid")
+	assert.Contains(t, output.String(), "Query error")
+	assert.Contains(t, output.String(), "fabric query failed")
+	assert.NotContains(t, output.String(), "State")
+	assert.NotContains(t, output.String(), "Completed")
+
+	assert.Equal(t, "None", fabricIncorrectConfigurationToString(nvml.GPU_FABRIC_HEALTH_MASK_INCORRECT_CONFIGURATION_NONE))
+	assert.Equal(t, "Connected", fabricGFMStateToString(nvml.GPU_FABRIC_HEALTH_MASK_GFM_STATE_CONNECTED))
+	assert.Equal(t, "Unknown(255)", fabricGFMStateToString(255))
+}
+
+func TestFabricStateAvailabilityAndRegistration(t *testing.T) {
+	t.Parallel()
+
+	mask := uint32(nvml.GPU_FABRIC_HEALTH_MASK_DEGRADED_BW_FALSE)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_DEGRADED_BW |
+		uint32(nvml.GPU_FABRIC_HEALTH_MASK_ROUTE_RECOVERY_FALSE)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_ROUTE_RECOVERY |
+		uint32(nvml.GPU_FABRIC_HEALTH_MASK_ROUTE_UNHEALTHY_FALSE)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_ROUTE_UNHEALTHY |
+		uint32(nvml.GPU_FABRIC_HEALTH_MASK_ACCESS_TIMEOUT_RECOVERY_FALSE)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_ACCESS_TIMEOUT_RECOVERY
+
+	t.Run("health fields", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			mask    uint32
+			summary uint8
+			want    bool
+		}{
+			{"healthy", mask, nvml.GPU_FABRIC_HEALTH_SUMMARY_HEALTHY, true},
+			{"unhealthy", mask, nvml.GPU_FABRIC_HEALTH_SUMMARY_UNHEALTHY, true},
+			{"limited capacity", mask, nvml.GPU_FABRIC_HEALTH_SUMMARY_LIMITED_CAPACITY, true},
+			{"unsupported summary", mask, nvml.GPU_FABRIC_HEALTH_SUMMARY_NOT_SUPPORTED, false},
+			{"unknown summary", mask, 255, false},
+			{"unsupported bandwidth", mask&^(uint32(nvml.GPU_FABRIC_HEALTH_MASK_WIDTH_DEGRADED_BW)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_DEGRADED_BW) | uint32(nvml.GPU_FABRIC_HEALTH_MASK_DEGRADED_BW_NOT_SUPPORTED)<<nvml.GPU_FABRIC_HEALTH_MASK_SHIFT_DEGRADED_BW, nvml.GPU_FABRIC_HEALTH_SUMMARY_HEALTHY, false},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				state := FabricState{HealthMask: tt.mask, HealthSummary: tt.summary}
+				assert.Equal(t, tt.want, state.HealthFieldsAvailable())
+			})
+		}
+	})
+
+	t.Run("registration", func(t *testing.T) {
+		for _, tt := range []struct {
+			name  string
+			state uint8
+			want  bool
+		}{
+			{"not started", nvml.GPU_FABRIC_STATE_NOT_STARTED, true},
+			{"in progress", nvml.GPU_FABRIC_STATE_IN_PROGRESS, true},
+			{"completed", nvml.GPU_FABRIC_STATE_COMPLETED, false},
+			{"not supported", nvml.GPU_FABRIC_STATE_NOT_SUPPORTED, false},
+			{"unknown", 255, false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				assert.Equal(t, tt.want, (FabricState{State: tt.state}).RegistrationPending())
+			})
+		}
+	})
+}
 
 func TestFabricState_GetIssues(t *testing.T) {
 	t.Parallel()

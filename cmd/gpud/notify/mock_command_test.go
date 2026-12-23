@@ -773,3 +773,44 @@ func TestCommandStartup_ReadTokenError(t *testing.T) {
 		assert.True(t, exitCalled, "expected os.Exit to be called for token read error")
 	})
 }
+
+func testCommandReadOnlyOpenError(t *testing.T, command func(*cli.Context) error) {
+	t.Helper()
+	mockey.PatchConvey("read-only state database open error", t, func() {
+		db, readOnlyDB, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+		require.NoError(t, db.Ping())
+		require.NoError(t, readOnlyDB.Ping())
+
+		const stateFile = "/some/state.db"
+		mockey.Mock(gpudcommon.StateFileFromContext).To(func(*cli.Context) (string, error) {
+			return stateFile, nil
+		}).Build()
+		sentinel := errors.New("read-only open failed")
+		calls := 0
+		mockey.Mock(sqlite.Open).To(func(path string, opts ...sqlite.OpOption) (*sql.DB, error) {
+			calls++
+			assert.Equal(t, stateFile, path)
+			if calls == 1 {
+				assert.Empty(t, opts)
+				return db, nil
+			}
+			assert.Len(t, opts, 1)
+			return nil, sentinel
+		}).Build()
+
+		err := command(newCLIContext(t, nil))
+		require.ErrorIs(t, err, sentinel)
+		assert.Contains(t, err.Error(), "failed to open state file")
+		assert.Equal(t, 2, calls)
+		assert.Error(t, db.Ping(), "the first database should be closed")
+	})
+}
+
+func TestCommandStartup_ReadOnlyOpenError(t *testing.T) {
+	testCommandReadOnlyOpenError(t, CommandStartup)
+}
+
+func TestCommandShutdown_ReadOnlyOpenError(t *testing.T) {
+	testCommandReadOnlyOpenError(t, CommandShutdown)
+}

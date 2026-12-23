@@ -876,3 +876,36 @@ func TestNVSentinelXidEventCoveredAfterPersist(t *testing.T) {
 		return c.nvsentinelCoversXid(&Error{Xid: 79, DeviceUUID: "GPU-abc"})
 	}, 10*time.Second, 50*time.Millisecond)
 }
+
+type predicateNVSentinelSource struct {
+	nvsentinel.Source
+	event  nvsentinel.HealthEvent
+	called bool
+}
+
+func (s *predicateNVSentinelSource) Covers(_ time.Duration, match func(nvsentinel.HealthEvent) bool) bool {
+	s.called = true
+	return match(s.event)
+}
+
+func TestNVSentinelXidCoversRejectsHealthyEvent(t *testing.T) {
+	ev := newNVSentinelXidEvent("79", "GPU-abc")
+	ev.IsHealthy = true
+	src := &predicateNVSentinelSource{event: ev}
+	c := &component{nvsSource: src, nvsDedupWindow: time.Hour}
+
+	assert.False(t, c.nvsentinelCoversXid(&Error{Xid: 79, DeviceUUID: "GPU-abc"}))
+	assert.True(t, src.called, "Covers must invoke the predicate")
+}
+
+func TestNVSentinelXidMissingNativeDevice(t *testing.T) {
+	src := nvsentineltest.NewFakeSource()
+	c := &component{nvsSource: src, nvsDedupWindow: time.Hour}
+	src.RecordCoverage(newNVSentinelXidEvent("79", "GPU-abc"))
+
+	// Confirm the recorded incident is eligible for coverage when the native
+	// device is known, but cannot cover an incident without a device key.
+	assert.True(t, c.nvsentinelCoversXid(&Error{Xid: 79, DeviceUUID: "GPU-abc"}))
+	assert.False(t, c.nvsentinelCoversXid(&Error{Xid: 79, DeviceUUID: ""}))
+	assert.False(t, c.nvsXidMatchesDevice("", "GPU-abc", "00000000:05:00.0"))
+}

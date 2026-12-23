@@ -21,7 +21,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	sessionstates "github.com/leptonai/gpud/pkg/session/states"
 	sessionv2 "github.com/leptonai/gpud/pkg/session/v2"
+	"github.com/leptonai/gpud/pkg/sqlite"
 )
 
 type testSessionV2Server struct {
@@ -614,5 +616,117 @@ func TestParseV2EndpointAddsDefaultPort(t *testing.T) {
 				t.Fatalf("parseV2Endpoint(%q) target = %q, want %q", tt.endpoint, target, tt.target)
 			}
 		})
+	}
+}
+
+func TestTryWriteV2RequestCanceledConnection(t *testing.T) {
+	s := &Session{ctx: context.Background(), reader: make(chan Body, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := s.tryWriteV2Request(ctx, Body{ReqID: "canceled-request", Data: []byte(`{"request":true}`)})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("tryWriteV2Request error = %v, want context.Canceled", err)
+	}
+	select {
+	case body := <-s.reader:
+		t.Fatalf("canceled request was enqueued: %+v", body)
+	default:
+	}
+}
+
+func TestSendResponseCanceledSession(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// A nil writer cannot accept a response, and a nil audit logger makes any
+	// attempt to audit a dropped response fail the test.
+	s := &Session{ctx: ctx}
+
+	t.Run("trySendResponse", func(t *testing.T) {
+		done := make(chan bool, 1)
+		go func() { done <- s.trySendResponse(Body{ReqID: "canceled"}) }()
+		select {
+		case sent := <-done:
+			if sent {
+				t.Fatal("response was sent after cancellation")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("trySendResponse blocked after cancellation")
+		}
+	})
+
+	t.Run("sendResponse", func(t *testing.T) {
+		done := make(chan struct{})
+		go func() {
+			s.sendResponse("canceled", "gossip", &Response{})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("sendResponse blocked after cancellation")
+		}
+	})
+}
+
+func TestKeepAliveV2AuthenticationFailurePersists(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := dir + "/gpud.state"
+	db, err := sqlite.Open(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionstates.CreateTable(context.Background(), db); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	endpoint := startTestSessionV2Server(t, func(sessionv2.SessionService_ConnectServer) error {
+		return status.Error(codes.Unauthenticated, "invalid session token")
+	})
+	s := &Session{
+		ctx: ctx, dataDir: dir, epControlPlane: endpoint,
+		reader: make(chan Body, 1), writer: make(chan Body, 1),
+		jitterFunc: func(max time.Duration) time.Duration {
+			if max == startupJitterMax {
+				return 0
+			}
+			return time.Millisecond
+		},
+		timeAfterFunc: func(time.Duration) <-chan time.Time {
+			cancel()
+			return make(chan time.Time)
+		},
+	}
+	done := make(chan struct{})
+	go func() {
+		s.keepAliveV2(false)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("keepAliveV2 did not exit in time")
+	}
+
+	db, err = sqlite.Open(stateFile, sqlite.WithReadOnly(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	state, err := sessionstates.ReadLast(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state == nil {
+		t.Fatal("authentication failure was not persisted")
+	}
+	if state.Success || state.Message != "invalid session token" {
+		t.Fatalf("persisted state = %+v, want failure with authentication reason", state)
 	}
 }

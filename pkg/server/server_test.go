@@ -1107,3 +1107,42 @@ func TestNewWithListenerUsesBoundPortForLocalRequests(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "https://localhost:"+port, s.epLocalGPUdServer)
 }
+
+func TestOpenTokenFIFOParentNotDirectory(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent")
+	require.NoError(t, os.WriteFile(parent, []byte("existing data"), 0600))
+	path := filepath.Join(parent, "token.fifo")
+
+	s := &Server{}
+	pipe, err := s.openTokenFIFO(path)
+	require.Nil(t, pipe)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+
+	data, err := os.ReadFile(parent)
+	require.NoError(t, err)
+	require.Equal(t, "existing data", string(data))
+	_, err = os.Lstat(path)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
+}
+
+func TestNewWithListenerRejectsNilListener(t *testing.T) {
+	s, err := NewWithListener(context.Background(), log.NewNopAuditLogger(), &config.Config{}, nil, nil)
+	require.Nil(t, s)
+	require.ErrorContains(t, err, "listener is required")
+}
+
+func TestReplaceSessionRejectedAfterStopOrCancellation(t *testing.T) {
+	t.Run("stopped", func(t *testing.T) {
+		s := &Server{stopped: true}
+		require.False(t, s.replaceSession(context.Background(), pkgmetadata.SessionCredentials{}, nil))
+		require.Nil(t, s.session)
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s := &Server{}
+		require.False(t, s.replaceSession(ctx, pkgmetadata.SessionCredentials{}, nil))
+		require.Nil(t, s.session)
+	})
+}

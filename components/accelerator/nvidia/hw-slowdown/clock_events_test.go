@@ -401,6 +401,63 @@ func TestGetClockEventsWithTimeUsesInjectedTimestamp(t *testing.T) {
 	}
 }
 
+func TestGetClockEventsWithTimeResetRequired(t *testing.T) {
+	timestamp := time.Date(2024, time.March, 14, 15, 9, 26, 0, time.UTC)
+	device := &testutil.MockDevice{Device: &mock.Device{
+		GetCurrentClocksEventReasonsFunc: func() (uint64, nvml.Return) {
+			return reasonHWSlowdown | reasonGPUIdle, nvml.ERROR_RESET_REQUIRED
+		},
+	}}
+
+	events, err := GetClockEventsWithTime("GPU-RESET", device, func() time.Time { return timestamp })
+	assert.ErrorIs(t, err, nvmlerrors.ErrGPURequiresReset)
+	assert.Equal(t, ClockEvents{
+		Time:      metav1.Time{Time: timestamp},
+		UUID:      "GPU-RESET",
+		Supported: true,
+	}, events)
+}
+
+func TestClockEventsNotReadyAndMixedReasons(t *testing.T) {
+	timestamp := time.Date(2024, time.March, 14, 15, 9, 26, 0, time.UTC)
+	now := func() time.Time { return timestamp }
+	const uuid = "GPU-MIXED"
+
+	notReady := &testutil.MockDevice{Device: &mock.Device{
+		GetCurrentClocksEventReasonsFunc: func() (uint64, nvml.Return) {
+			return 0, nvml.ERROR_NOT_READY
+		},
+	}}
+	supported, err := ClockEventsSupportedByDevice(notReady)
+	if err == nil || !strings.Contains(err.Error(), "device not initialized") {
+		t.Errorf("support error = %v, want device not initialized", err)
+	}
+	if supported {
+		t.Error("not-ready device reported as supported")
+	}
+	_, err = GetClockEventsWithTime(uuid, notReady, now)
+	if err == nil || !strings.Contains(err.Error(), "device GPU-MIXED is not initialized") {
+		t.Errorf("clock events error = %v, want device not initialized", err)
+	}
+
+	const mask = reasonHWSlowdownThermal | reasonGPUIdle
+	device := &testutil.MockDevice{Device: &mock.Device{
+		GetCurrentClocksEventReasonsFunc: func() (uint64, nvml.Return) {
+			return mask, nvml.SUCCESS
+		},
+	}}
+	events, err := GetClockEventsWithTime(uuid, device, now)
+	if err != nil {
+		t.Fatalf("GetClockEventsWithTime: %v", err)
+	}
+	assert.Equal(t, mask, events.ReasonsBitmask)
+	assert.True(t, events.HWSlowdownThermal)
+	assert.True(t, events.Supported)
+	assert.Equal(t, timestamp, events.Time.Time)
+	assert.Equal(t, []string{"GPU-MIXED: HW Thermal Slowdown (reducing the core clocks by a factor of 2 or more) is engaged (temperature being too high) ('HW Thermal Slowdown' in nvidia-smi --query)"}, events.HWSlowdownReasons)
+	assert.Equal(t, []string{"GPU-MIXED: GPU is idle and clocks are dropping to Idle state"}, events.Reasons)
+}
+
 // TestGetClockEventsWithNotSupported adds a test for the not supported case
 
 func TestGetClockEventsWithNotSupported(t *testing.T) {

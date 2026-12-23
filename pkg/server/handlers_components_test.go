@@ -786,6 +786,26 @@ func TestDeregisterComponentNotDeregisterable(t *testing.T) {
 	assert.NotNil(t, registry.Get("not-deregisterable"))
 }
 
+func TestDeregisterComponentWithoutDeregisterableInterface(t *testing.T) {
+	comp := &struct{ components.Component }{
+		Component: &mockComponent{name: "no-deregister-interface", isSupported: true},
+	}
+	_, implementsDeregisterable := any(comp).(components.Deregisterable)
+	require.False(t, implementsDeregisterable)
+
+	handler, registry, _ := setupTestHandler([]components.Component{comp})
+	_, c, w := setupTestRouter()
+	c.Request = httptest.NewRequest(http.MethodDelete, "/v1/components?componentName=no-deregister-interface", nil)
+
+	handler.deregisterComponent(c)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	var response map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, "component is not deregisterable", response["message"])
+	assert.Same(t, comp, registry.Get("no-deregister-interface"))
+}
+
 func TestDeregisterComponentCloseError(t *testing.T) {
 	// Add a deregisterable component that fails to close
 	comp := &mockComponent{
@@ -881,6 +901,30 @@ func TestTriggerComponentsByTagNoMatches(t *testing.T) {
 	assert.Len(t, components, 0)
 	assert.Equal(t, float64(0), response["exit"])
 	assert.Equal(t, true, response["success"])
+}
+
+func TestTriggerComponentsByTagUnhealthy(t *testing.T) {
+	comp := &mockComponent{
+		name:        "gpu-component",
+		tags:        []string{"gpu"},
+		isSupported: true,
+		checkResult: &mockCheckResult{
+			componentName:   "gpu-component",
+			healthStateType: apiv1.HealthStateTypeUnhealthy,
+		},
+	}
+	handler, _, _ := setupTestHandler([]components.Component{comp})
+	_, c, w := setupTestRouter()
+	c.Request = httptest.NewRequest("GET", "/v1/components/trigger-tag?tagName=gpu", nil)
+
+	handler.triggerComponentsByTag(c)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	var response map[string]interface{}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, []interface{}{"gpu-component"}, response["components"])
+	assert.Equal(t, false, response["success"])
+	assert.Equal(t, float64(1), response["exit"])
 }
 
 func TestGetHealthStatesYAML(t *testing.T) {

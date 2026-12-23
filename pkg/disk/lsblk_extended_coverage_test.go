@@ -10,6 +10,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetBlockDevicesWithLsblkEmptyInventory(t *testing.T) {
+	commandCalled := false
+	devs, err := getBlockDevicesWithLsblk(context.Background(), getBlockDevicesDeps{
+		getLsblkBinPathAndVersion: func(context.Context) (string, string, error) {
+			return "/usr/bin/lsblk", "lsblk from util-linux 2.37.2", nil
+		},
+		executeLsblkCommand: func(_ context.Context, bin, flags string) ([]byte, error) {
+			commandCalled = true
+			assert.Equal(t, "/usr/bin/lsblk", bin)
+			assert.Contains(t, flags, "--json")
+			return []byte(`{"blockdevices":[]}`), nil
+		},
+		findMnt: func(context.Context, string) (*FindMntOutput, error) {
+			t.Error("findmnt should not be called for an empty inventory")
+			return nil, nil
+		},
+	})
+	require.NoError(t, err)
+	assert.True(t, commandCalled)
+	assert.Empty(t, devs)
+}
+
 // TestGetBlockDevicesWithLsblkErrors tests error handling in GetBlockDevicesWithLsblk
 func TestGetBlockDevicesWithLsblkErrors(t *testing.T) {
 	t.Run("lsblk command execution error", func(t *testing.T) {

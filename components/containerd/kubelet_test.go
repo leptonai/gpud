@@ -229,6 +229,35 @@ func TestLoadKubeletAPIConfig(t *testing.T) {
 	assert.NotNil(t, cfg.caPool)
 }
 
+func TestNodeNameFromClientCert_InvalidBlocks(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cert tls.Certificate
+		want string
+	}{
+		{name: "no blocks", want: "no certificate blocks"},
+		{name: "invalid DER", cert: tls.Certificate{Certificate: [][]byte{[]byte("invalid DER")}}, want: "failed to parse kubelet client certificate"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			name, err := nodeNameFromClientCert(&tt.cert)
+			require.Error(t, err)
+			assert.Empty(t, name)
+			assert.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+func TestLoadKubeletAPIConfig_MalformedYAML(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(path, []byte("[unterminated"), 0600))
+
+	cfg, err := loadKubeletAPIConfig(t.Context(), path, "", "")
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+	assert.Contains(t, err.Error(), "failed to parse kubelet kubeconfig")
+	assert.Contains(t, err.Error(), path)
+}
+
 func TestLoadKubeletAPIConfig_MissingFiles(t *testing.T) {
 	t.Parallel()
 

@@ -223,3 +223,17 @@ func Test_sxidErrorEventDetailJSON(t *testing.T) {
 		assert.Nil(t, unmarshaled.SuggestedActionsByGPUd)
 	})
 }
+
+func TestEvolveHealthyStateSeverityDoesNotRegress(t *testing.T) {
+	now := time.Now()
+	events := eventstore.Events{
+		createSXidEvent(now, 456, apiv1.EventTypeCritical, apiv1.RepairActionTypeHardwareInspection),
+		createSXidEvent(now.Add(-time.Minute), 123, apiv1.EventTypeFatal, apiv1.RepairActionTypeRebootSystem),
+	}
+
+	state := evolveHealthyStateWithThresholds(events, DefaultRebootThreshold, GetDefaultThresholds())
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, state.Health)
+	assert.Equal(t, "SXID 123 detected on PCI:0000:9b:00", state.Reason)
+	require.NotNil(t, state.SuggestedActions)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, state.SuggestedActions.RepairActions)
+}

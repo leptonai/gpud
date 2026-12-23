@@ -659,3 +659,51 @@ func TestNew_ReadAllKmsgSetOnLinuxRoot_WithMockey(t *testing.T) {
 		assert.Same(t, wantErr, readErr)
 	})
 }
+
+type purgeErrorBucket struct {
+	*stubEventBucket
+	err      error
+	calls    int
+	cutoff   int64
+	getCalls int
+}
+
+func (b *purgeErrorBucket) Purge(_ context.Context, cutoff int64) (int, error) {
+	b.calls++
+	b.cutoff = cutoff
+	return 0, b.err
+}
+
+func (b *purgeErrorBucket) Get(ctx context.Context, since time.Time) (eventstore.Events, error) {
+	b.getCalls++
+	return b.stubEventBucket.Get(ctx, since)
+}
+
+func TestSetHealthy_PurgeError(t *testing.T) {
+	now := time.Unix(1700000000, 123).UTC()
+	wantErr := errors.New("purge failed")
+	bucket := &purgeErrorBucket{stubEventBucket: &stubEventBucket{}, err: wantErr}
+	c := &component{
+		ctx: context.Background(), eventBucket: bucket,
+		rebootEventStore: &stubRebootStore{}, getTimeNowFunc: func() time.Time { return now },
+	}
+
+	err := c.SetHealthy()
+	require.ErrorIs(t, err, wantErr)
+	assert.Equal(t, 1, bucket.calls)
+	assert.Equal(t, now.Unix(), bucket.cutoff)
+	assert.Zero(t, bucket.getCalls, "state refresh must not query the bucket")
+}
+
+func TestSetHealthy_RefreshError(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	wantErr := errors.New("bucket read failed")
+	c := &component{
+		ctx: context.Background(), eventBucket: &stubEventBucket{getErr: wantErr},
+		rebootEventStore: &stubRebootStore{}, getTimeNowFunc: func() time.Time { return now },
+	}
+
+	err := c.SetHealthy()
+	require.ErrorIs(t, err, wantErr)
+	assert.Equal(t, apiv1.NotEvaluated(apiv1.NotEvaluatedCollection), c.currState.Evaluation)
+}

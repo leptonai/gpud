@@ -415,3 +415,52 @@ func TestLegacySessionTokenRotationRollback(t *testing.T) {
 	legacy.Token = "replacement"
 	require.Equal(t, legacy, stored)
 }
+
+func TestMetadataTransactionsFailOnClosedDatabase(t *testing.T) {
+	db, _, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	ctx := t.Context()
+	require.NoError(t, db.Close())
+
+	require.Error(t, SetMetadataBatch(ctx, db, map[string]string{MetadataKeyToken: "token"}))
+	credentials := SessionCredentials{MachineID: "node", Endpoint: "example.org", Token: "token"}
+	require.Error(t, credentials.RotateToken(ctx, db, "replacement"))
+}
+
+func TestMachineMetadataDeleteFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		previousID string
+		original   map[string]string
+		wantError  string
+	}{
+		{
+			name: "first assignment", original: map[string]string{MetadataKeyMachineProof: "orphan", MetadataKeyToken: "workspace-token"},
+			wantError: "failed to clear unassigned machine metadata",
+		},
+		{
+			name: "replacement", previousID: "old", original: map[string]string{MetadataKeyMachineID: "old", MetadataKeyToken: "old-token"},
+			wantError: "failed to clear previous login metadata",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, reader, cleanup := sqlite.OpenTestDB(t)
+			defer cleanup()
+			ctx := t.Context()
+			require.NoError(t, CreateTableMetadata(ctx, db))
+			require.NoError(t, SetMetadataBatch(ctx, db, tc.original))
+			_, err := db.ExecContext(ctx, `CREATE TRIGGER reject_delete BEFORE DELETE ON gpud_metadata
+				BEGIN SELECT RAISE(ABORT, 'delete rejected'); END`)
+			require.NoError(t, err)
+
+			err = SetMachineMetadata(ctx, db, tc.previousID, map[string]string{
+				MetadataKeyMachineID: "next", MetadataKeyToken: "next-token",
+			})
+			require.ErrorContains(t, err, tc.wantError)
+			require.ErrorContains(t, err, "delete rejected")
+			actual, err := ReadAllMetadata(ctx, reader)
+			require.NoError(t, err)
+			require.Equal(t, tc.original, actual)
+		})
+	}
+}

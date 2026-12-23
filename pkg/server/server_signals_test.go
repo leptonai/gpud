@@ -213,3 +213,25 @@ func TestHandleSignalsContextCanceled(t *testing.T) {
 		t.Fatal("signal handler leaked after failed startup")
 	}
 }
+
+func TestHandleSignalsContextCanceledStopsServer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	serverC := make(chan ServerStopper)
+	done := HandleSignals(ctx, cancel, make(chan os.Signal), serverC, func(context.Context) error {
+		return nil
+	})
+	mockSrv := &mockServer{}
+	select {
+	case serverC <- mockSrv:
+	case <-time.After(time.Second):
+		t.Fatal("timed out registering server")
+	}
+	cancel()
+	select {
+	case <-done:
+		assert.True(t, mockSrv.stopCalled, "Server.Stop() should have been called")
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for signal handler to stop")
+	}
+}

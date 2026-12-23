@@ -12,6 +12,64 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestParseInfiniBandDevicePortInventory(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		breakFile string
+		wantError string
+	}{
+		{name: "ordered ports"},
+		{name: "malformed physical state", breakFile: "phys_state", wantError: "could not parse phys_state file"},
+		{name: "missing rate", breakFile: "rate", wantError: "rate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			deviceDir := filepath.Join(root, "mlx5_0")
+			write := func(path, value string) {
+				t.Helper()
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+				require.NoError(t, os.WriteFile(path, []byte(value), 0644))
+			}
+			write(filepath.Join(deviceDir, "fw_ver"), "28.41.1000\n")
+			for _, number := range []string{"2", "1"} {
+				portDir := filepath.Join(deviceDir, "ports", number)
+				for name, value := range map[string]string{
+					"link_layer": "InfiniBand\n", "state": "4: ACTIVE\n",
+					"phys_state": "5: LinkUp\n", "rate": "100 Gb/sec\n",
+				} {
+					write(filepath.Join(portDir, name), value)
+				}
+			}
+			require.NoError(t, os.MkdirAll(filepath.Join(deviceDir, "ports", "invalid"), 0755))
+			brokenPath := filepath.Join(deviceDir, "ports", "2", tc.breakFile)
+			switch tc.breakFile {
+			case "phys_state":
+				write(brokenPath, "malformed")
+			case "rate":
+				require.NoError(t, os.Remove(brokenPath))
+			}
+
+			cd, err := newClassDirInterface(root)
+			require.NoError(t, err)
+			device, err := parseInfiniBandDevice(cd, "mlx5_0", &Op{})
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Equal(t, Device{}, device)
+				if tc.breakFile == "rate" {
+					assert.ErrorIs(t, err, os.ErrNotExist)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "mlx5_0", device.Name)
+			assert.Equal(t, "28.41.1000", device.FirmwareVersion)
+			require.Len(t, device.Ports, 2)
+			assert.Equal(t, uint(1), device.Ports[0].Port)
+			assert.Equal(t, uint(2), device.Ports[1].Port)
+		})
+	}
+}
+
 func TestInfiniBandClass(t *testing.T) {
 	fs, err := newClassDirInterface("testdata/sys-class-infiniband-h100.0")
 	assert.NoError(t, err)
@@ -63,6 +121,28 @@ func TestInfiniBandClass(t *testing.T) {
 	assert.Equal(t, uint64(255), *port1.Counters.LinkDowned)
 	assert.Equal(t, uint64(15), *port1.Counters.ExcessiveBufferOverrunErrors)
 	assert.Equal(t, uint64(2), *port1.Counters.PortRcvSwitchRelayErrors)
+}
+
+func TestLoadDevicesExcludedFixtureDevice(t *testing.T) {
+	const root = "testdata/sys-class-infiniband-h100.0"
+	all, err := LoadDevices(root)
+	require.NoError(t, err)
+	require.Len(t, all, 9)
+
+	var expected Devices
+	found := false
+	for _, device := range all {
+		if device.Name == "mlx5_1" {
+			found = true
+			continue
+		}
+		expected = append(expected, device)
+	}
+	require.True(t, found, "fixture must contain mlx5_1")
+
+	devices, err := LoadDevices(root, WithExcludedDevices([]string{"mlx5_1"}))
+	require.NoError(t, err)
+	assert.Equal(t, expected, devices)
 }
 
 // TestLoadDevices tests the public LoadDevices function
@@ -426,6 +506,60 @@ func TestParseInfiniBandPortErrors(t *testing.T) {
 	assert.Contains(t, err.Error(), "exists check error")
 }
 
+func TestParseInfiniBandPortCounterFilesystemErrors(t *testing.T) {
+	const portDir = "test_device/ports/1"
+	const countersDir = portDir + "/counters"
+	const hwCountersDir = portDir + "/hw_counters"
+	const counterPath = countersDir + "/port_rcv_data"
+
+	for _, tc := range []struct {
+		name     string
+		setup    func(*mockClassDirInterface, error)
+		wantPath string
+	}{
+		{name: "counters list", setup: func(fs *mockClassDirInterface, err error) {
+			fs.existsMap[countersDir] = true
+			fs.listErrors[countersDir] = err
+		}},
+		{name: "counter read", setup: func(fs *mockClassDirInterface, err error) {
+			fs.existsMap[countersDir] = true
+			fs.dirs[countersDir] = []os.DirEntry{mockDirEntry{name: "port_rcv_data"}}
+			fs.readErrors[counterPath] = err
+		}, wantPath: counterPath},
+		{name: "hardware counters list", setup: func(fs *mockClassDirInterface, err error) {
+			fs.existsMap[hwCountersDir] = true
+			fs.listErrors[hwCountersDir] = err
+		}},
+		{name: "hardware counters exists", setup: func(fs *mockClassDirInterface, err error) {
+			fs.existsError[hwCountersDir] = err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sentinel := errors.New("unexpected filesystem failure")
+			fs := &mockClassDirInterface{
+				files: map[string]string{
+					portDir + "/link_layer": "InfiniBand",
+					portDir + "/state":      "4: ACTIVE",
+					portDir + "/phys_state": "5: LinkUp",
+					portDir + "/rate":       "100 Gb/sec",
+				},
+				dirs:        make(map[string][]os.DirEntry),
+				readErrors:  make(map[string]error),
+				listErrors:  make(map[string]error),
+				existsMap:   make(map[string]bool),
+				existsError: make(map[string]error),
+			}
+			tc.setup(fs, sentinel)
+			port, err := parseInfiniBandPort(fs, "test_device", 1, nil)
+			assert.Nil(t, port)
+			require.ErrorIs(t, err, sentinel)
+			if tc.wantPath != "" {
+				assert.Contains(t, err.Error(), tc.wantPath)
+			}
+		})
+	}
+}
+
 // TestParseInfiniBandCountersEdgeCases tests edge cases in counter parsing
 func TestParseInfiniBandCountersEdgeCases(t *testing.T) {
 	// Test with N/A counter values (should be skipped)
@@ -490,6 +624,60 @@ func TestParseInfiniBandCountersEdgeCases(t *testing.T) {
 	assert.Nil(t, counters.PortRcvErrors)
 	assert.NotNil(t, counters.PortXmitData)
 	assert.Equal(t, uint64(8000), *counters.PortXmitData) // Should be multiplied by 4
+}
+
+func TestInfiniBandCounterInvalidValues(t *testing.T) {
+	const counterPath = "test_port/counters/port_rcv_discards"
+	t.Run("discard counter", func(t *testing.T) {
+		fs := &mockClassDirInterface{
+			dirs:  map[string][]os.DirEntry{"test_port/counters": {mockDirEntry{name: "port_rcv_discards"}}},
+			files: map[string]string{counterPath: "42"},
+		}
+		counters, err := parseInfiniBandCounters(fs, "test_port", nil)
+		require.NoError(t, err)
+		require.NotNil(t, counters.PortRcvDiscards)
+		assert.Equal(t, uint64(42), *counters.PortRcvDiscards)
+
+		fs.files[counterPath] = "invalid"
+		counters, err = parseInfiniBandCounters(fs, "test_port", nil)
+		require.Error(t, err)
+		assert.Nil(t, counters)
+	})
+
+	t.Run("hardware directory skipped", func(t *testing.T) {
+		fs := &mockClassDirInterface{
+			dirs: map[string][]os.DirEntry{"test_port/hw_counters": {
+				mockDirEntry{name: "lifespan", dir: true},
+				mockDirEntry{name: "out_of_buffer"},
+			}},
+			files:      map[string]string{"test_port/hw_counters/out_of_buffer": "7"},
+			readErrors: map[string]error{"test_port/hw_counters/lifespan": errors.New("directory was read")},
+		}
+		counters, err := parseInfiniBandHwCounters(fs, "test_port", nil)
+		require.NoError(t, err)
+		assert.Nil(t, counters.Lifespan)
+		require.NotNil(t, counters.OutOfBuffer)
+		assert.Equal(t, uint64(7), *counters.OutOfBuffer)
+	})
+
+	t.Run("hardware read failure and invalid value", func(t *testing.T) {
+		const path = "test_port/hw_counters/lifespan"
+		sentinel := errors.New("unexpected read failure")
+		fs := &mockClassDirInterface{
+			dirs:       map[string][]os.DirEntry{"test_port/hw_counters": {mockDirEntry{name: "lifespan"}}},
+			readErrors: map[string]error{path: sentinel},
+		}
+		counters, err := parseInfiniBandHwCounters(fs, "test_port", nil)
+		require.ErrorIs(t, err, sentinel)
+		assert.ErrorContains(t, err, path)
+		assert.Nil(t, counters)
+
+		delete(fs.readErrors, path)
+		fs.files = map[string]string{path: "invalid"}
+		counters, err = parseInfiniBandHwCounters(fs, "test_port", nil)
+		require.Error(t, err)
+		assert.Nil(t, counters)
+	})
 }
 
 func TestParseInfiniBandCountersCachesEINVALInIgnoreFiles(t *testing.T) {

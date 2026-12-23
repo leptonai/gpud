@@ -36,6 +36,23 @@ func TestPluginRegistrationFailurePreservesBuiltins(t *testing.T) {
 	require.FileExists(t, path+".invalid")
 }
 
+func TestInitPluginRegistrationFailurePreservesExistingComponent(t *testing.T) {
+	instance := &components.GPUdInstance{RootCtx: context.Background()}
+	s := &Server{gpudInstance: instance, componentsRegistry: components.NewRegistry(instance), initRegistry: components.NewRegistry(instance)}
+	spec := pkgcustomplugins.Spec{PluginName: "init-collision", PluginType: pkgcustomplugins.SpecTypeInit, HealthStatePlugin: &pkgcustomplugins.Plugin{}}
+	existing := &nonClosableComponent{name: spec.ComponentName()}
+	_, err := s.initRegistry.Register(func(*components.GPUdInstance) (components.Component, error) { return existing, nil })
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "plugins.yaml")
+	_, err = pkgcustomplugins.SaveSpecs(path, pkgcustomplugins.Specs{spec})
+	require.NoError(t, err)
+
+	err = s.loadPluginSpecs(path)
+	require.ErrorContains(t, err, "failed to register init plugin "+existing.Name())
+	require.Same(t, existing, s.initRegistry.Get(existing.Name()))
+	require.Len(t, s.initRegistry.All(), 1)
+}
+
 func TestPluginQuarantineFailureStillRemovesPlugins(t *testing.T) {
 	instance := &components.GPUdInstance{RootCtx: context.Background()}
 	s := &Server{componentsRegistry: components.NewRegistry(instance), initRegistry: components.NewRegistry(instance)}
@@ -57,4 +74,9 @@ func TestUnmanagedPluginLoadFailureRemainsAnError(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, content, got)
 	require.NoFileExists(t, path+".invalid")
+}
+
+func TestLoadPluginSpecsInspectionError(t *testing.T) {
+	s := &Server{}
+	require.ErrorContains(t, s.loadPluginSpecs("invalid\x00path"), "failed to inspect plugin specs")
 }

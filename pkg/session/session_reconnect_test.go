@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -310,6 +311,62 @@ func TestSessionConnectionFailureSignals(t *testing.T) {
 	}
 }
 
+func TestStartReaderCanceledRequest(t *testing.T) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("failed to create cookie jar: %v", err)
+	}
+	s := &Session{
+		epControlPlane: "http://127.0.0.1:1",
+		machineID:      "machine-id",
+		token:          "token",
+		closer:         &closeOnce{closer: make(chan any)},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	exit := make(chan reconnectSignal, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.startReader(ctx, exit, jar)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not exit promptly after cancellation")
+	}
+	select {
+	case <-s.closer.Done():
+	default:
+		t.Error("session closer is not closed")
+	}
+	var sig reconnectSignal
+	select {
+	case got, ok := <-exit:
+		if !ok {
+			t.Fatal("exit channel closed without a signal")
+		}
+		sig = got
+	default:
+		t.Fatal("reader exited without sending a signal")
+	}
+	if sig.side != reconnectSideReader {
+		t.Errorf("side = %q, want %q", sig.side, reconnectSideReader)
+	}
+	if !errors.Is(sig.err, context.Canceled) {
+		t.Errorf("error = %v, want context.Canceled", sig.err)
+	}
+	select {
+	case _, ok := <-exit:
+		if ok {
+			t.Error("exit channel contained more than one signal")
+		}
+	default:
+		t.Error("exit channel was not closed")
+	}
+}
+
 func TestStartReaderRetryAfterSignal(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("X-GPUD-Session-Type"); got != "read" {
@@ -558,5 +615,58 @@ func TestCheckServerHealthCapturesRetryAfter(t *testing.T) {
 	}
 	if httpErr.body != `{"message":"slow down"}` {
 		t.Fatalf("body = %q", httpErr.body)
+	}
+}
+
+func TestCheckServerHealthRequestFailures(t *testing.T) {
+	t.Run("malformed endpoint", func(t *testing.T) {
+		s := &Session{epControlPlane: "http://%zz"}
+		err := s.checkServerHealth(context.Background(), nil, "token")
+		var urlErr *url.Error
+		var escapeErr url.EscapeError
+		if !errors.As(err, &urlErr) || !errors.As(err, &escapeErr) {
+			t.Fatalf("error = %v, want URL escape parsing error", err)
+		}
+	})
+
+	t.Run("canceled request", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer server.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		s := &Session{epControlPlane: server.URL}
+		if err := s.checkServerHealth(ctx, nil, "token"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestCheckServerHealthTruncatesErrorBody(t *testing.T) {
+	body := strings.Repeat("a", 500) + strings.Repeat("b", 100)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("failed to create cookie jar: %v", err)
+	}
+	s := &Session{epControlPlane: server.URL, token: "token", nowFunc: time.Now}
+	err = s.checkServerHealth(context.Background(), jar, "")
+	var httpErr *healthCheckHTTPError
+	if !errors.As(err, &httpErr) {
+		t.Fatalf("expected healthCheckHTTPError, got %v", err)
+	}
+	if httpErr.statusCode != http.StatusServiceUnavailable {
+		t.Errorf("statusCode = %d, want %d", httpErr.statusCode, http.StatusServiceUnavailable)
+	}
+	if httpErr.body != body[:500] {
+		t.Errorf("body = %q, want %q", httpErr.body, body[:500])
 	}
 }

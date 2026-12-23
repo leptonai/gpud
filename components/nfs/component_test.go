@@ -19,6 +19,7 @@ import (
 	"github.com/leptonai/gpud/components"
 	"github.com/leptonai/gpud/pkg/disk"
 	"github.com/leptonai/gpud/pkg/eventstore"
+	"github.com/leptonai/gpud/pkg/kmsg"
 	pkgnfschecker "github.com/leptonai/gpud/pkg/nfs-checker"
 	"github.com/leptonai/gpud/pkg/sqlite"
 )
@@ -1945,4 +1946,91 @@ func TestEventsWithBucket(t *testing.T) {
 	events, err := c.Events(context.Background(), now.Add(-2*time.Hour))
 	require.NoError(t, err)
 	assert.Len(t, events, 2)
+}
+
+func TestNewComponentConfiguredFindmnt(t *testing.T) {
+	tests := []struct {
+		name, output, device, fsType string
+		wantErr                      bool
+	}{
+		{name: "exact target", output: `{"filesystems":[{"target":"/mnt/nfs","source":"server:/export","fstype":"nfs4","size":"100","used":"25","avail":"75","use%":"25%"}]}`, device: "server:/export", fsType: "nfs4"},
+		{name: "empty filesystems", output: `{"filesystems":[]}`},
+		{name: "malformed JSON", output: `{invalid`, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script := filepath.Join(t.TempDir(), "findmnt")
+			require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' '"+tt.output+"'\n"), 0o755))
+			comp, err := newComponent(&components.GPUdInstance{
+				RootCtx: context.Background(), FindmntCommands: script,
+			}, "darwin", os.Geteuid(), nil)
+			require.NoError(t, err)
+			defer func() { _ = comp.Close() }()
+
+			device, fsType, err := comp.(*component).findMntTargetDevice("/mnt/nfs")
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.device, device)
+			assert.Equal(t, tt.fsType, fsType)
+		})
+	}
+}
+
+type nfsConstructorStore struct {
+	bucket eventstore.Bucket
+	err    error
+	name   string
+}
+
+func (s *nfsConstructorStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.name = name
+	return s.bucket, s.err
+}
+
+type nfsCloseTrackingBucket struct {
+	*nfsMockEventBucket
+	closed bool
+}
+
+func (b *nfsCloseTrackingBucket) Close() { b.closed = true }
+
+func TestNewComponentBucketFailure(t *testing.T) {
+	wantErr := errors.New("bucket unavailable")
+	store := &nfsConstructorStore{err: wantErr}
+	called := false
+	comp, err := newComponent(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store}, "linux", 0,
+		func(context.Context, kmsg.MatchFunc, eventstore.Bucket, ...kmsg.OpOption) (*kmsg.Syncer, error) {
+			called = true
+			return nil, nil
+		})
+
+	assert.Nil(t, comp)
+	assert.Same(t, wantErr, err)
+	assert.Equal(t, Name, store.name)
+	assert.False(t, called)
+}
+
+func TestNewComponentSyncerFailureCleanup(t *testing.T) {
+	wantErr := errors.New("syncer unavailable")
+	bucket := &nfsCloseTrackingBucket{nfsMockEventBucket: &nfsMockEventBucket{}}
+	store := &nfsConstructorStore{bucket: bucket}
+	var factoryCtx context.Context
+	var factoryBucket eventstore.Bucket
+	comp, err := newComponent(&components.GPUdInstance{RootCtx: context.Background(), EventStore: store}, "linux", 0,
+		func(ctx context.Context, _ kmsg.MatchFunc, gotBucket eventstore.Bucket, _ ...kmsg.OpOption) (*kmsg.Syncer, error) {
+			factoryCtx = ctx
+			factoryBucket = gotBucket
+			return nil, wantErr
+		})
+
+	assert.Nil(t, comp)
+	assert.Same(t, wantErr, err)
+	assert.Equal(t, Name, store.name)
+	assert.Same(t, bucket, factoryBucket)
+	assert.True(t, bucket.closed)
+	require.NotNil(t, factoryCtx)
+	assert.ErrorIs(t, factoryCtx.Err(), context.Canceled)
 }
