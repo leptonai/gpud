@@ -3,6 +3,7 @@ package nvlink
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1692,4 +1693,49 @@ func TestCheck_A100SXM4_8GPU_UnsupportedNVLinkButP2POK(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, cr.health,
 		"should NOT be unhealthy when P2P probes confirm NVLink is working")
 	assert.Equal(t, "all 8 GPU(s) were checked, no nvlink issue found", cr.reason)
+}
+
+func TestStates_EventWithUnhealthyCheck(t *testing.T) {
+	c := &component{
+		currState: apiv1.HealthState{
+			Name:   "event state",
+			Health: apiv1.HealthStateTypeUnhealthy,
+			Reason: "event reason",
+		},
+		lastCheckResult: &checkResult{
+			health: apiv1.HealthStateTypeUnhealthy,
+			reason: "check reason",
+		},
+	}
+
+	states := c.LastHealthStates()
+	require.Len(t, states, 1)
+	assert.Equal(t, "event state", states[0].Name)
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, states[0].Health)
+	assert.Contains(t, states[0].Reason, "event reason")
+	assert.Contains(t, states[0].Reason, "check reason")
+}
+
+func TestData_StringPeerAvailability(t *testing.T) {
+	result := &checkResult{
+		NVLinks: []NVLink{
+			{UUID: "gpu-first"},
+			{UUID: "gpu-second"},
+		},
+		PeerNVLinkProbePairCount: 1,
+		PeerNVLinkOKGPUUUIDs:     []string{"gpu-first"},
+	}
+
+	rendered := result.String()
+	assert.Contains(t, rendered, "NVLINK P2P OK")
+	rows := make(map[string]string)
+	for _, line := range strings.Split(rendered, "\n") {
+		for _, uuid := range []string{"gpu-first", "gpu-second"} {
+			if strings.Contains(line, uuid) {
+				columns := strings.Split(strings.Trim(line, "| "), "|")
+				rows[uuid] = strings.TrimSpace(columns[len(columns)-1])
+			}
+		}
+	}
+	assert.Equal(t, map[string]string{"gpu-first": "true", "gpu-second": "false"}, rows)
 }

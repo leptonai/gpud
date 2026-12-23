@@ -831,3 +831,11 @@ func TestCheckServiceActiveWithCommand(t *testing.T) {
 	require.NoError(t, err, "non-zero exit should not be an error")
 	assert.False(t, active, "expected active=false for exit-non-zero command")
 }
+
+func TestCheckServiceActiveWithCommandShellMissing(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	active, err := CheckServiceActiveWithCommand(context.Background(), "true")
+	assert.False(t, active)
+	require.ErrorContains(t, err, "failed to run containerd service-active command")
+}

@@ -790,3 +790,28 @@ func TestNVSentinelSXidInsertFailureDoesNotCover(t *testing.T) {
 		return ev.CheckName == "SysLogsSXIDError"
 	}))
 }
+
+type predicateSXidSource struct {
+	nvsentinel.Source
+	event  nvsentinel.HealthEvent
+	called bool
+}
+
+func (s *predicateSXidSource) Covers(_ time.Duration, match func(nvsentinel.HealthEvent) bool) bool {
+	s.called = true
+	return match(s.event)
+}
+
+func TestNVSentinelSXidCoversRejectsHealthyEvent(t *testing.T) {
+	ev := newNVSentinelSXidEvent("12028")
+	src := &predicateSXidSource{event: ev}
+	c := &component{nvsSource: src}
+	sxidErr := &Error{SXid: 12028, DeviceUUID: "PCI:0000:05:00.0"}
+
+	// Confirm the event otherwise matches the native incident.
+	require.True(t, c.nvsentinelCoversSXid(sxidErr))
+	src.event.IsHealthy = true
+	src.called = false
+	assert.False(t, c.nvsentinelCoversSXid(sxidErr))
+	assert.True(t, src.called, "the source must pass the healthy event to the predicate")
+}

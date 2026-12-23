@@ -150,6 +150,34 @@ func TestBlockedNVMLCheckBecomesUnhealthyWithoutReplacement(t *testing.T) {
 	assert.Equal(t, apiv1.HealthStateTypeHealthy, c.LastHealthStates()[0].Health)
 }
 
+func TestRecordRackLinkEventPreservesExistingFailure(t *testing.T) {
+	result := &checkResult{health: apiv1.HealthStateTypeUnhealthy, reason: "prior failure"}
+
+	result.recordRackLinkEvent(true)
+
+	assert.Equal(t, apiv1.HealthStateTypeUnhealthy, result.health)
+	assert.Equal(t, postRxDetectFailureMessage+"; prior failure", result.reason)
+	assert.True(t, result.ExternalFabric)
+	assert.NotNil(t, result.suggestedActions)
+}
+
+func TestFinishCheckErrorInvalidatesEvaluation(t *testing.T) {
+	now := time.Date(2026, 7, 15, 3, 0, 0, 0, time.UTC)
+	sentinel := errors.New("collection failed")
+	result := &checkResult{ts: now.Add(-time.Minute), Evaluation: apiv1.Evaluated(), err: sentinel}
+	c := &component{getTimeNowFunc: func() time.Time { return now }}
+	c.beginCheck(result)
+	require.Contains(t, c.checksInFlight, result)
+
+	c.finishCheck(result)
+
+	assert.Equal(t, apiv1.NotEvaluated(apiv1.NotEvaluatedCollection), result.Evaluation)
+	assert.ErrorIs(t, result.err, sentinel)
+	assert.Same(t, result, c.lastCheckResult)
+	assert.Equal(t, now, c.lastCheckCompletedAt)
+	assert.NotContains(t, c.checksInFlight, result)
+}
+
 func TestWatchdogTracksOnlyCurrentlyRunningChecks(t *testing.T) {
 	now := time.Date(2026, 7, 15, 3, 0, 0, 0, time.UTC)
 	c := &component{getTimeNowFunc: func() time.Time { return now }}
@@ -289,6 +317,27 @@ func TestCheckHandlesOneShotKmsgReadResult(t *testing.T) {
 			assert.Equal(t, tt.wantString, result.String())
 		})
 	}
+}
+
+func TestCheckPartialKmsgReadWithoutMatchingEvent(t *testing.T) {
+	readErr := errors.New("partial kmsg read")
+	getNVLinkCalled := false
+	c := mustComponent(t, MockNVLinkComponent(
+		context.Background(),
+		func() map[string]device.Device { return map[string]device.Device{"gpu-0": nil} },
+		func(_ string, _ device.Device) (NVLink, error) {
+			getNVLinkCalled = true
+			return NVLink{}, nil
+		},
+	))
+	c.readAllKmsg = func(context.Context) ([]kmsg.Message, error) {
+		return []kmsg.Message{{Message: "unrelated kernel message"}}, readErr
+	}
+
+	result := c.Check()
+	assert.Equal(t, "matched 0 kmsg(s)", result.String())
+	assert.Contains(t, result.HealthStates()[0].Error, readErr.Error())
+	assert.False(t, getNVLinkCalled, "partial read should short-circuit NVML probing")
 }
 
 type memoryEventBucket struct {

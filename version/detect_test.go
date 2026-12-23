@@ -1,6 +1,7 @@
 package version
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -52,6 +53,28 @@ func Test_versionToTrack(t *testing.T) {
 				t.Errorf("versionToTrack() got = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func Test_versionToTrackMalformedMinor(t *testing.T) {
+	for _, v := range []string{"v0.1", "v0.beta.1"} {
+		t.Run(v, func(t *testing.T) {
+			got, err := versionToTrack(v)
+			if got != "" || err == nil || err.Error() != fmt.Sprintf("malformed version %q", v) {
+				t.Errorf("versionToTrack(%q) = %q, %v; want empty track and malformed-version error", v, got, err)
+			}
+		})
+	}
+}
+
+func Test_DetectLatestVersionMalformedBuildVersion(t *testing.T) {
+	previous := Version
+	t.Cleanup(func() { Version = previous })
+	Version = "v0.beta.1"
+
+	got, err := DetectLatestVersion()
+	if got != "" || err == nil || err.Error() != fmt.Sprintf("malformed version %q", Version) {
+		t.Errorf("DetectLatestVersion() = %q, %v; want empty version and malformed-version error", got, err)
 	}
 }
 

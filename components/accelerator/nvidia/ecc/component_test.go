@@ -1007,3 +1007,45 @@ func TestCheck_GPURequiresResetSuggestedActions(t *testing.T) {
 		assert.Contains(t, states[0].SuggestedActions.RepairActions, apiv1.RepairActionTypeRebootSystem)
 	})
 }
+
+func TestCheck_UnsupportedReadings(t *testing.T) {
+	for _, tt := range []struct {
+		name            string
+		modeSupported   bool
+		errorsSupported bool
+	}{
+		{name: "mode", modeSupported: false, errorsSupported: true},
+		{name: "errors", modeSupported: true, errorsSupported: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			uuid := "gpu-unsupported-" + tt.name
+			dev := testutil.NewMockDevice(&mock.Device{}, "test-arch", "test-brand", "test-cuda", "test-pci")
+			modeCalls, errorCalls := 0, 0
+			c := MockECCComponent(t.Context(),
+				func() map[string]device.Device { return map[string]device.Device{uuid: dev} },
+				func(gotUUID string, gotDev device.Device) (ECCMode, error) {
+					modeCalls++
+					assert.Equal(t, uuid, gotUUID)
+					assert.Equal(t, dev, gotDev)
+					return ECCMode{UUID: uuid, EnabledCurrent: true, Supported: tt.modeSupported}, nil
+				},
+				func(gotUUID string, gotDev device.Device, enabled bool) (ECCErrors, error) {
+					errorCalls++
+					assert.Equal(t, uuid, gotUUID)
+					assert.Equal(t, dev, gotDev)
+					assert.True(t, enabled)
+					return ECCErrors{UUID: uuid, Supported: tt.errorsSupported}, nil
+				},
+			)
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+			result, ok := c.Check().(*checkResult)
+			require.True(t, ok)
+			require.NotNil(t, result.Evaluated)
+			assert.False(t, *result.Evaluated)
+			assert.Equal(t, apiv1.NotEvaluatedUnsupported, result.NotEvaluatedReason)
+			assert.NoError(t, result.err)
+			assert.Equal(t, 1, modeCalls)
+			assert.Equal(t, 1, errorCalls)
+		})
+	}
+}

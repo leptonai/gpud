@@ -2,6 +2,7 @@ package xid
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -20,6 +21,65 @@ import (
 )
 
 type unreadableRecoveryHistory struct{ eventstore.Bucket }
+
+type replayHistoryStub struct {
+	eventstore.Bucket
+	events eventstore.Events
+	calls  int
+}
+
+func (b *replayHistoryStub) Get(context.Context, time.Time) (eventstore.Events, error) {
+	b.calls++
+	return b.events, nil
+}
+
+func TestCollectorReplayNewRecordSkipsHistory(t *testing.T) {
+	started := time.Unix(1700000000, 0)
+	replay := collectorReplay{started: started}
+	bucket := &replayHistoryStub{}
+	message := rawkmsg.Message{Timestamp: metav1.NewTime(started.Add(collectorClockTolerance + time.Nanosecond))}
+
+	seen, err := replay.contains(t.Context(), bucket, message)
+	require.NoError(t, err)
+	assert.False(t, seen)
+	assert.Zero(t, bucket.calls)
+	assert.Nil(t, replay.records)
+}
+
+func TestCollectorReplayRejectsInvalidHistory(t *testing.T) {
+	started := time.Unix(1700000000, 0).UTC()
+	event := recoveryEvent(t, "0000:01:00", "0x2 (OS Reboot)")
+	var detail xidErrorEventDetail
+	require.NoError(t, json.Unmarshal([]byte(event.ExtraInfo[EventKeyErrorXidData]), &detail))
+	require.Equal(t, 154, int(detail.Xid))
+	require.NotNil(t, detail.RecoveryAction)
+	line := detail.RecoveryAction.Raw
+
+	detail.Xid = 153
+	otherXID, err := json.Marshal(detail)
+	require.NoError(t, err)
+	detail.Xid = 154
+	detail.RecoveryAction = nil
+	missingAction, err := json.Marshal(detail)
+	require.NoError(t, err)
+
+	bucket := &replayHistoryStub{}
+	for _, data := range []string{"{invalid", string(otherXID), string(missingAction)} {
+		bucket.events = append(bucket.events, eventstore.Event{ExtraInfo: map[string]string{
+			eventKeyKmsgSequence: "7", EventKeyErrorXidData: data,
+			eventKeyRecoveryTimestamp: started.Format(time.RFC3339Nano),
+		}})
+	}
+	replay := collectorReplay{started: started}
+	seen, err := replay.contains(t.Context(), bucket, rawkmsg.Message{
+		SequenceNumber: 7, Timestamp: metav1.NewTime(started), Message: line, BootID: "boot",
+	})
+	require.NoError(t, err)
+	assert.False(t, seen)
+	assert.Equal(t, 1, bucket.calls)
+	assert.NotNil(t, replay.records)
+	assert.Empty(t, replay.records)
+}
 
 func (unreadableRecoveryHistory) Get(context.Context, time.Time) (eventstore.Events, error) {
 	return nil, errors.New("history unavailable")

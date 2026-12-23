@@ -2,12 +2,15 @@ package nvsentinel
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -522,4 +525,34 @@ func TestNewListenError(t *testing.T) {
 	_, err := New(socketPath)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to listen on nvsentinel socket")
+}
+
+func TestNewChmodFailureClosesListener(t *testing.T) {
+	socketPath := shortSocketPath(t)
+	want := errors.New("chmod failed")
+
+	mockey.PatchConvey("chmod failure closes the socket listener", t, func() {
+		mockey.Mock(os.Chmod).To(func(path string, mode os.FileMode) error {
+			assert.Equal(t, socketPath, path)
+			assert.Equal(t, os.FileMode(0o660), mode)
+			return want
+		}).Build()
+
+		src, err := New(socketPath)
+		assert.Nil(t, src)
+		require.ErrorIs(t, err, want)
+		assert.Contains(t, err.Error(), "failed to set nvsentinel socket permissions")
+
+		conn, dialErr := net.Dial("unix", socketPath)
+		if conn != nil {
+			_ = conn.Close()
+		}
+		require.Error(t, dialErr, "listener should be closed")
+		if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		lis, err := net.Listen("unix", socketPath)
+		require.NoError(t, err)
+		require.NoError(t, lis.Close())
+	})
 }

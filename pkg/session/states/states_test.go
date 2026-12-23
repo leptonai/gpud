@@ -34,6 +34,39 @@ func TestCreateTable(t *testing.T) {
 	}
 }
 
+func TestStateOperationsMissingTable(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("Insert", func(t *testing.T) {
+		dbRW, _, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+
+		if err := Insert(ctx, dbRW, 1, true, "message"); err == nil {
+			t.Fatal("expected an error when inserting into a missing table")
+		}
+	})
+
+	t.Run("ReadLast", func(t *testing.T) {
+		_, dbRO, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+
+		state, err := ReadLast(ctx, dbRO)
+		if err == nil || state != nil {
+			t.Fatalf("expected nil state and an error, got state %v, error %v", state, err)
+		}
+	})
+
+	t.Run("HasAnyFailures", func(t *testing.T) {
+		_, dbRO, cleanup := sqlite.OpenTestDB(t)
+		defer cleanup()
+
+		hasFailures, err := HasAnyFailures(ctx, dbRO)
+		if err == nil || hasFailures {
+			t.Fatalf("expected false and an error, got %v, error %v", hasFailures, err)
+		}
+	})
+}
+
 func TestInsert(t *testing.T) {
 	ctx := context.Background()
 

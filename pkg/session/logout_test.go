@@ -62,3 +62,21 @@ func TestProcessLogout(t *testing.T) {
 		assert.Empty(t, value)
 	})
 }
+
+func TestProcessLogoutMetadataPurgeError(t *testing.T) {
+	mockey.PatchConvey("logout does not stop when metadata purge fails", t, func() {
+		ctx := context.Background()
+		stopCalls := 0
+		mockey.Mock(pkghost.Stop).To(func(context.Context, ...pkghost.OpOption) error {
+			stopCalls++
+			return nil
+		}).Build()
+
+		s := &Session{ctx: ctx, dataDir: t.TempDir()}
+		response := &Response{}
+		s.processLogout(ctx, response)
+
+		assert.Contains(t, response.Error, "no such table: gpud_metadata")
+		assert.Zero(t, stopCalls)
+	})
+}

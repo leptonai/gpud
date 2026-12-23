@@ -292,3 +292,17 @@ func TestResolveDataDir(t *testing.T) {
 		assert.True(t, info.IsDir())
 	})
 }
+
+func TestInvalidCustomDataDir(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(parent, []byte("data"), 0600))
+	customDir := filepath.Join(parent, "data")
+
+	dir, err := ResolveDataDir(customDir)
+	require.Error(t, err)
+	assert.Empty(t, dir)
+
+	cfg, err := DefaultConfig(context.Background(), WithDataDir(customDir))
+	require.Error(t, err)
+	assert.Nil(t, cfg)
+}

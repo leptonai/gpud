@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -405,4 +406,23 @@ func (cr *mockCheckResult) HealthStates() apiv1.HealthStates {
 			Reason:    cr.reason,
 		},
 	}
+}
+
+func TestSpecsExecuteInOrderInitializerError(t *testing.T) {
+	sentinel := errors.New("initializer failed")
+	instance := &components.GPUdInstance{RootCtx: context.Background()}
+	called := 0
+	patch := mockey.Mock((*Spec).NewInitFunc).To(func(*Spec) components.InitFunc {
+		return func(got *components.GPUdInstance) (components.Component, error) {
+			called++
+			assert.Same(t, instance, got)
+			return nil, sentinel
+		}
+	}).Build()
+	defer patch.UnPatch()
+
+	results, err := (Specs{{PluginName: "failing"}, {PluginName: "not-reached"}}).ExecuteInOrder(instance, false)
+	assert.Nil(t, results)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, 1, called)
 }

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -989,4 +991,30 @@ func TestReadLoginStateAfterRotation(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, active)
 	require.Equal(t, current, latest)
+}
+
+func TestWithStoredLoginCopiesCredentials(t *testing.T) {
+	creds := pkgmetadata.SessionCredentials{Endpoint: "control.example", Token: "original-token", MachineID: "machine-123", MachineProof: "proof-456", LoginID: "login-789"}
+	want := creds
+	option := WithStoredLogin(creds)
+	creds.MachineID = "changed-machine"
+	creds.MachineProof = "changed-proof"
+	op := &Op{}
+	option(op)
+
+	assert.NotEqual(t, creds.MachineID, op.machineID)
+	assert.NotEqual(t, creds.MachineProof, op.machineProof)
+	assert.Equal(t, want.MachineID, op.machineID)
+	assert.Equal(t, want.MachineProof, op.machineProof)
+	require.NotNil(t, op.storedLogin)
+	assert.Equal(t, want, *op.storedLogin)
+}
+
+func TestNewSessionInvalidDataDirectory(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(filePath, nil, 0600))
+
+	s, err := NewSession(context.Background(), "", "", "", WithDataDir(filepath.Join(filePath, "child")), WithComponentsRegistry(components.NewRegistry(nil)))
+	require.Error(t, err)
+	assert.Nil(t, s)
 }

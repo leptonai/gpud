@@ -2,6 +2,7 @@ package hwslowdown
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -1701,4 +1702,30 @@ func TestFailureInjectionFromGPUdInstance(t *testing.T) {
 			assert.NoError(t, err)
 		})
 	}
+}
+
+type failingBucketStore struct {
+	names []string
+	err   error
+}
+
+func (s *failingBucketStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.names = append(s.names, name)
+	return nil, s.err
+}
+
+func TestNewEventBucketOpenFailure(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("bucket open failed")
+	store := &failingBucketStore{err: sentinel}
+	comp, err := New(&components.GPUdInstance{
+		RootCtx:      context.Background(),
+		NVMLInstance: nil,
+		EventStore:   store,
+	})
+
+	assert.Nil(t, comp)
+	assert.ErrorIs(t, err, sentinel)
+	assert.Equal(t, []string{Name}, store.names)
 }

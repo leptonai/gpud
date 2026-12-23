@@ -175,3 +175,13 @@ func TestGB300DefaultRequiresInfiniBandIntent(t *testing.T) {
 		require.Equal(t, tc.rate, got.AtLeastRate)
 	}
 }
+
+func TestH100EnabledUsesDefaultPortStates(t *testing.T) {
+	yes := true
+	got := resolveExpectedPortStates("NVIDIA H100", types.ExpectedPortStates{Enabled: &yes})
+
+	require.NotNil(t, got.Enabled)
+	assert.True(t, *got.Enabled)
+	assert.Equal(t, 8, got.AtLeastPorts)
+	assert.Equal(t, 400, got.AtLeastRate)
+}

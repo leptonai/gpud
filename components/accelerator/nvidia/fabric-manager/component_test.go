@@ -1658,3 +1658,41 @@ func TestFabricManagerProcessRunning(t *testing.T) {
 	// nonexistent proc root: not running, no error propagation
 	assert.False(t, processRunning(filepath.Join(tmp, "does-not-exist"), "nv-fabricmanager"))
 }
+
+type failingEventStore struct {
+	name string
+	err  error
+}
+
+func (s *failingEventStore) Bucket(name string, _ ...eventstore.OpOption) (eventstore.Bucket, error) {
+	s.name = name
+	return nil, s.err
+}
+
+func TestNewEventBucketFailure(t *testing.T) {
+	t.Parallel()
+
+	store := &failingEventStore{err: assert.AnError}
+	comp, err := New(&components.GPUdInstance{
+		RootCtx:    context.Background(),
+		EventStore: store,
+	})
+	assert.Nil(t, comp)
+	assert.ErrorIs(t, err, store.err)
+	assert.Equal(t, Name, store.name)
+}
+
+func TestNewRegistrationOpenFailure(t *testing.T) {
+	t.Parallel()
+
+	dbRW, _, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, dbRW.Close())
+
+	comp, err := New(&components.GPUdInstance{
+		RootCtx: context.Background(),
+		DBRW:    dbRW,
+	})
+	assert.Nil(t, comp)
+	assert.Error(t, err)
+}

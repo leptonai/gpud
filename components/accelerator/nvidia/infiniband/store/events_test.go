@@ -1209,3 +1209,56 @@ func TestEventsWithZeroTime(t *testing.T) {
 		assert.True(t, events[i-1].Time.Before(events[i].Time) || events[i-1].Time.Equal(events[i].Time))
 	}
 }
+
+func TestLastEventsRespectsTombstone(t *testing.T) {
+	ctx := context.Background()
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+
+	store := &ibPortsStore{
+		rootCtx:         ctx,
+		historyTable:    "test_events_tombstone_history",
+		metadataTable:   "test_events_tombstone_metadata",
+		dbRW:            dbRW,
+		dbRO:            dbRO,
+		getTimeNow:      func() time.Time { return time.Now().UTC() },
+		allDeviceValues: make(map[string]any),
+		allPortValues:   make(map[uint]any),
+	}
+	require.NoError(t, createHistoryTable(ctx, dbRW, store.historyTable))
+	require.NoError(t, createMetadataTable(ctx, dbRW, store.metadataTable))
+
+	tombstone := time.Unix(1700000000, 0).UTC()
+	insertTestDataWithEvent(ctx, t, dbRW, store.historyTable, tombstone.Add(-time.Second), "mlx5_0", 1, "active", "linkup", 400, 0, "old_event", "old_reason")
+	insertTestDataWithEvent(ctx, t, dbRW, store.historyTable, tombstone.Add(time.Second), "mlx5_0", 2, "active", "linkup", 400, 0, "new_event", "new_reason")
+	populateStoreDevicePortMaps(store, []string{"mlx5_0"}, []uint{1, 2})
+	require.NoError(t, store.Tombstone(tombstone))
+
+	events, err := store.LastEvents(tombstone.Add(-time.Hour))
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.Equal(t, tombstone.Add(time.Second), events[0].Time)
+	assert.Equal(t, "mlx5_0", events[0].Port.Device)
+	assert.Equal(t, uint(2), events[0].Port.Port)
+	assert.Equal(t, "new_event", events[0].EventType)
+	assert.Equal(t, "new_reason", events[0].EventReason)
+}
+
+func TestLastEventsQueryMissingHistoryTable(t *testing.T) {
+	dbRW, dbRO, cleanup := sqlite.OpenTestDB(t)
+	defer cleanup()
+	require.NoError(t, createMetadataTable(context.Background(), dbRW, "test_last_events_metadata"))
+
+	store := &ibPortsStore{
+		rootCtx:      context.Background(),
+		historyTable: "test_last_events_missing_history_table",
+		dbRO:         dbRO,
+		getTimeNow:   func() time.Time { return time.Now().UTC() },
+	}
+
+	events, err := store.lastEvents("mlx5_0", 1, time.Time{})
+	require.Error(t, err)
+	assert.Nil(t, events)
+	assert.Contains(t, err.Error(), "no such table")
+	assert.Contains(t, err.Error(), store.historyTable)
+}

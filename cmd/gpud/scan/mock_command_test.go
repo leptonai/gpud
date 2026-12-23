@@ -1,6 +1,7 @@
 package scan
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli"
 
+	"github.com/leptonai/gpud/cmd/gpud/common"
 	componentssxid "github.com/leptonai/gpud/components/accelerator/nvidia/sxid"
 	componentsxid "github.com/leptonai/gpud/components/accelerator/nvidia/xid"
 	pkgscan "github.com/leptonai/gpud/pkg/scan"
@@ -478,4 +480,48 @@ func TestCreateCommand_UsesEventsRetentionForLookback(t *testing.T) {
 		assert.Equal(t, eventsRetentionPeriod, componentsxid.GetLookbackPeriod())
 		assert.Equal(t, eventsRetentionPeriod, componentssxid.GetLookbackPeriod())
 	})
+}
+
+func TestOnUsageError_OutputFormat(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		json bool
+	}{
+		{"equals", []string{"--bad", "--output-format=json"}, true},
+		{"separate", []string{"--bad", "--output-format", "json"}, true},
+		{"preceding value flag", []string{"--config", "file", "--bad", "--output-format", "json"}, true},
+		{"format-like flag value", []string{"--config", "--output-format=json", "--bad"}, false},
+		{"plain", []string{"--bad", "--output-format", "plain"}, false},
+		{"after separator", []string{"--bad", "--", "--output-format=json"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var output bytes.Buffer
+			app := cli.NewApp()
+			app.Writer = &output
+			command := cli.Command{Name: "scan", Flags: []cli.Flag{
+				cli.StringFlag{Name: "output-format"},
+				cli.StringFlag{Name: "config, c"},
+			}}
+			app.Commands = []cli.Command{command}
+			parentSet := flag.NewFlagSet("parent", flag.ContinueOnError)
+			require.NoError(t, parentSet.Parse(append([]string{"scan"}, tt.args...)))
+			parent := cli.NewContext(app, parentSet, nil)
+			ctx := cli.NewContext(app, flag.NewFlagSet("scan", flag.ContinueOnError), parent)
+			ctx.Command = command
+			sentinel := errors.New("invalid flag")
+			err := OnUsageError(ctx, sentinel, false)
+			if tt.json {
+				jsonErr, ok := common.AsJSONCommandError(err)
+				require.True(t, ok)
+				assert.Equal(t, ErrorCode, jsonErr.Code())
+				assert.Equal(t, sentinel.Error(), jsonErr.Error())
+				assert.Empty(t, output.String())
+			} else {
+				assert.Same(t, sentinel, err)
+				assert.Contains(t, output.String(), "Incorrect Usage: invalid flag")
+			}
+		})
+	}
 }

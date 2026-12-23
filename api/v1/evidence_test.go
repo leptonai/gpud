@@ -32,3 +32,35 @@ func TestPlatformZeroCoordinatesRemainPresent(t *testing.T) {
 	require.Contains(t, string(b), `"moduleId":0`)
 	require.NotContains(t, string(b), `"trayIndex"`)
 }
+
+func TestAffectedGPUsEmptyIdentifiers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ids  []string
+		info map[string]string
+	}{
+		{name: "no arguments with nil metadata"},
+		{name: "empty identifiers with existing metadata", ids: []string{"", ""}, info: map[string]string{"gpu_uuids": `["GPU-existing"]`, "data": "retained"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := HealthState{Reason: "existing reason", ExtraInfo: tc.info}
+			s.SetAffectedGPUs(tc.ids...)
+			require.Equal(t, "existing reason", s.Reason)
+			if tc.info == nil {
+				require.Nil(t, s.ExtraInfo)
+			} else {
+				require.Equal(t, map[string]string{"gpu_uuids": `["GPU-existing"]`, "data": "retained"}, s.ExtraInfo)
+			}
+		})
+	}
+}
+
+func TestAffectedGPUsInitializesExtraInfo(t *testing.T) {
+	s := HealthState{Reason: "fault on GPU-b"}
+	ids := []string{"GPU-b", "GPU-a", "GPU-a", ""}
+	s.SetAffectedGPUs(ids...)
+	require.Equal(t, []string{"GPU-b", "GPU-a", "GPU-a", ""}, ids)
+	require.NotNil(t, s.ExtraInfo)
+	require.JSONEq(t, `["GPU-a","GPU-b"]`, s.ExtraInfo["gpu_uuids"])
+	require.Equal(t, "fault on GPU-b (GPUs: GPU-a)", s.Reason)
+}

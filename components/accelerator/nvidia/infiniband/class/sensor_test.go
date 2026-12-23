@@ -408,3 +408,73 @@ func TestUnsupportedPortSignal(t *testing.T) {
 		require.Equal(t, Port{}, port)
 	}
 }
+
+func TestDevicesFromObservationsRejectsStateWithoutPort(t *testing.T) {
+	signal := ibsignals.State.ID()
+	reading := &observation.Observation{
+		SignalId: signal,
+		Target:   observation.InfiniBandDeviceTarget("mlx5_0"),
+		Outcome:  &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_UintValue{UintValue: 4}}},
+	}
+	devices, err := devicesFromObservations(&observation.ObservationBatch{Observations: []*observation.Observation{reading}})
+	require.ErrorContains(t, err, signal)
+	require.ErrorContains(t, err, "has no port target")
+	require.Nil(t, devices)
+}
+
+func TestDevicesFromObservationsRejectsTextState(t *testing.T) {
+	port := observation.InfiniBandPortTarget("mlx5_0", 1)
+	signal := ibsignals.State.ID()
+	batch := &observation.ObservationBatch{Observations: []*observation.Observation{
+		{SignalId: signal, Target: port, Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_UintValue{UintValue: 4}}}},
+		{SignalId: signal, Target: port, Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_StringValue{StringValue: "ACTIVE"}}}},
+	}}
+	devices, err := devicesFromObservations(batch)
+	require.ErrorContains(t, err, signal)
+	require.ErrorContains(t, err, "requires an integer")
+	require.Nil(t, devices)
+}
+
+func TestPortCounterSignalMappings(t *testing.T) {
+	const value uint64 = 42
+	for _, tc := range []struct {
+		name   string
+		signal string
+		set    func(*Port)
+	}{
+		{"port receive discards", ibsignals.PortRcvDiscards.ID(), func(p *Port) { p.Counters.PortRcvDiscards = new(value) }},
+		{"hardware NP CNP sent", ibsignals.HardwareNpCnpSent.ID(), func(p *Port) { p.HWCounters.NpCnpSent = new(value) }},
+		{"hardware NP ECN marked RoCE packets", ibsignals.HardwareNpEcnMarkedRocePackets.ID(), func(p *Port) { p.HWCounters.NpEcnMarkedRocePackets = new(value) }},
+		{"hardware RP CNP handled", ibsignals.HardwareRpCnpHandled.ID(), func(p *Port) { p.HWCounters.RpCnpHandled = new(value) }},
+		{"hardware RP CNP ignored", ibsignals.HardwareRpCnpIgnored.ID(), func(p *Port) { p.HWCounters.RpCnpIgnored = new(value) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var port, want Port
+			tc.set(&want)
+			reading := &observation.Observation{SignalId: tc.signal, Outcome: &observation.Observation_Value{Value: &observation.Value{Kind: &observation.Value_UintValue{UintValue: value}}}}
+			require.NoError(t, setPortValue(&port, reading))
+			require.Equal(t, want, port)
+		})
+	}
+}
+
+func TestPortRejectsInvalidStateAndRate(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signal string
+		value  *observation.Value
+		error  string
+	}{
+		{"negative state", ibsignals.State.ID(), &observation.Value{Kind: &observation.Value_IntValue{IntValue: -1}}, "negative InfiniBand value"},
+		{"non-integer rate", ibsignals.Rate.ID(), &observation.Value{Kind: &observation.Value_StringValue{StringValue: "400"}}, "requires an integer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			port := Port{StateID: 4, Rate: 400}
+			original := port
+			reading := &observation.Observation{SignalId: tc.signal, Outcome: &observation.Observation_Value{Value: tc.value}}
+			err := setPortValue(&port, reading)
+			require.ErrorContains(t, err, tc.error)
+			require.Equal(t, original, port)
+		})
+	}
+}

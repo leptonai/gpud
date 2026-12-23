@@ -291,3 +291,35 @@ func captureStdout(t *testing.T, fn func()) string {
 	require.NoError(t, r.Close())
 	return out
 }
+
+func TestCommand_ReturnsErrorWhenReadOnlyOpenFails(t *testing.T) {
+	mockey.PatchConvey("read-only open fails", t, func() {
+		mockey.Mock(systemd.SystemctlExists).To(func() bool { return false }).Build()
+		mockey.Mock(netutil.IsPortOpen).To(func(int) bool { return false }).Build()
+		mockey.Mock(gpudcommon.StateFileFromContext).To(func(*cli.Context) (string, error) { return "test.state", nil }).Build()
+
+		dbRW, err := sql.Open("sqlite3", ":memory:")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = dbRW.Close() })
+		sentinel := errors.New("read-only open failed")
+		openCount := 0
+		mockey.Mock(sqlite.Open).To(func(string, ...sqlite.OpOption) (*sql.DB, error) {
+			openCount++
+			if openCount == 1 {
+				return dbRW, nil
+			}
+			return nil, sentinel
+		}).Build()
+		compactCalls := 0
+		mockey.Mock(sqlite.Compact).To(func(context.Context, *sql.DB) error {
+			compactCalls++
+			return nil
+		}).Build()
+
+		err = Command(newCLIContext(t, []string{"--log-level", "info"}))
+		require.ErrorIs(t, err, sentinel)
+		assert.Contains(t, err.Error(), "failed to open state file")
+		assert.Equal(t, 2, openCount)
+		assert.Zero(t, compactCalls)
+	})
+}

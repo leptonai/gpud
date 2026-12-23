@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -33,6 +34,7 @@ import (
 	pkgmetadata "github.com/leptonai/gpud/pkg/metadata"
 	pkgmetrics "github.com/leptonai/gpud/pkg/metrics"
 	pkgmetricsstore "github.com/leptonai/gpud/pkg/metrics/store"
+	nvidianvml "github.com/leptonai/gpud/pkg/nvidia/nvml"
 	nvmllib "github.com/leptonai/gpud/pkg/nvidia/nvml/lib"
 	pkgsession "github.com/leptonai/gpud/pkg/session"
 	"github.com/leptonai/gpud/pkg/sqlite"
@@ -748,4 +750,53 @@ func TestCustomStateLoadsLoginBeforeFIFONotification(t *testing.T) {
 			})
 		})
 	}
+}
+
+func newIsolatedConstructorConfig(t *testing.T) (*lepconfig.Config, context.Context) {
+	t.Helper()
+	t.Setenv(nvmllib.EnvMockAllSuccess, "true")
+	mockey.Mock((*Server).updateToken).To(func(_ *Server, _ context.Context, _ pkgmetrics.Store, _ *UserToken) {}).Build()
+	mockey.Mock((*Server).startListener).To(func(_ *Server, _ *lepconfig.Config) {}).Build()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	dir := t.TempDir()
+	return &lepconfig.Config{
+		Address: "127.0.0.1:0", DataDir: dir, DBInMemory: true,
+		MetricsRetentionPeriod: metav1.Duration{Duration: time.Minute},
+		EventsRetentionPeriod:  metav1.Duration{Duration: time.Minute},
+		Components:             []string{"none"}, PluginSpecsFile: filepath.Join(dir, "plugins.yaml"),
+	}, ctx
+}
+
+func TestNewWithListener_CertificateError(t *testing.T) {
+	mockey.PatchConvey("certificate failure closes the listener", t, func() {
+		cfg, ctx := newIsolatedConstructorConfig(t)
+		mockey.Mock(nvidianvml.NewWithExitOnSuccessfulLoad).Return(nvidianvml.NewNoOp(), nil).Build()
+		sentinel := errors.New("certificate failed")
+		mockey.Mock((*Server).generateSelfSignedCert).Return(tls.Certificate{}, sentinel).Build()
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer func() { _ = listener.Close() }()
+		s, err := NewWithListener(ctx, log.NewNopAuditLogger(), cfg, nil, listener)
+		require.Nil(t, s)
+		require.ErrorIs(t, err, sentinel)
+		require.ErrorContains(t, err, "failed to generate tls cert")
+		require.ErrorIs(t, listener.Close(), net.ErrClosed)
+	})
+}
+
+func TestNew_UnmanagedMalformedPluginSpecs(t *testing.T) {
+	mockey.PatchConvey("unmanaged malformed plugin specs fail startup without quarantine", t, func() {
+		cfg, ctx := newIsolatedConstructorConfig(t)
+		content := []byte("[invalid yaml")
+		require.NoError(t, os.WriteFile(cfg.PluginSpecsFile, content, 0o644))
+		cfg.PluginSpecsFileManaged = false
+		s, err := New(ctx, log.NewNopAuditLogger(), cfg, nil)
+		require.Error(t, err)
+		require.Nil(t, s)
+		actual, err := os.ReadFile(cfg.PluginSpecsFile)
+		require.NoError(t, err)
+		require.Equal(t, content, actual)
+		require.NoFileExists(t, cfg.PluginSpecsFile+".invalid")
+	})
 }

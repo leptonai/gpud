@@ -1,13 +1,17 @@
 package session
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/components"
+	pkghost "github.com/leptonai/gpud/pkg/host"
 )
 
 func TestGetStatesFromComponentWithDeps(t *testing.T) {
@@ -319,6 +323,62 @@ func TestBootTimeUnixSecondsIntegration(t *testing.T) {
 			}
 
 			assert.Equal(t, expectedHealth, result.States[0].Health)
+		})
+	}
+}
+
+func TestGetStatesFromComponentWithDepsTimeoutAfterGracePeriod(t *testing.T) {
+	const componentName = "timed-out-component"
+	states := apiv1.HealthStates{{
+		Health: apiv1.HealthStateTypeUnhealthy,
+		Reason: "Health check failed",
+		Error:  "health check failed: " + context.DeadlineExceeded.Error(),
+	}}
+	component := &mockComponent{}
+	component.On("LastHealthStates").Return(states).Once()
+
+	result := getHealthStatesFromComponentWithDeps(componentName, time.Now().Add(-10*time.Minute), func(name string) components.Component {
+		assert.Equal(t, componentName, name)
+		return component
+	})
+
+	assert.Equal(t, componentName, result.Component)
+	assert.Equal(t, apiv1.HealthStates{{
+		Health: apiv1.HealthStateTypeUnhealthy,
+		Reason: "Health check failed",
+		Error:  "health check failed: " + context.DeadlineExceeded.Error(),
+	}}, result.States)
+	component.AssertExpectations(t)
+}
+
+func TestGetHealthStatesInvalidBootTime(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		bootTime uint64
+	}{
+		{name: "zero", bootTime: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mockey.PatchConvey("invalid boot time preserves unhealthy state", t, func() {
+				mockey.Mock(pkghost.BootTimeUnixSeconds).Return(tt.bootTime).Build()
+				const name = "test-component"
+				states := apiv1.HealthStates{{Health: apiv1.HealthStateTypeUnhealthy, Reason: "failed", Error: "check failed"}}
+				expected := apiv1.HealthStates{{Health: apiv1.HealthStateTypeUnhealthy, Reason: "failed", Error: "check failed"}}
+				component := new(mockComponent)
+				component.On("LastHealthStates").Return(states).Once()
+				registry := new(mockComponentRegistry)
+				registry.On("Get", name).Return(component).Once()
+				session := createMockSession(registry)
+				session.components = []string{name}
+
+				result, err := session.getHealthStates(Request{Method: "states"})
+				require.NoError(t, err)
+				require.Len(t, result, 1)
+				assert.Equal(t, name, result[0].Component)
+				assert.Equal(t, expected, result[0].States)
+				registry.AssertExpectations(t)
+				component.AssertExpectations(t)
+			})
 		})
 	}
 }

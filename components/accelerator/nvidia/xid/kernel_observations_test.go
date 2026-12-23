@@ -153,3 +153,22 @@ func TestSensorMSEDegraded(t *testing.T) {
 	require.Equal(t, apiv1.EventTypeFatal, event.Detail.EventType)
 	require.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, event.Detail.SuggestedActionsByGPUd.RepairActions)
 }
+
+func TestSensorUnknownCodeAndIncompleteNVLink(t *testing.T) {
+	assert.False(t, isSensorRecoveryMessage(rawkmsg.Message{Message: "ordinary kernel record"}))
+
+	c := &component{experimentalHealthValidation: true}
+	assert.Nil(t, c.xidFromEvent(xidsignals.Event{Code: 999999, PCIAddress: "0000:01:00"}))
+
+	base, ok := GetDetail(149)
+	require.True(t, ok)
+	detail := sensorNVLinkDetail(base, xidsignals.Event{Code: 149})
+	require.NotNil(t, detail)
+	assert.Equal(t, base.Code, detail.Code)
+	assert.True(t, detail.NVLinkRegistersUnavailable)
+	require.NotNil(t, detail.SuggestedActionsByGPUd)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeCheckUserAppAndGPU}, detail.SuggestedActionsByGPUd.RepairActions)
+	assert.Contains(t, detail.SuggestedActionsByGPUd.Description, "original NVLink report")
+	assert.False(t, base.NVLinkRegistersUnavailable)
+	assert.Equal(t, []apiv1.RepairActionType{apiv1.RepairActionTypeRebootSystem}, base.SuggestedActionsByGPUd.RepairActions)
+}
