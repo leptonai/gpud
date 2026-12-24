@@ -155,7 +155,7 @@ func TestSelectPrivateIP(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := selectPrivateIP(tt.providerPrivateIP, tt.publicIP, &apiv1.MachineNICInfo{PrivateIPInterfaces: tt.nics}, tt.defaultRoute)
+			got := selectPrivateIP(tt.providerPrivateIP, tt.publicIP, &apiv1.MachineNICInfo{PrivateIPInterfaces: tt.nics}, nil, tt.defaultRoute)
 			assert.Equal(t, tt.want, got)
 		})
 	}

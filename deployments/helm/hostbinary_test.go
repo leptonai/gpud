@@ -81,6 +81,7 @@ done
 for arg in "$@"; do
   if [ "$arg" = --help ]; then
     [ -z "${GPUD_TOKEN:-}" ] || { echo "token present during help probe" >&2; exit 1; }
+    case "$VERSION" in v0.13.* | v0.14.*) ;; *) echo GPUD_NODE_METADATA_FILE ;; esac
     exit 0
   fi
 done
@@ -294,6 +295,31 @@ func TestHostBinaryStartup(t *testing.T) {
 			wantHostVersion: imageVersion,
 			wantSelfUpdate:  true,
 			wantLog:         "installing the image binary",
+		},
+		{
+			name:            "LaunchLayer replaces a copy that ignores node metadata",
+			set:             []string{"nodeLabelExporter.enabled=true"},
+			labels:          "#providerID=\"launchlayer://aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/instance/bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb\"\n",
+			existing:        "v0.14.5",
+			wantHostVersion: imageVersion,
+			wantSelfUpdate:  true,
+			wantLog:         "installing the image binary",
+		},
+		{
+			name:            "malformed LaunchLayer ID keeps a compatible older copy",
+			set:             []string{"nodeLabelExporter.enabled=true"},
+			labels:          "#providerID=\"launchlayer://bad/instance/invalid\"\n",
+			existing:        "v0.14.5",
+			wantHostVersion: "v0.14.5",
+			wantSelfUpdate:  true,
+		},
+		{
+			name:            "other provider IDs keep a compatible older copy",
+			set:             []string{"nodeLabelExporter.enabled=true"},
+			labels:          "#providerID=\"aws:///us-east-1a/i-123\"\n",
+			existing:        "v0.14.5",
+			wantHostVersion: "v0.14.5",
+			wantSelfUpdate:  true,
 		},
 		{
 			name:            "instance ID label replaces a copy that predates --instance-id",

@@ -2,6 +2,7 @@ package machineinfo
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -115,6 +116,13 @@ func createLoginRequest(
 
 	req.Provider = detectedProvider.Provider
 	req.ProviderInstanceID = detectedProvider.InstanceID
+	var node launchLayerNode
+	if !detectedProvider.IMDSDetected {
+		node = readLaunchLayerNode(os.Getenv("GPUD_NODE_METADATA_FILE"))
+		if req.ProviderInstanceID == "" {
+			req.ProviderInstanceID = node.instanceID
+		}
+	}
 	req.ProviderInstanceType = detectedProvider.InstanceType
 	providerLocation := getProviderLocation(detectedProvider)
 	if providerLocation == nil {
@@ -142,7 +150,7 @@ func createLoginRequest(
 	if publicIPForPrivateSelection == "" {
 		publicIPForPrivateSelection = egressIP
 	}
-	req.Network.PrivateIP = selectPrivateIP(detectedProvider.PrivateIP, publicIPForPrivateSelection, nicInfo, getDefaultRouteHostIPv4Func)
+	req.Network.PrivateIP = selectPrivateIP(detectedProvider.PrivateIP, publicIPForPrivateSelection, nicInfo, node.internalIPs, getDefaultRouteHostIPv4Func)
 
 	if req.Network.PrivateIP == "" {
 		log.Logger.Warnw("no private ip found", "provider", req.Provider, "providerPrivateIP", detectedProvider.PrivateIP)

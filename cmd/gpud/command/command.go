@@ -216,7 +216,7 @@ sudo rm /etc/systemd/system/gpud.service
 				},
 				&cli.StringFlag{
 					Name:  "instance-id",
-					Usage: "override the provider instance ID reported at login",
+					Usage: "override the provider instance ID reported at login, including the LaunchLayer fallback from GPUD_NODE_METADATA_FILE",
 				},
 				&cli.StringFlag{
 					Name:  "recovery-token-file",
