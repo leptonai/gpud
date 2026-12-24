@@ -2,6 +2,7 @@ package machineinfo
 
 import (
 	"net/netip"
+	"slices"
 
 	apiv1 "github.com/leptonai/gpud/api/v1"
 	"github.com/leptonai/gpud/pkg/log"
@@ -22,13 +23,14 @@ import (
 //
 // publicIP is never returned from steps 2 or 4.
 func SelectPrivateIP(providerPrivateIP string, publicIP string, nicInfo *apiv1.MachineNICInfo) string {
-	return selectPrivateIP(providerPrivateIP, publicIP, nicInfo, netutil.DefaultRouteHostIPv4)
+	return selectPrivateIP(providerPrivateIP, publicIP, nicInfo, nil, netutil.DefaultRouteHostIPv4)
 }
 
 func selectPrivateIP(
 	providerPrivateIP string,
 	publicIP string,
 	nicInfo *apiv1.MachineNICInfo,
+	nodeInternalIPs []netip.Addr,
 	getDefaultRouteHostIPv4Func func() (netutil.InterfaceAddr, error),
 ) string {
 	if providerPrivateIP != "" {
@@ -36,11 +38,12 @@ func selectPrivateIP(
 	}
 
 	hostIP, hostIPOK := usableDefaultRouteHostIPv4(publicIP, getDefaultRouteHostIPv4Func)
-	if hostIPOK && hostIP.Addr.IsPrivate() {
-		log.Logger.Infow("provider private IP not available, using RFC1918 default-route host IP",
+	// Some clusters use non-RFC1918 host addresses alongside private fabric
+	// and pod networks. Only promote a route the Node confirms as internal.
+	if hostIPOK && (hostIP.Addr.IsPrivate() || slices.Contains(nodeInternalIPs, hostIP.Addr)) {
+		log.Logger.Infow("provider private IP not available, using default-route host IP",
 			"ip", hostIP.Addr.String(),
-			"interface", hostIP.Iface.Name,
-			"reason", "interface holds the default route (kubelet node InternalIP choice)")
+			"interface", hostIP.Iface.Name)
 		return hostIP.Addr.String()
 	}
 

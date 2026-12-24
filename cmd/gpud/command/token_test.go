@@ -63,6 +63,9 @@ func TestEnrollmentTokenEnvironment(t *testing.T) {
 			require.NoError(t, app.Run([]string{"gpud", name, "--help"}))
 			require.NotContains(t, output.String(), "synthetic-enrollment-token")
 			require.Contains(t, output.String(), "GPUD_TOKEN", "the chart probes help for environment-token support")
+			if name == "run" {
+				require.Contains(t, output.String(), "GPUD_NODE_METADATA_FILE", "the chart probes for LaunchLayer support")
+			}
 		})
 	}
 }

@@ -612,6 +612,28 @@ The command removes all the Kubernetes components associated with the chart and 
 
 For a full list of configurable parameters, see the [values.yaml](values.yaml) file.
 
+### LaunchLayer registration
+
+With `nodeLabelExporter.enabled=true`, the init container reads
+`spec.providerID` and the Node's `InternalIP` addresses in the same request
+as the labels. Use the chart and GPUd binary from the same release.
+
+On hosts without a detected instance metadata service, GPUd recognizes
+`launchlayer://<cluster-uuid>/instance/<instance-uuid>`. If the provider
+instance ID is still empty, GPUd uses the instance UUID. A configured
+`labelKeys.providerInstanceId` value takes precedence when the label is
+present. Remove a temporary physical host ID override to use the instance
+UUID on new registrations. Keep the separate `labelKeys.machineId` setting.
+
+On these nodes a usable default-route IPv4 that matches a Node `InternalIP`
+takes priority over private fabric or pod interfaces, even outside RFC 1918.
+Provider private IPs still win and the public IP exclusion still applies.
+Other providers and malformed IDs keep the usual address selection.
+
+The snapshot is taken once per pod. If the Node gets its provider ID later,
+a new pod is needed to read it. The control plane may retain the ID and
+address of an already registered machine across logins.
+
 ### Recovering a machine proof on ephemeral nodes
 
 For an existing Machine, a login endpoint can authorize a replacement proof

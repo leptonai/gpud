@@ -355,9 +355,14 @@ spec:
               # gpud consumes this file once at startup. Retry here rather than
               # relying on a sidecar: a sidecar could update the file later, but
               # cannot make the already-running gpud process reload it.
+              # '#' cannot start a label key. Quote the extra fields so even
+              # a provider ID containing newlines cannot inject labels.
               while true; do
                 if kubectl get node "${NODE_NAME}" \
-                  -o go-template='{{`{{range $k,$v := .metadata.labels}}{{printf "%s=%s\n" $k $v}}{{end}}`}}' \
+                  -o go-template='{{`{{range $k,$v := .metadata.labels}}{{printf "%s=%s\n" $k $v}}{{end}}
+                  {{- with .spec.providerID}}{{printf "#providerID=%q\n" .}}
+                  {{- range $.status.addresses}}{{if eq .type "InternalIP"}}{{printf "#internalIP=%q\n" .address}}{{end}}{{end}}
+                  {{- end}}`}}' \
                   > "${tmp_file}"; then
                   # Atomic move prevents the main container from ever reading a
                   # partially written label file.
@@ -436,6 +441,7 @@ spec:
               TOKEN=""
               MID=""
               INSTANCE_ID=""
+              unset GPUD_NODE_METADATA_FILE
 
               # The label file lives on a pod-scoped emptyDir, so it cannot be
               # stale by construction. Keep the enabled guard anyway: if
@@ -443,6 +449,12 @@ spec:
               # nodeLabelExporter must still mean no leftover label file can
               # silently override the configured endpoint, token, or machine ID.
               if [ "$NODE_LABEL_EXPORTER_ENABLED" = "true" ] && [ -f "$LABEL_FILE" ]; then
+                # Only require a newer binary for IDs launchLayerInstanceID can use.
+                uuid_pattern='[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}'
+                if grep -Eq "^#providerID=\"launchlayer://$uuid_pattern/instance/$uuid_pattern\"$" "$LABEL_FILE" &&
+                   ! grep -q '^#providerID=.*00000000-0000-0000-0000-000000000000' "$LABEL_FILE"; then
+                  export GPUD_NODE_METADATA_FILE="$LABEL_FILE"
+                fi
                 # Parse label file using awk with index() for EXACT string matching:
                 # - index($0, key"=") == 1: Line must START with "key=" (prevents partial matches)
                 # - substr($0, length(key)+2): Extract everything AFTER the "=" sign
@@ -597,6 +609,13 @@ spec:
                   echo "this gpud image does not read GPUD_TOKEN; use the image from the same release" >&2
                   exit 1
                 fi
+                if [ -n "${GPUD_NODE_METADATA_FILE:-}" ]; then
+                  run_help=$(GPUD_TOKEN= /usr/local/bin/gpud run --help)
+                  case "$run_help" in
+                    *GPUD_NODE_METADATA_FILE*) ;;
+                    *) echo "use a GPUd image that supports LaunchLayer node metadata" >&2; exit 1 ;;
+                  esac
+                fi
                 {{- end }}
                 export GPUD_TOKEN="$TOKEN"
                 token_status="set"
@@ -716,9 +735,15 @@ spec:
               gpud_compatible() {
                 binary=$1
                 shift
-                if ! GPUD_TOKEN= "$binary" "$@" --help >/dev/null; then
+                if ! run_help=$(GPUD_TOKEN= "$binary" "$@" --help); then
                   echo "$binary run --help failed with the configured flags" >&2
                   return 1
+                fi
+                if [ "$token_status" = set ] && [ -n "${GPUD_NODE_METADATA_FILE:-}" ]; then
+                  case "$run_help" in
+                    *GPUD_NODE_METADATA_FILE*) ;;
+                    *) echo "$binary does not support LaunchLayer node metadata" >&2; return 1 ;;
+                  esac
                 fi
                 [ "$token_status" != set ] || gpud_reads_token "$binary"
               }
