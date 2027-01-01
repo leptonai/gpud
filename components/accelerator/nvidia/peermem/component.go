@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package peermem monitors the peermem module status.
 // Optional, enabled if the host has NVIDIA GPUs.
 package peermem

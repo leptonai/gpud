@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 #
 # build-docker.sh
 #
@@ -150,7 +153,10 @@ log_step() {
 }
 
 show_help() {
-    head -100 "$0" | grep "^#" | sed 's/^#//' | sed 's/^ //'
+    awk '
+        /^# SPDX-/ { next }
+        /^#/ { sub(/^# ?/, ""); print; if (++lines == 100) exit }
+    ' "$0"
     exit 0
 }
 

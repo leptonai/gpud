@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Runs the NVSentinel integration test in a Linux container.
 # Builds the test binary, starts a gRPC receiver on a unix socket,
 # sends a simulated NVSentinel health event, and checks the full flow.

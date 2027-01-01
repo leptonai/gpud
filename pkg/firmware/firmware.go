@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package firmware reads the firmware and host software versions that operators
 // compare against a release bundle: GPU VBIOS, ConnectX-8 and BlueField-3 NIC
 // firmware, the Grace host BIOS and the DOCA host package.

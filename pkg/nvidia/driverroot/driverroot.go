@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package driverroot locates the well-known NVIDIA driver installation roots
 // that gpud probes when it runs inside a container: the host root filesystem
 // mount (exposing a pre-installed host driver) and the GPU Operator driver

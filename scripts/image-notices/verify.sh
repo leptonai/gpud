@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Verify the public inventory files against the finished image.
 set -euo pipefail
 export LC_ALL=C
@@ -27,3 +30,11 @@ diff -u "$work/expected" "$work/actual"
 sed -n '/^## Package versions installed in final image:$/,$p' apt/APT_SOURCES.txt |
     tail -n +2 > "$work/apt"
 awk -F '\t' '{ print $1 ": " $2 }' "$work/expected" | diff -u - "$work/apt"
+
+# Each row must match an installed binary and a source file in the final image.
+test -s apt/SOURCE_PACKAGES.tsv
+tail -n +2 apt/SOURCE_PACKAGES.tsv |
+    while IFS=$'\t' read -r package arch version source source_version; do
+        grep -Fqx "$(printf '%s\t%s\t%s' "$package" "$version" "$arch")" "$work/expected"
+        test -s "apt/${source}_${source_version#*:}.dsc"
+    done

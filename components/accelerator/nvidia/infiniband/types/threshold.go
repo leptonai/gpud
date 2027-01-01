@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 package types //nolint:revive // The directory name is intentionally generic for shared InfiniBand types.
 
 // ExpectedPortStates configures the expected state of the ports.

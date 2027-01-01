@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package types contains shared types for the infiniband package to avoid import cycles.
 package types //nolint:revive // The directory name is intentionally generic for shared InfiniBand types.
 
