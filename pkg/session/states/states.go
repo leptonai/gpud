@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package states provides tracking of login success and failure events as well as
 // the state of ongoing session loops (token expiration, etc.).
 package states

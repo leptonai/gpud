@@ -1,7 +1,10 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # This Dockerfile is designed for multi-architecture builds using `docker buildx`.
 # Use scripts/build-docker.sh to build this image.
 #
-# Vendored Go source, selected APT sources and image notices are under
+# Vendored Go source, runtime package sources and image notices are under
 # /usr/share/third_party/.
 
 # Define build arguments for OS, version, and CUDA.
@@ -49,59 +52,10 @@ RUN test -n "${GPUD_VERSION}" && \
     GOOS=${TARGETOS} GOARCH=${TARGETARCH} make VERSION="${GPUD_VERSION}"
 
 # ==============================================================================
-# Stage 2: APT Sources - Download source packages for all apt dependencies
+# Stage 2: Install runtime packages on top of CUDA
 # ==============================================================================
-FROM ${OS_NAME}:${OS_VERSION} AS apt-sources
-
-# Avoid interactive prompts
-ENV DEBIAN_FRONTEND=noninteractive
-
-WORKDIR /apt-sources
-
-# Enable source repositories and install required tools
-RUN sed -i 's/^# deb-src/deb-src/' /etc/apt/sources.list && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
-        dpkg-dev \
-        ca-certificates \
-        curl \
-        gnupg
-
-# Add Docker's official GPG key and source repository
-RUN install -m 0755 -d /etc/apt/keyrings && \
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg && \
-    chmod a+r /etc/apt/keyrings/docker.gpg && \
-    echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-    $(. /etc/os-release && echo "$VERSION_CODENAME") stable" > /etc/apt/sources.list.d/docker.list && \
-    echo "deb-src [signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-    $(. /etc/os-release && echo "$VERSION_CODENAME") stable" >> /etc/apt/sources.list.d/docker.list && \
-    apt-get update
-
-# Download source packages for all runtime dependencies
-# Note: Some packages may not have source available via apt-get source
-RUN mkdir -p /apt-sources/packages && cd /apt-sources/packages && \
-    # Standard Ubuntu packages
-    apt-get source --download-only apt || true && \
-    apt-get source --download-only ca-certificates || true && \
-    apt-get source --download-only curl || true && \
-    apt-get source --download-only gnupg2 || true && \
-    apt-get source --download-only openssl || true && \
-    apt-get source --download-only pciutils || true && \
-    apt-get source --download-only dmidecode || true && \
-    apt-get source --download-only util-linux || true && \
-    apt-get source --download-only kmod || true && \
-    apt-get source --download-only sudo || true
-
-# Keep the Debian source package when Docker publishes one. The final stage
-# obtains the upstream CLI source matching the installed executable.
-RUN cd /apt-sources/packages && (apt-get source --download-only docker-ce-cli || true)
-
-# ==============================================================================
-# Stage 3: Final Runtime Image
-# ==============================================================================
-# Use the NVIDIA CUDA runtime image as the final base. This provides the necessary
-# CUDA libraries to interact with the GPU driver.
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-${OS_NAME}${OS_VERSION}
+FROM nvidia/cuda:${CUDA_VERSION}-runtime-${OS_NAME}${OS_VERSION} AS cuda-base
+FROM cuda-base AS runtime
 WORKDIR /
 
 # OCI image metadata. Mirrors the Helm chart's Chart.yaml/README so registries
@@ -166,6 +120,31 @@ RUN apt-get update && \
   findmnt --version >/dev/null && \
   rm -rf /var/lib/apt/lists/*
 
+# ==============================================================================
+# Stage 3: Fetch sources for new and upgraded Ubuntu packages
+# ==============================================================================
+FROM ${OS_NAME}:${OS_VERSION} AS apt-sources
+WORKDIR /apt-sources/packages
+
+# Ubuntu 24.04 uses deb822 sources. Ubuntu 22.04 uses sources.list.
+RUN if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+      sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources; \
+    else \
+      sed -i 's/^# deb-src/deb-src/' /etc/apt/sources.list; \
+    fi
+
+RUN --mount=type=bind,from=cuda-base,source=/var/lib/dpkg,target=/tmp/base-dpkg \
+    --mount=type=bind,from=runtime,source=/var/lib/dpkg,target=/tmp/runtime-dpkg \
+    --mount=type=bind,source=scripts/image-notices,target=/tmp/image-notices \
+    apt-get update && \
+    chown _apt . && \
+    bash /tmp/image-notices/apt-sources.sh /tmp/base-dpkg /tmp/runtime-dpkg && \
+    chown root:root .
+
+# ==============================================================================
+# Stage 4: Add GPUd, source archives and notices to the runtime image
+# ==============================================================================
+FROM runtime
 # Copy the gpud binary
 COPY --from=builder /workspace/bin/gpud /usr/local/bin/gpud
 COPY LICENSE NOTICE /usr/share/doc/gpud/

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package nscale implements nscale provider detection and metadata helpers.
 //
 // Nscale is an OpenStack-based cloud provider. GPUd detects nscale by

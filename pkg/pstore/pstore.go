@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package pstore provides operations for Linux pstore,
 // mainly to read the pstore log on reboot.
 // ref. https://www.freedesktop.org/software/systemd/man/latest/systemd-pstore.service.html

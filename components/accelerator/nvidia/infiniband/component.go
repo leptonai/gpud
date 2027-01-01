@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package infiniband monitors the infiniband status of the system.
 // Optional, enabled if the host has NVIDIA GPUs.
 package infiniband

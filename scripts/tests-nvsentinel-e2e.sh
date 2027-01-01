@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # End-to-end test of the NVSentinel gRPC sink integration using the REAL
 # NVSentinel platform-connector (github.com/NVIDIA/nvsentinel), not a
 # simulated client.

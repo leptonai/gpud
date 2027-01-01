@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 # Capture one-shot qualification evidence without installing or restarting GPUd.
 # Usage: bash scripts/qualify-vera-rubin.sh /absolute/path/gpud NEW_OUTPUT_DIR [scan flags...]
 set -uo pipefail

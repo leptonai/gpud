@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package gpucounts monitors the GPU count of the system.
 // Optional, enabled if the host has NVIDIA GPUs.
 package gpucounts

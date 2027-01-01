@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
 """Refresh the notices for the Swagger UI assets embedded by swaggo/files.
 
 Pass a Swagger UI source checkout after running npm ci --ignore-scripts and

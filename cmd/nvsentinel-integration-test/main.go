@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Command nvsentinel-integration-test verifies the NVSentinel integration
 // end-to-end without requiring NVML or real GPU hardware. It starts the
 // gRPC receiver, sends a simulated health event, and checks that the

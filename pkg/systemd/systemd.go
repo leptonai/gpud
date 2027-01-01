@@ -1,3 +1,9 @@
+// The service uptime check uses code from Kubernetes node-problem-detector.
+// Copyright 2020 The Kubernetes Authors All rights reserved.
+
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Package systemd provides the common systemd helper functions.
 package systemd
 

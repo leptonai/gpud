@@ -234,20 +234,8 @@ docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/apt/ | grep 
 # Check docker-cli source exists
 docker run --rm --entrypoint "" gpud:test ls /usr/share/third_party/apt/ | grep -i docker
 
-# Check all expected packages
-docker run --rm --entrypoint "" gpud:test sh -c '
-echo "=== Checking APT Source Packages ==="
-pkgs="ca-certificates curl gnupg pciutils dmidecode"
-pkgs="$pkgs util-linux kmod sudo docker"
-for pkg in $pkgs; do
-  count=$(ls /usr/share/third_party/apt/ 2>/dev/null | grep -i "$pkg" | wc -l)
-  if [ "$count" -gt 0 ]; then
-    echo "[OK] $pkg: $count file(s)"
-  else
-    echo "[MISSING] $pkg: no source files found"
-  fi
-done
-'
+# Match each new or upgraded Ubuntu package to its source version
+docker run --rm --entrypoint "" gpud:test cat /usr/share/third_party/apt/SOURCE_PACKAGES.tsv
 ```
 
 #### Extract and Inspect APT Source Code
@@ -372,6 +360,7 @@ The container stores notices and source archives under `/usr/share/third_party/`
     *.orig.tar.*      - APT original source tarballs
     *.dsc             - APT source description files
     *.debian.tar.*    - Debian packaging files
+    SOURCE_PACKAGES.tsv - Added or upgraded Ubuntu packages and their source versions
     APT_SOURCES.txt   - Downloaded archives and installed package versions
 ```
 
@@ -392,17 +381,17 @@ The vendored Go packages include the following modules.
 
 ### APT Dependencies Included
 
-The build requests source archives for selected packages, including the following.
+The build compares the runtime image with the CUDA base. For each new or
+upgraded Ubuntu package, including indirect dependencies, it downloads the
+matching source and checks the SHA-256 hashes in the `.dsc` file. The build
+fails if a source is missing or a checksum differs.
 
-- `ca-certificates` - CA certificates
-- `curl` - URL transfer tool
-- `gnupg` - GNU Privacy Guard
-- `pciutils` - PCI utilities
-- `dmidecode` - DMI table decoder
-- `util-linux` - Linux utilities
-- `kmod` - Kernel module tools
-- `sudo` - Superuser do
-- `docker-ce-cli` - Docker CLI
+`/usr/share/third_party/apt/SOURCE_PACKAGES.tsv` lists each binary package
+and its source version.
+
+The build also downloads the upstream source for the installed Docker CLI
+version. The archive includes the CLI's vendored dependencies and lives at
+`/usr/share/third_party/apt/docker-cli-v<version>-source.tar.gz`.
 
 ---
 
